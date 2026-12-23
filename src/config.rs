@@ -291,7 +291,7 @@ impl std::error::Error for ConfigError {}
 
 impl Config {
     pub fn default_path() -> Option<PathBuf> {
-        Some(dirs::config_dir()?.join("rimkey/config.toml"))
+        Some(dirs::config_dir()?.join("rimkey").join("config.toml"))
     }
 
     /// The defaults, with thinner edges on a pad smaller than `FULL_SIZE_PAD`.

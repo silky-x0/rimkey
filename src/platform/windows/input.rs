@@ -325,6 +325,8 @@ unsafe extern "system" fn on_menu_key(code: i32, message: WPARAM, pointer: LPARA
         if event.vkCode == VK_APPS.0.into()
             && with_state(|state| std::mem::take(&mut state.menu_masked)) == Some(true)
         {
+            // Raw Input does not report a key-up that is kept back here.
+            with_state(|state| state.check_trigger(|_| false));
             return LRESULT(1);
         }
     }
@@ -373,7 +375,7 @@ impl State {
             self.remove_mouse_hook();
         }
         if landed {
-            self.check_trigger();
+            self.check_trigger(keys::is_down);
         }
         for touch in touches {
             (self.sink)(Message::Input(touch));
@@ -522,17 +524,17 @@ impl State {
 
     fn timer(&mut self, timer: usize) {
         match timer {
-            CHECK_TRIGGER => self.check_trigger(),
+            CHECK_TRIGGER => self.check_trigger(keys::is_down),
             END_GRAB => self.remove_mouse_hook(),
             _ => {}
         }
     }
 
-    fn check_trigger(&mut self) {
+    fn check_trigger(&mut self, is_down: impl Fn(u16) -> bool) {
         let released = self
             .keys
             .as_mut()
-            .and_then(|keys| keys.check_trigger(keys::is_down));
+            .and_then(|keys| keys.check_trigger(is_down));
         if let Some(released) = released {
             self.kill_timer(CHECK_TRIGGER);
             (self.sink)(Message::Input(released));
