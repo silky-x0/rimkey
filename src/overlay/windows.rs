@@ -16,12 +16,13 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 use super::{Event, FAILURE_SIZE, FAILURE_TIME, State, Surface};
 use crate::pad_view;
 use crate::platform::Tray;
 
+pub const CLASS: PCWSTR = w!("RimkeyOverlay");
 const DISTANCE_FROM_TASKBAR: f32 = 16.0;
 const STANDARD_DPI: f32 = 96.0;
 const TEXT_SIZE: f32 = 16.0;
@@ -103,7 +104,6 @@ pub fn run(mut events: UnboundedReceiver<Event>) -> Result<(), String> {
 }
 
 fn open() -> windows::core::Result<HWND> {
-    let class = w!("RimkeyOverlay");
     // SAFETY: the names are static, and all pointers outlive the calls.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -111,12 +111,12 @@ fn open() -> windows::core::Result<HWND> {
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(on_message),
             hInstance: instance.into(),
-            lpszClassName: class,
+            lpszClassName: CLASS,
             ..Default::default()
         });
         CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-            class,
+            CLASS,
             w!("Rimkey"),
             WS_POPUP,
             0,

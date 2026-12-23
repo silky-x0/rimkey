@@ -11,7 +11,7 @@ use iced::{Element, Length, Size, border};
 #[cfg(target_os = "linux")]
 pub use linux::run;
 #[cfg(windows)]
-pub use windows::run;
+pub use windows::{CLASS, run};
 
 use crate::config::Config;
 use crate::engine::{Level, View};

@@ -9,6 +9,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager as SessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
 };
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
@@ -17,7 +18,7 @@ use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindowVisible, SW_SHOWNORMAL};
 use windows::core::{PWSTR, w};
 use windows_future::IAsyncOperation;
 
@@ -26,7 +27,7 @@ use super::input::{MASK_KEY, key, send_input};
 use super::keys::is_down;
 use crate::config::Action;
 use crate::engine::Level;
-use crate::overlay::Status;
+use crate::overlay::{self, Status};
 use crate::platform::Job;
 use crate::platform::jobs::{ANSWER_TIME, Done, Events, check_session, report};
 
@@ -302,7 +303,24 @@ fn press(keys: &[VIRTUAL_KEY]) -> Result<(), String> {
     }
 }
 
+/// Snipping Tool copies the screen as it opens, so the Overlay must be off it.
+fn wait_for_overlay_to_hide() {
+    let deadline = Instant::now() + ANSWER_TIME / 4;
+    // SAFETY: the name is static.
+    unsafe {
+        while let Ok(overlay) = FindWindowW(overlay::CLASS, None)
+            && IsWindowVisible(overlay).as_bool()
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        // The next frame no longer has it.
+        let _ = DwmFlush();
+    }
+}
+
 fn open_snipping_overlay() -> Result<(), String> {
+    wait_for_overlay_to_hide();
     // SAFETY: both strings are static.
     let result = unsafe {
         ShellExecuteW(
