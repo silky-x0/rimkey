@@ -1,6 +1,8 @@
 mod focus;
 mod state;
 mod view;
+#[cfg(windows)]
+mod windows;
 
 use std::thread;
 use std::time::Duration;
@@ -28,10 +30,14 @@ pub fn run() -> Result<(), String> {
     let boot = move || {
         let mut settings = Settings::new(path.clone(), platform::pad());
         settings.running = platform::daemon_running();
-        App {
+        let app = App {
             settings,
             recorder: None,
-        }
+        };
+        #[cfg(windows)]
+        return (app, windows::dress());
+        #[cfg(not(windows))]
+        app
     };
     let app = iced::application(boot, App::update, App::view);
     pad_view::FONTS

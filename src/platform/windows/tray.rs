@@ -127,18 +127,7 @@ fn show_icon(window: HWND) {
     data.szTip[..6].copy_from_slice(&"Rimkey".encode_utf16().collect::<Vec<_>>());
     // SAFETY: `data` is filled in and outlives the calls.
     unsafe {
-        if let Ok(instance) = GetModuleHandleW(None) {
-            let size = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
-            let icon = LoadImageW(
-                Some(instance.into()),
-                ICON,
-                IMAGE_ICON,
-                size,
-                size,
-                LR_DEFAULTCOLOR,
-            );
-            data.hIcon = HICON(icon.unwrap_or_default().0);
-        }
+        data.hIcon = app_icon(GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()));
         // After a login the taskbar may not be there yet. `TaskbarCreated` comes then.
         if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
             let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
@@ -260,5 +249,24 @@ fn set_start_at_login(wanted: bool) {
     };
     if result.is_err() {
         eprintln!("cannot change start at login: {result:?}");
+    }
+}
+
+/// An empty icon if the .exe has none.
+pub fn app_icon(size: i32) -> HICON {
+    // SAFETY: `ICON` is a number and not a pointer.
+    unsafe {
+        GetModuleHandleW(None)
+            .and_then(|exe| {
+                LoadImageW(
+                    Some(exe.into()),
+                    ICON,
+                    IMAGE_ICON,
+                    size,
+                    size,
+                    LR_DEFAULTCOLOR,
+                )
+            })
+            .map_or_else(|_| HICON::default(), |icon| HICON(icon.0))
     }
 }

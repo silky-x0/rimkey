@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
 use windows::core::{HSTRING, PCWSTR, w};
 
 pub use actions::Worker;
-pub use tray::{Tray, open_from_shell};
+pub use tray::{Tray, app_icon, open_from_shell};
 
 use super::RecordEvent;
 use crate::config::TriggerKey;

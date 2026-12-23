@@ -13,8 +13,8 @@ pub use linux::{Devices, Only, Recorder, daemon_running, exit_on_signals, lock_i
 use windows::Worker;
 #[cfg(windows)]
 pub use windows::{
-    Devices, Only, Recorder, Tray, attach_console, daemon_running, exit_on_signals, lock_instance,
-    open_from_shell, pad, show_problem,
+    Devices, Only, Recorder, Tray, app_icon, attach_console, daemon_running, exit_on_signals,
+    lock_instance, open_from_shell, pad, show_problem,
 };
 
 use crate::config::Action;
