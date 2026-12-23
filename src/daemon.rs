@@ -399,7 +399,14 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         let problem = Config::load(&path, pad).unwrap_err().problem;
-        assert_eq!(short_config_problem(&problem), "Config: Is a directory");
+        assert_eq!(
+            short_config_problem(&problem),
+            if cfg!(windows) {
+                "Config: Access is denied"
+            } else {
+                "Config: Is a directory"
+            }
+        );
         std::fs::remove_dir(&path).unwrap();
     }
 

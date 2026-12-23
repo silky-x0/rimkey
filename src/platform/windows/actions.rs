@@ -350,52 +350,45 @@ fn run_command(name: String, command: &str, events: Events) -> Result<(), String
 
 #[cfg(test)]
 mod tests {
+    use iced::futures::channel::mpsc::unbounded;
+    use iced::futures::{StreamExt, executor::block_on};
+
     use super::*;
     use crate::overlay::Event;
-    use crate::platform::Actions;
-    use iced::futures::StreamExt;
-    use iced::futures::executor::block_on;
 
-    fn statuses(command: &str) -> Vec<Status> {
-        let (events, received) = iced::futures::channel::mpsc::unbounded();
-        let actions = Actions::start(&events);
-        drop(events);
-        let action = Action::Command {
-            command: command.into(),
-        };
-        let name = "Mine".to_owned();
-        actions.run(Job::Run { name, action }).unwrap();
-        drop(actions);
-        block_on(
-            received
-                .map(|event| match event {
-                    Event::Status(status) => status,
-                    _ => panic!("{event:?}"),
-                })
-                .collect(),
-        )
+    /// Every message after the start, once the command has ended.
+    fn run(command: &str) -> Vec<Event> {
+        let (events, received) = unbounded();
+        run_command("Mine".into(), command, events).unwrap();
+        block_on(received.collect())
     }
 
     #[test]
     fn a_command_that_fails_at_once_is_reported() {
-        let mut statuses = statuses("exit 7");
-        statuses.sort_by_key(|status| matches!(status, Status::Failed(_)));
-        assert_eq!(
-            statuses,
-            [
-                Status::Ran("Mine".into()),
-                Status::Failed("Mine failed with code 7".into())
-            ]
-        );
+        let events = run("exit 7");
+        let [Event::Status(status)] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(*status, Status::Failed("Mine failed with code 7".into()));
     }
 
     #[test]
     fn a_command_keeps_its_quotes() {
         let path = std::env::temp_dir().join(format!("rimkey quotes {}.txt", std::process::id()));
         let command = format!("echo \"a & b\"> \"{}\"", path.display());
-        assert_eq!(statuses(&command), [Status::Ran("Mine".into())]);
+        assert!(run(&command).is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "\"a & b\"\r\n");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_call_that_hangs_is_given_up() {
+        let answer = limited("late", || {
+            thread::sleep(ANSWER_TIME * 2);
+            Ok(())
+        });
+        assert_eq!(answer, Err("late".into()));
+        assert_eq!(limited("late", || Ok(1)), Ok(1));
     }
 
     #[test]
