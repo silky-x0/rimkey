@@ -3,7 +3,6 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::*;
-use windows::Win32::System::Console::FreeConsole;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -200,8 +199,6 @@ fn start(subcommand: &str) -> Result<(), String> {
 
 /// The Start menu and Explorer start Rimkey without a subcommand.
 pub fn open_from_shell() -> Result<(), String> {
-    // SAFETY: takes no pointers. A terminal takes the programs on its console down with it.
-    let _ = unsafe { FreeConsole() };
     if !daemon_running() {
         start("daemon")?;
     }

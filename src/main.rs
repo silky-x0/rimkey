@@ -11,9 +11,11 @@ const USAGE: &str = "usage: rimkey daemon [--dry-run] [--touchpad PATH] [--keybo
        rimkey settings";
 
 fn main() -> ExitCode {
+    let mut args = std::env::args().skip(1).peekable();
     #[cfg(windows)]
-    attach_console();
-    let mut args = std::env::args().skip(1);
+    if args.peek().is_some() {
+        attach_console();
+    }
     let result = match args.next().as_deref() {
         Some("daemon") => match daemon_options(args) {
             Some(options) => daemon::run(options),
