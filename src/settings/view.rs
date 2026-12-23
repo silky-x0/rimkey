@@ -5,7 +5,7 @@ use iced::alignment::Vertical;
 use iced::font::Weight;
 use iced::keyboard::key::Named;
 use iced::theme::Palette;
-use iced::widget::canvas::{self, Frame, Path};
+use iced::widget::canvas::{self, Frame, Path, Stroke};
 use iced::widget::{
     Column, Row, button, canvas as canvas_widget, column, container, pick_list, responsive, row,
     scrollable, slider, space, text, text_input, toggler,
@@ -112,7 +112,7 @@ fn header(settings: &Settings) -> Element<'_, Message> {
         choice_button(name, settings.page == page, open)
     };
     let title = row![
-        icon(Icon::Mark, SECONDARY, Size::new(24.0, 16.0)),
+        icon(Icon::Mark, SECONDARY, Size::new(20.0, 20.0)),
         text("Rimkey").size(16).font(medium()),
     ]
     .spacing(8)
@@ -370,7 +370,7 @@ fn zones_page<'a>(settings: &'a Settings, problems: &[Problem]) -> Element<'a, M
         let wide = room.width >= 640.0;
         let mut below = if wide { 128.0 } else { 172.0 };
         if settings.pad_problem.is_some() {
-            below += 48.0;
+            below += 80.0;
         }
         let fields: Element<'_, Message> = if wide {
             row![trigger_key, delay].spacing(32).into()
@@ -397,7 +397,7 @@ fn touchpad_problem(settings: &Settings) -> Element<'_, Message> {
     match &settings.pad_problem {
         Some(problem) => note(
             format!(
-                "No touchpad: {problem}. The picture uses {} x {} mm, and recording is unavailable.",
+                "{problem}\nUntil then the picture is {} x {} mm and shapes cannot be recorded",
                 settings.pad.width_mm, settings.pad.height_mm
             ),
             ERROR,
@@ -948,16 +948,23 @@ impl canvas::Program<Message> for Glyph {
                 line(&[(-3.5, 3.5), (3.5, -3.5)]);
             }
             Icon::Mark => {
-                let rim = 6.0;
-                let pad = Size::new(bounds.width - rim - 2.0, bounds.height);
-                let left = border::left(4);
-                frame.fill(
-                    &Path::rounded_rectangle(Point::ORIGIN, pad, left),
-                    self.color,
-                );
-                let edge = Point::new(bounds.width - rim, 0.0);
-                let size = Size::new(rim, bounds.height);
-                frame.fill(&Path::rounded_rectangle(edge, size, border::right(4)), INK);
+                // packaging/rimkey.svg
+                let scale = bounds.height / 64.0;
+                frame.scale(scale);
+                let pad = Path::new(|path| {
+                    path.move_to(Point::new(16.0, 12.0));
+                    path.arc_to(Point::new(60.0, 12.0), Point::new(60.0, 32.0), 8.0);
+                    path.arc_to(Point::new(60.0, 52.0), Point::new(16.0, 52.0), 8.0);
+                    path.line_to(Point::new(16.0, 52.0));
+                });
+                let line = Stroke::default()
+                    .with_width(8.0 * scale)
+                    .with_color(self.color);
+                frame.stroke(&pad, line);
+                let edge = Size::new(12.0, 64.0);
+                let edge = Path::rounded_rectangle(Point::new(8.0, 0.0), edge, border::radius(4));
+                frame.fill(&edge, INK);
+                frame.fill(&Path::circle(Point::new(14.0, 30.0), 14.0), INK);
             }
         }
         finish(frame)

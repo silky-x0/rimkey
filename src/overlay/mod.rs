@@ -130,7 +130,7 @@ impl State {
                 self.view = view;
             }
             Event::Status(Status::Failed(text)) => {
-                self.failure = Some(text);
+                self.failure = Some(text.split_whitespace().collect::<Vec<_>>().join(" "));
                 self.failures += 1;
             }
             Event::Status(Status::Seek { seconds }) => {
@@ -325,6 +325,14 @@ mod tests {
         );
         assert_eq!(state([show(), seek(5), Event::Hide]).surface(), None);
         assert_eq!(state([show(), Event::Hide, seek(5)]).surface(), None);
+    }
+
+    #[test]
+    fn a_failure_of_several_lines_becomes_one_paragraph() {
+        let text = "error at line 5\n  |\n5 | size_mm = x\n";
+        let state = state([Event::Status(Status::Failed(text.into()))]);
+        let shown = state.failure.as_deref();
+        assert_eq!(shown, Some("error at line 5 | 5 | size_mm = x"));
     }
 
     #[test]

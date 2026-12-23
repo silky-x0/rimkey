@@ -253,8 +253,13 @@ impl Settings {
                 Message::Ask(question) => self.question = Some(question),
                 Message::Yes if self.question == Some(Question::ReplaceBroken) => {
                     self.question = None;
-                    self.set_draft(Config::default());
-                    self.write();
+                    match Config::defaults_for(self.pad) {
+                        Ok(config) => {
+                            self.set_draft(config);
+                            self.write();
+                        }
+                        Err(problem) => self.broken = Some(problem),
+                    }
                 }
                 Message::No | Message::Escape => self.question = None,
                 Message::CloseRequested => self.closing = true,
@@ -324,7 +329,10 @@ impl Settings {
             Message::Revert => self.set_draft(self.saved.clone()),
             Message::Ask(question) => self.question = Some(question),
             Message::Yes => match answered {
-                Some(Question::Reset) => self.set_draft(Config::default()),
+                Some(Question::Reset) => match Config::defaults_for(self.pad) {
+                    Ok(config) => self.set_draft(config),
+                    Err(problem) => self.notice = Some(Notice::Problem(problem)),
+                },
                 Some(Question::Overwrite) => self.write(),
                 Some(Question::Close) => self.closing = true,
                 Some(Question::ReplaceBroken) | None => {}
@@ -776,6 +784,30 @@ mod tests {
         // An edit in between withdraws the question.
         rig.send([Message::Revert, Message::Ask(Question::Reset), LEFT]);
         assert!(!rig.send([Message::Yes]).changed());
+    }
+
+    #[test]
+    fn the_defaults_fit_a_small_touchpad() {
+        let pad = Pad {
+            width_mm: 32.0,
+            height_mm: 22.0,
+        };
+        assert!(Config::default().validate(pad).is_err());
+        let rig = Rig::with_file("small", Some("trigger_key = 7"));
+        let path = rig.settings.path.clone();
+        let mut settings = Settings::new(path.clone(), Ok(pad));
+        settings.update(Message::Ask(Question::ReplaceBroken));
+        settings.update(Message::Yes);
+        assert_eq!(settings.broken, None);
+        assert_eq!(
+            Config::load(&path, pad).unwrap(),
+            Config::defaults_for(pad).unwrap()
+        );
+        settings.update(Message::Delay("7".into()));
+        settings.update(Message::Ask(Question::Reset));
+        settings.update(Message::Yes);
+        assert_eq!(settings.problems(), []);
+        assert_eq!(settings.draft, settings.saved);
     }
 
     #[test]

@@ -2,13 +2,17 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::ops::RangeInclusive;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 use crate::geometry::{Layout, Pad, Point, Side};
 use crate::shapes;
 
+pub const PAD_WIDTH_MM: RangeInclusive<f32> = 30.0..=1000.0;
+pub const PAD_HEIGHT_MM: RangeInclusive<f32> = 20.0..=1000.0;
 pub const OVERLAY_DELAY_MS: RangeInclusive<u32> = 0..=5000;
 pub const EDGE_SIZE_MM: RangeInclusive<f32> = 1.0..=100.0;
 pub const SENSITIVITY: RangeInclusive<f32> = 0.1..=10.0;
@@ -17,9 +21,14 @@ pub const BUTTON_COUNT: RangeInclusive<usize> = 1..=10;
 pub const MIN_CANVAS_MM: f32 = 10.0;
 pub const MAX_SAMPLE_POINTS: usize = 1000;
 const COORDINATE_MM: RangeInclusive<f32> = -1000.0..=1000.0;
+/// The smallest pad on which the default edges have their full size.
+const FULL_SIZE_PAD: Pad = Pad {
+    width_mm: 100.0,
+    height_mm: 50.0,
+};
+const MAX_SYMLINKS: usize = 40;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Config {
     pub trigger_key: TriggerKey,
     pub overlay_delay_ms: u32,
@@ -109,6 +118,35 @@ pub struct Color {
     pub b: u8,
 }
 
+/// The config file as written: a missing value stays missing.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct PartialConfig {
+    trigger_key: Option<TriggerKey>,
+    overlay_delay_ms: Option<u32>,
+    edges: PartialEdges,
+    shapes: Option<Vec<Shape>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct PartialEdges {
+    left: PartialEdge,
+    right: PartialEdge,
+    top: PartialEdge,
+    bottom: PartialEdge,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct PartialEdge {
+    enabled: Option<bool>,
+    size_mm: Option<f32>,
+    color: Option<Color>,
+    sensitivity: Option<f32>,
+    behavior: Option<Behavior>,
+}
+
 #[derive(Debug)]
 pub struct ConfigError {
     pub path: PathBuf,
@@ -182,42 +220,31 @@ impl Default for Edges {
     }
 }
 
-impl<'de> Deserialize<'de> for Edges {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Default, Deserialize)]
-        #[serde(default, deny_unknown_fields)]
-        struct PartialEdge {
-            enabled: Option<bool>,
-            size_mm: Option<f32>,
-            color: Option<Color>,
-            sensitivity: Option<f32>,
-            behavior: Option<Behavior>,
+impl PartialConfig {
+    fn or(self, default: Config) -> Config {
+        Config {
+            trigger_key: self.trigger_key.unwrap_or(default.trigger_key),
+            overlay_delay_ms: self.overlay_delay_ms.unwrap_or(default.overlay_delay_ms),
+            edges: Edges {
+                left: self.edges.left.or(default.edges.left),
+                right: self.edges.right.or(default.edges.right),
+                top: self.edges.top.or(default.edges.top),
+                bottom: self.edges.bottom.or(default.edges.bottom),
+            },
+            shapes: self.shapes.unwrap_or(default.shapes),
         }
+    }
+}
 
-        #[derive(Default, Deserialize)]
-        #[serde(default, deny_unknown_fields)]
-        struct PartialEdges {
-            left: PartialEdge,
-            right: PartialEdge,
-            top: PartialEdge,
-            bottom: PartialEdge,
+impl PartialEdge {
+    fn or(self, default: Edge) -> Edge {
+        Edge {
+            enabled: self.enabled.unwrap_or(default.enabled),
+            size_mm: self.size_mm.unwrap_or(default.size_mm),
+            color: self.color.unwrap_or(default.color),
+            sensitivity: self.sensitivity.unwrap_or(default.sensitivity),
+            behavior: self.behavior.unwrap_or(default.behavior),
         }
-
-        let fill = |partial: PartialEdge, default: Edge| Edge {
-            enabled: partial.enabled.unwrap_or(default.enabled),
-            size_mm: partial.size_mm.unwrap_or(default.size_mm),
-            color: partial.color.unwrap_or(default.color),
-            sensitivity: partial.sensitivity.unwrap_or(default.sensitivity),
-            behavior: partial.behavior.unwrap_or(default.behavior),
-        };
-        let partial = PartialEdges::deserialize(deserializer)?;
-        let default = Edges::default();
-        Ok(Self {
-            left: fill(partial.left, default.left),
-            right: fill(partial.right, default.right),
-            top: fill(partial.top, default.top),
-            bottom: fill(partial.bottom, default.bottom),
-        })
     }
 }
 
@@ -266,16 +293,33 @@ impl Config {
         Some(dirs::config_dir()?.join("rimkey/config.toml"))
     }
 
+    /// The defaults, with thinner edges on a pad smaller than `FULL_SIZE_PAD`.
+    pub fn defaults_for(pad: Pad) -> Result<Self, String> {
+        let mut config = Self::default();
+        let edges = &mut config.edges;
+        for (edge, scale) in [
+            (&mut edges.left, pad.width_mm / FULL_SIZE_PAD.width_mm),
+            (&mut edges.right, pad.width_mm / FULL_SIZE_PAD.width_mm),
+            (&mut edges.top, pad.height_mm / FULL_SIZE_PAD.height_mm),
+            (&mut edges.bottom, pad.height_mm / FULL_SIZE_PAD.height_mm),
+        ] {
+            edge.size_mm = (edge.size_mm * scale.min(1.0) * 10.0).round() / 10.0;
+        }
+        config.validate(pad)?;
+        Ok(config)
+    }
+
     /// A missing file gives the defaults. The result is valid for `pad`.
     pub fn load(path: &Path, pad: Pad) -> Result<Self, ConfigError> {
         let read = || {
-            let config = match fs::read_to_string(path) {
+            let partial: PartialConfig = match fs::read_to_string(path) {
                 Ok(text) => {
                     toml::from_str(&text).map_err(|e| e.to_string().trim_end().to_owned())?
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => PartialConfig::default(),
                 Err(e) => return Err(e.to_string()),
             };
+            let config = partial.or(Self::defaults_for(pad)?);
             config.validate(pad)?;
             Ok(config)
         };
@@ -293,6 +337,8 @@ impl Config {
     }
 
     pub fn validate(&self, pad: Pad) -> Result<(), String> {
+        in_range("touchpad width in mm", pad.width_mm, PAD_WIDTH_MM)?;
+        in_range("touchpad height in mm", pad.height_mm, PAD_HEIGHT_MM)?;
         in_range("overlay_delay_ms", self.overlay_delay_ms, OVERLAY_DELAY_MS)?;
         for (name, edge) in [
             ("edges.left", &self.edges.left),
@@ -402,15 +448,43 @@ fn in_range<T: PartialOrd + fmt::Display>(
     Err(format!("{name} is {value}, must be from {min} to {max}"))
 }
 
+/// Unlike `fs::canonicalize`, this also works when the final target does not exist yet.
+fn follow_symlinks(path: &Path) -> io::Result<PathBuf> {
+    let mut path = path.to_path_buf();
+    for _ in 0..MAX_SYMLINKS {
+        match fs::read_link(&path) {
+            Ok(target) => {
+                path.pop();
+                path.push(target);
+            }
+            Err(_) => return Ok(path),
+        }
+    }
+    Err(io::Error::other("too many levels of symbolic links"))
+}
+
 fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
     // Renaming over a symlink would replace the link instead of its target.
-    let path = fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    let path = follow_symlinks(path)?;
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
     let temp = path.with_extension(format!("tmp-{}", std::process::id()));
-    let result = File::create(&temp)
+    let mut options = File::options();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    let permissions = fs::metadata(&path).ok().map(|old| old.permissions());
+    #[cfg(unix)]
+    if let Some(permissions) = &permissions {
+        options.mode(permissions.mode());
+    }
+    let result = options
+        .open(&temp)
         .and_then(|mut file| {
+            #[cfg(unix)]
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions)?;
+            }
             file.write_all(text.as_bytes())?;
             file.sync_all()
         })
@@ -632,6 +706,14 @@ mod tests {
             ("[edges.top]\nbehavior = \"scroll\"", "scroll"),
             ("[edges.top]\nbehavior = { seek = { secs = 1 } }", "secs"),
             (
+                "[edges.top]\nbehavior = { buttons = [{ label = \"a\", action = \"mute\", icon = 1 }] }",
+                "unknown field `icon`",
+            ),
+            (
+                "[[shapes]]\nname = \"a\"\naction = \"mute\"\ncolour = 1\nsamples = [[[0,0],[9,0]], [[0,0],[9,0]], [[0,0],[9,0]]]",
+                "unknown field `colour`",
+            ),
+            (
                 "[[shapes]]\nname = \"a\"\naction = \"mute\"\nsamples = [[[0,0],[9,0]]]",
                 "3",
             ),
@@ -689,6 +771,11 @@ mod tests {
         }
         let problem = problem_with(|c| c.edges.bottom.behavior = Behavior::Seek { seconds: 0 });
         assert!(problem.contains("edges.bottom"), "{problem}");
+        let problem = problem_with(|c| c.edges.bottom.behavior = Behavior::Seek { seconds: 601 });
+        assert!(problem.contains("edges.bottom"), "{problem}");
+        let mut longest = Config::default();
+        longest.edges.bottom.behavior = Behavior::Seek { seconds: 600 };
+        longest.validate(PAD).unwrap();
         let problem = problem_with(|c| c.overlay_delay_ms = u32::MAX);
         assert!(problem.contains("overlay_delay_ms"), "{problem}");
     }
@@ -721,6 +808,19 @@ mod tests {
         };
         let problem = problem_with(|c| c.edges.top.behavior = Behavior::Buttons(vec![button]));
         assert!(problem.contains("command"), "{problem}");
+        assert!(problem.contains("edges.top button \"x\""), "{problem}");
+        let row = |count| {
+            let button = Button {
+                label: "x".into(),
+                action: Action::Mute,
+            };
+            Behavior::Buttons(vec![button; count])
+        };
+        let problem = problem_with(|c| c.edges.top.behavior = row(11));
+        assert!(problem.contains("edges.top"), "{problem}");
+        let mut fullest = Config::default();
+        fullest.edges.top.behavior = row(10);
+        fullest.validate(PAD).unwrap();
         let problem = problem_with(|c| c.shapes[0].action = blank);
         assert!(problem.contains("command"), "{problem}");
     }
@@ -743,5 +843,104 @@ mod tests {
             assert!(problem.contains("Circle"), "{problem}");
         }
         assert!(problem_with(|c| c.shapes[0].name = " ".into()).contains("name"));
+    }
+
+    fn pad(width_mm: f32, height_mm: f32) -> Pad {
+        Pad {
+            width_mm,
+            height_mm,
+        }
+    }
+
+    #[test]
+    fn missing_values_are_valid_on_every_supported_pad() {
+        let dir = TempDir::new("small-pad");
+        for width in (30..=200).step_by(5) {
+            for height in (20..=120).step_by(3) {
+                let pad = pad(width as f32, height as f32);
+                let defaults = Config::defaults_for(pad).unwrap();
+                defaults.validate(pad).unwrap();
+                let missing = Config::load(&dir.file(), pad).unwrap();
+                assert_eq!(missing, defaults, "{pad:?}");
+            }
+        }
+
+        fs::write(dir.file(), "[edges.left]\ncolor = \"#010203\"").unwrap();
+        let small = pad(80.0, 29.0);
+        let mut expected = Config::defaults_for(small).unwrap();
+        expected.edges.left.color = Color { r: 1, g: 2, b: 3 };
+        assert_eq!(Config::load(&dir.file(), small).unwrap(), expected);
+    }
+
+    #[test]
+    fn default_edges_shrink_with_the_pad_but_never_grow() {
+        let sizes = |width, height| {
+            let edges = Config::defaults_for(pad(width, height)).unwrap().edges;
+            [edges.left, edges.right, edges.top, edges.bottom].map(|edge| edge.size_mm)
+        };
+        assert_eq!(sizes(101.0, 52.0), [12.0, 12.0, 10.0, 10.0]);
+        assert_eq!(sizes(160.0, 100.0), [12.0, 12.0, 10.0, 10.0]);
+        assert_eq!(sizes(50.0, 100.0), [6.0, 6.0, 10.0, 10.0]);
+        assert_eq!(sizes(200.0, 25.0), [12.0, 12.0, 5.0, 5.0]);
+    }
+
+    #[test]
+    fn unsupported_pads_are_rejected() {
+        let dir = TempDir::new("bad-pad");
+        for bad in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            -100.0,
+            19.0,
+        ] {
+            for (pad, name) in [(pad(bad, 52.0), "width"), (pad(101.0, bad), "height")] {
+                for problem in [
+                    Config::default().validate(pad).unwrap_err(),
+                    Config::defaults_for(pad).unwrap_err(),
+                    Config::load(&dir.file(), pad).unwrap_err().problem,
+                ] {
+                    assert!(problem.contains(&format!("touchpad {name}")), "{problem}");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_keeps_the_permissions_of_the_file() {
+        let dir = TempDir::new("permissions");
+        for mode in [0o600, 0o666, 0o640] {
+            fs::write(dir.file(), "").unwrap();
+            fs::set_permissions(dir.file(), fs::Permissions::from_mode(mode)).unwrap();
+            Config::default().save(&dir.file(), PAD).unwrap();
+            let saved = fs::metadata(dir.file()).unwrap().permissions().mode();
+            assert_eq!(saved & 0o777, mode, "{saved:o}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_creates_the_target_of_a_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new("dangling");
+        symlink("second.toml", dir.file()).unwrap();
+        symlink("dotfiles/real.toml", dir.0.join("second.toml")).unwrap();
+        Config::default().save(&dir.file(), PAD).unwrap();
+        assert!(dir.file().is_symlink());
+        assert!(dir.0.join("second.toml").is_symlink());
+        assert!(dir.0.join("dotfiles/real.toml").is_file());
+        assert_eq!(Config::load(&dir.file(), PAD).unwrap(), Config::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_through_a_symlink_loop_is_an_error() {
+        let dir = TempDir::new("loop");
+        std::os::unix::fs::symlink("config.toml", dir.file()).unwrap();
+        let error = Config::default().save(&dir.file(), PAD).unwrap_err();
+        assert!(error.problem.contains("symbolic links"), "{error}");
+        assert!(dir.file().is_symlink());
     }
 }

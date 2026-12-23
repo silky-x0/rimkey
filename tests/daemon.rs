@@ -1,0 +1,618 @@
+//! Drives the real binary in a dry run with a virtual touchpad and keyboard.
+#![cfg(target_os = "linux")]
+
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use evdev::raw_stream::RawDevice;
+use evdev::uinput::VirtualDevice;
+use evdev::{
+    AbsInfo, AbsoluteAxisCode as Abs, AttributeSet, EventType, InputEvent, KeyCode, PropType,
+    UinputAbsSetup,
+};
+
+const UNITS_PER_MM: f32 = 32.0;
+const TIMEOUT: Duration = Duration::from_secs(5);
+const ALT: KeyCode = KeyCode::KEY_LEFTALT;
+const A: KeyCode = KeyCode::KEY_A;
+
+/// Default Zones on the 101 x 52 mm touchpad.
+const LEFT: [f32; 2] = [5.0, 30.0];
+const RIGHT: [f32; 2] = [96.0, 30.0];
+const BOTTOM: [f32; 2] = [50.0, 47.0];
+const PLAY_PAUSE: [f32; 2] = [30.0, 5.0];
+const CANVAS: [f32; 2] = [50.0, 25.0];
+
+struct Rig {
+    folder: PathBuf,
+    pad: Option<VirtualDevice>,
+    keyboard: Option<VirtualDevice>,
+    daemon: Child,
+    outputs: Receiver<(String, Instant)>,
+    log: Receiver<(String, Instant)>,
+    next_finger: i32,
+}
+
+impl Rig {
+    /// `None` skips the test.
+    fn start() -> Option<Self> {
+        Self::with(|_| {})
+    }
+
+    fn with(prepare: impl FnOnce(&mut Self)) -> Option<Self> {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        if let Err(error) = fs::File::options().write(true).open("/dev/uinput") {
+            // Written directly because the test harness hides what passing tests print.
+            let _ = writeln!(
+                io::stderr(),
+                "SKIPPED: this test needs write access to /dev/uinput: {error}"
+            );
+            return None;
+        }
+        let folder = std::env::temp_dir().join(format!(
+            "rimkey-test-{}-{}",
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(folder.join("config")).unwrap();
+        let mut rig = Self {
+            daemon: Command::new("true").spawn().unwrap(),
+            pad: None,
+            keyboard: None,
+            outputs: channel().1,
+            log: channel().1,
+            next_finger: 0,
+            folder,
+        };
+        rig.plug_pad();
+        rig.plug_keyboard();
+        prepare(&mut rig);
+        rig.daemon.wait().unwrap();
+        rig.daemon = rig.command().spawn().unwrap();
+        rig.outputs = lines(rig.daemon.stdout.take().unwrap());
+        rig.log = lines(rig.daemon.stderr.take().unwrap());
+        rig.expect_log("ready");
+        Some(rig)
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rimkey"));
+        command
+            .args(["daemon", "--dry-run", "--touchpad"])
+            .arg(self.folder.join("pad"))
+            .arg("--keyboard")
+            .arg(self.folder.join("keyboard"))
+            .env("XDG_CONFIG_HOME", self.folder.join("config"))
+            .env("XDG_RUNTIME_DIR", &self.folder)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn plug_pad(&mut self) {
+        let mut pad = retry(virtual_pad).unwrap();
+        link(&mut pad, &self.folder.join("pad"));
+        self.pad = Some(pad);
+    }
+
+    fn plug_keyboard(&mut self) {
+        let mut keyboard = retry(virtual_keyboard).unwrap();
+        link(&mut keyboard, &self.folder.join("keyboard"));
+        self.keyboard = Some(keyboard);
+    }
+
+    /// Another test's device may get the same event number, so the link must go first.
+    fn unplug(&self, link: &str) {
+        fs::remove_file(self.folder.join(link)).unwrap();
+    }
+
+    fn key(&mut self, key: KeyCode, down: bool) {
+        let event = InputEvent::new(EventType::KEY.0, key.0, down.into());
+        self.keyboard.as_mut().unwrap().emit(&[event]).unwrap();
+    }
+
+    fn frame(&mut self, changes: &[(Abs, i32)]) {
+        let events: Vec<_> = changes
+            .iter()
+            .map(|&(axis, value)| InputEvent::new(EventType::ABSOLUTE.0, axis.0, value))
+            .collect();
+        self.pad.as_mut().unwrap().emit(&events).unwrap();
+    }
+
+    fn down(&mut self, at: [f32; 2]) {
+        self.next_finger += 1;
+        let id = self.next_finger;
+        self.frame(&[
+            (Abs::ABS_MT_TRACKING_ID, id),
+            (Abs::ABS_MT_POSITION_X, (at[0] * UNITS_PER_MM) as i32),
+            (Abs::ABS_MT_POSITION_Y, (at[1] * UNITS_PER_MM) as i32),
+        ]);
+    }
+
+    fn slide(&mut self, to: [f32; 2]) {
+        self.frame(&[
+            (Abs::ABS_MT_POSITION_X, (to[0] * UNITS_PER_MM) as i32),
+            (Abs::ABS_MT_POSITION_Y, (to[1] * UNITS_PER_MM) as i32),
+        ]);
+    }
+
+    fn up(&mut self) {
+        self.frame(&[(Abs::ABS_MT_TRACKING_ID, -1)]);
+    }
+
+    /// Exactly these outputs come next.
+    #[track_caller]
+    fn expect(&self, outputs: &[&str]) {
+        for expected in outputs {
+            match self.outputs.recv_timeout(TIMEOUT) {
+                Ok((output, _)) => assert_eq!(output, *expected),
+                Err(error) => panic!("no {expected}: {error}"),
+            }
+        }
+    }
+
+    #[track_caller]
+    fn expect_silence(&self) {
+        let output = self.outputs.recv_timeout(Duration::from_millis(250));
+        assert_eq!(output, Err(RecvTimeoutError::Timeout));
+    }
+
+    #[track_caller]
+    fn expect_log(&self, start: &str) {
+        let mut seen = Vec::new();
+        while let Ok((line, _)) = self.log.recv_timeout(TIMEOUT) {
+            if line.starts_with(start) {
+                return;
+            }
+            seen.push(line);
+        }
+        panic!("no {start:?} in {seen:#?}");
+    }
+
+    /// Zone Mode with the Overlay up and no finger down.
+    fn enter(&mut self) {
+        self.key(ALT, true);
+        self.expect(&["Grab"]);
+        self.down(CANVAS);
+        self.expect(&["ShowOverlay", "MaskKey"]);
+        self.up();
+    }
+
+    fn leave(&mut self) {
+        self.key(ALT, false);
+        self.expect(&["HideOverlay", "Release"]);
+    }
+
+    /// Whether another program can take the touchpad.
+    fn is_free(&self) -> bool {
+        let mut other = retry(|| RawDevice::open(self.folder.join("pad"))).unwrap();
+        match retry(|| other.grab()) {
+            Ok(()) => {
+                // Closing is not enough: a child being started by another test shares the file.
+                retry(|| other.ungrab()).unwrap();
+                true
+            }
+            Err(error) if error.raw_os_error() == Some(libc::EBUSY) => false,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    fn signal(&self, signal: i32) {
+        // SAFETY: no memory is involved, and the child has not been waited for.
+        assert_eq!(
+            unsafe { libc::kill(self.daemon.id() as i32, signal) },
+            0,
+            "kill"
+        );
+    }
+
+    fn write_config(&self, text: &str) {
+        let folder = self.folder.join("config/rimkey");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("config.toml"), text).unwrap();
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = self.daemon.kill();
+        let _ = self.daemon.wait();
+        let _ = fs::remove_dir_all(&self.folder);
+    }
+}
+
+fn lines(stream: impl Read + Send + 'static) -> Receiver<(String, Instant)> {
+    let (sender, receiver) = channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            if sender.send((line, Instant::now())).is_err() {
+                break;
+            }
+        }
+    });
+    receiver
+}
+
+/// Points `link` at the device once it may be opened.
+fn link(device: &mut VirtualDevice, link: &Path) {
+    let node = device
+        .enumerate_dev_nodes_blocking()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let start = Instant::now();
+    while let Err(error) = fs::File::open(&node) {
+        assert!(start.elapsed() < TIMEOUT, "{}: {error}", node.display());
+        thread::sleep(Duration::from_millis(5));
+    }
+    let _ = fs::remove_file(link);
+    symlink(node, link).unwrap();
+}
+
+/// The kernel may interrupt any request to an input device.
+fn retry<T>(mut request: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match request() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
+/// libinput rejects a device with only one of ABS_X and ABS_Y, so the real pointer never moves.
+fn virtual_pad() -> io::Result<VirtualDevice> {
+    let axis = |code, max, resolution| {
+        UinputAbsSetup::new(code, AbsInfo::new(0, 0, max, 0, 0, resolution))
+    };
+    let mut builder = VirtualDevice::builder()?
+        .name("Rimkey test touchpad")
+        .with_properties(&AttributeSet::from_iter([PropType::POINTER]))?
+        .with_keys(&AttributeSet::from_iter([
+            KeyCode::BTN_TOUCH,
+            KeyCode::BTN_TOOL_FINGER,
+        ]))?;
+    for axis in [
+        axis(Abs::ABS_X, 3234, 32),
+        axis(Abs::ABS_MT_SLOT, 4, 0),
+        axis(Abs::ABS_MT_TRACKING_ID, 65535, 0),
+        axis(Abs::ABS_MT_TOOL_TYPE, 2, 0),
+        axis(Abs::ABS_MT_POSITION_X, 3234, 32),
+        axis(Abs::ABS_MT_POSITION_Y, 1661, 32),
+    ] {
+        builder = builder.with_absolute_axis(&axis)?;
+    }
+    builder.build()
+}
+
+/// libinput ignores joysticks, so no window sees the keys.
+fn virtual_keyboard() -> io::Result<VirtualDevice> {
+    let axis = |code| UinputAbsSetup::new(code, AbsInfo::new(0, -100, 100, 0, 0, 0));
+    VirtualDevice::builder()?
+        .name("Rimkey test keyboard")
+        .with_keys(&AttributeSet::from_iter([
+            ALT,
+            A,
+            KeyCode::KEY_RIGHTCTRL,
+            KeyCode::BTN_TRIGGER,
+            KeyCode::BTN_THUMB,
+            KeyCode::BTN_THUMB2,
+        ]))?
+        .with_absolute_axis(&axis(Abs::ABS_X))?
+        .with_absolute_axis(&axis(Abs::ABS_Y))?
+        .build()
+}
+
+#[test]
+fn slides_on_every_edge() {
+    let Some(mut rig) = Rig::start() else { return };
+    rig.enter();
+    for (start, end, output) in [
+        (RIGHT, [96.0, 25.0], "Adjust { level: Volume, percent: 10 }"),
+        (
+            LEFT,
+            [5.0, 35.0],
+            "Adjust { level: Brightness, percent: -10 }",
+        ),
+        (BOTTOM, [58.5, 47.0], "Seek { seconds: 5 }"),
+        (BOTTOM, [33.5, 47.0], "Seek { seconds: -10 }"),
+    ] {
+        rig.down(start);
+        rig.slide(end);
+        rig.expect(&[output]);
+        rig.up();
+    }
+    rig.leave();
+    rig.expect_silence();
+}
+
+#[test]
+fn buttons_and_shapes() {
+    let Some(mut rig) = Rig::start() else { return };
+    rig.enter();
+    rig.down(PLAY_PAUSE);
+    rig.expect_silence();
+    rig.up();
+    rig.expect(&["Run(PlayPause)"]);
+
+    rig.down(PLAY_PAUSE);
+    rig.slide(CANVAS);
+    rig.up();
+
+    let circle = |i: i32| {
+        let angle = i as f32 / 40.0 * std::f32::consts::TAU;
+        [50.0 + 10.0 * angle.cos(), 25.0 + 10.0 * angle.sin()]
+    };
+    rig.down(circle(0));
+    (1..=40).for_each(|i| rig.slide(circle(i)));
+    rig.up();
+    rig.expect(&["ShapeMatched { name: \"Circle\" }", "Run(Launcher)"]);
+
+    rig.down([30.0, 25.0]);
+    (31..=70).for_each(|x| rig.slide([x as f32, 25.0]));
+    rig.up();
+    rig.expect(&["ShapeUnknown"]);
+    rig.leave();
+}
+
+#[test]
+fn another_key_ends_zone_mode_until_the_next_press() {
+    let Some(mut rig) = Rig::start() else { return };
+    rig.enter();
+    rig.down(PLAY_PAUSE);
+    rig.key(A, true);
+    rig.expect(&["HideOverlay"]);
+    assert!(!rig.is_free(), "still taken while the finger is down");
+    rig.up();
+    rig.expect(&["Release"]);
+    rig.key(A, false);
+    rig.down(PLAY_PAUSE);
+    rig.up();
+    rig.key(ALT, false);
+    rig.expect_silence();
+
+    rig.key(A, true);
+    rig.key(ALT, true);
+    rig.expect_silence();
+    rig.key(ALT, false);
+    rig.key(A, false);
+    rig.enter();
+    rig.leave();
+}
+
+#[test]
+fn a_resting_finger_delays_the_grab() {
+    let Some(mut rig) = Rig::with(|rig| rig.down(CANVAS)) else {
+        return;
+    };
+    rig.key(ALT, true);
+    rig.expect_silence();
+    assert!(rig.is_free());
+    rig.up();
+    rig.expect(&["Grab", "ShowOverlay"]);
+    assert!(!rig.is_free());
+    rig.down(PLAY_PAUSE);
+    rig.expect(&["MaskKey"]);
+    rig.up();
+    rig.expect(&["Run(PlayPause)"]);
+    rig.leave();
+}
+
+#[test]
+fn a_finger_that_lands_right_after_a_lift_delays_the_grab() {
+    let Some(mut rig) = Rig::with(|rig| rig.down(CANVAS)) else {
+        return;
+    };
+    rig.key(ALT, true);
+    rig.expect_silence();
+    rig.signal(libc::SIGSTOP);
+    rig.up();
+    rig.down(CANVAS);
+    rig.signal(libc::SIGCONT);
+    rig.expect(&["Grab", "ShowOverlay", "MaskKey"]);
+    assert!(rig.is_free());
+    rig.up();
+    rig.expect_silence();
+    assert!(!rig.is_free());
+    rig.leave();
+}
+
+#[test]
+fn releasing_the_trigger_key_mid_touch_runs_nothing() {
+    let Some(mut rig) = Rig::start() else { return };
+    rig.enter();
+    rig.down(PLAY_PAUSE);
+    rig.key(ALT, false);
+    rig.expect(&["HideOverlay"]);
+    rig.expect_silence();
+    assert!(!rig.is_free());
+    rig.up();
+    rig.expect(&["Release"]);
+    assert!(rig.is_free());
+    rig.expect_silence();
+}
+
+#[test]
+fn a_palm_runs_nothing() {
+    let Some(mut rig) = Rig::start() else { return };
+    rig.enter();
+    rig.down(PLAY_PAUSE);
+    rig.frame(&[(Abs::ABS_MT_TOOL_TYPE, 2)]);
+    rig.up();
+    rig.down(PLAY_PAUSE);
+    rig.up();
+    rig.expect_silence();
+    rig.leave();
+}
+
+#[test]
+fn the_touchpad_is_free_after_every_kind_of_exit() {
+    for signal in [libc::SIGKILL, libc::SIGTERM, libc::SIGINT] {
+        let Some(mut rig) = Rig::start() else { return };
+        assert!(rig.is_free());
+        rig.enter();
+        rig.down(RIGHT);
+        assert!(!rig.is_free());
+        rig.signal(signal);
+        let status = rig.daemon.wait().unwrap();
+        assert_eq!(status.success(), signal != libc::SIGKILL, "{status}");
+        assert!(rig.is_free());
+    }
+}
+
+#[test]
+fn survives_unplugging() {
+    let Some(mut rig) = Rig::start() else { return };
+    rig.enter();
+    rig.down(PLAY_PAUSE);
+    rig.expect_silence();
+    rig.unplug("pad");
+    rig.pad = None;
+    rig.expect_log("lost the touchpad");
+    rig.plug_pad();
+    rig.expect_log("touchpad: ");
+    assert!(!rig.is_free());
+    rig.down(RIGHT);
+    rig.slide([96.0, 29.0]);
+    rig.expect(&["Adjust { level: Volume, percent: 2 }"]);
+    rig.up();
+
+    rig.unplug("keyboard");
+    rig.keyboard = None;
+    rig.expect(&["HideOverlay", "Release"]);
+    rig.plug_keyboard();
+    rig.expect_log("keyboard: ");
+    rig.enter();
+    rig.leave();
+}
+
+#[test]
+fn survives_dropped_events() {
+    let Some(mut rig) = Rig::start() else { return };
+    rig.enter();
+    rig.down(RIGHT);
+    rig.signal(libc::SIGSTOP);
+    for i in 0..5000 {
+        rig.slide([96.0, 20.0 + (i % 10) as f32]);
+    }
+    rig.up();
+    rig.signal(libc::SIGCONT);
+    rig.expect_silence();
+    rig.down(RIGHT);
+    rig.slide([96.0, 29.0]);
+    rig.expect(&["Adjust { level: Volume, percent: 2 }"]);
+    rig.up();
+
+    rig.signal(libc::SIGSTOP);
+    for _ in 0..5000 {
+        rig.key(A, true);
+        rig.key(A, false);
+    }
+    rig.key(ALT, false);
+    rig.signal(libc::SIGCONT);
+    rig.expect(&["HideOverlay", "Release"]);
+    rig.enter();
+    rig.leave();
+}
+
+#[test]
+fn follows_the_config_file() {
+    let button = |action| {
+        format!("[edges.top.behavior]\nbuttons = [{{ label = \"B\", action = \"{action}\" }}]\n")
+    };
+    let Some(mut rig) = Rig::start() else { return };
+    let press = |rig: &mut Rig, output: &str| {
+        rig.enter();
+        rig.down(PLAY_PAUSE);
+        rig.up();
+        rig.expect(&[output]);
+        rig.leave();
+    };
+    press(&mut rig, "Run(PlayPause)");
+
+    // Rimkey's config folder did not exist until now.
+    rig.write_config(&button("next_track"));
+    rig.expect_log("config reloaded");
+    press(&mut rig, "Run(NextTrack)");
+
+    rig.write_config("overlay_delay_ms = -1");
+    rig.expect_log("config not loaded");
+    press(&mut rig, "Run(NextTrack)");
+
+    let path = rig.folder.join("config/rimkey/config.toml");
+    let new = path.with_extension("new");
+    fs::write(&new, button("previous_track")).unwrap();
+    fs::rename(&new, &path).unwrap();
+    rig.expect_log("config reloaded");
+    press(&mut rig, "Run(PreviousTrack)");
+
+    rig.write_config("trigger_key = \"right_ctrl\"");
+    rig.expect_log("config reloaded");
+    rig.key(ALT, true);
+    rig.key(ALT, false);
+    rig.expect_silence();
+    rig.key(KeyCode::KEY_RIGHTCTRL, true);
+    rig.expect(&["Grab", "ShowOverlay"]);
+}
+
+#[test]
+fn says_why_it_cannot_start() {
+    let Some(rig) = Rig::start() else { return };
+    let start = |command: &mut Command| {
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        String::from_utf8(output.stderr).unwrap()
+    };
+    assert_eq!(start(&mut rig.command()), "Rimkey is already running.\n");
+
+    let elsewhere = rig.folder.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let mut command = rig.command();
+    command.env("XDG_RUNTIME_DIR", &elsewhere);
+    let pad = rig.folder.join("pad");
+    let keyboard = rig.folder.join("keyboard");
+    for (flag, path, problem) in [
+        ("--touchpad", &keyboard, "is not a touchpad."),
+        ("--keyboard", &pad, "is not a keyboard."),
+        ("--touchpad", &elsewhere.join("none"), "No such file"),
+    ] {
+        let mut command = rig.command();
+        command
+            .env("XDG_RUNTIME_DIR", &elsewhere)
+            .arg(flag)
+            .arg(path);
+        let message = start(&mut command);
+        assert!(message.contains(problem), "{message}");
+    }
+
+    rig.write_config("nonsense = 1");
+    let message = start(&mut command);
+    assert!(message.contains("rimkey/config.toml: "), "{message}");
+}
+
+/// Prints how long the daemon takes from a touch to an output.
+#[test]
+fn latency() {
+    let Some(mut rig) = Rig::start() else { return };
+    rig.enter();
+    rig.down(RIGHT);
+    let mut delays: Vec<_> = (1..=200)
+        .map(|i| {
+            thread::sleep(Duration::from_millis(7));
+            let sent = Instant::now();
+            rig.slide([96.0, if i % 2 == 0 { 30.0 } else { 29.0 }]);
+            let (_, received) = rig.outputs.recv_timeout(TIMEOUT).unwrap();
+            received - sent
+        })
+        .collect();
+    delays.sort();
+    println!("median {:?}, worst {:?}", delays[100], delays[199]);
+    assert!(delays[100] < Duration::from_millis(5));
+}
