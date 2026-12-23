@@ -15,7 +15,7 @@ use iced::{
     mouse,
 };
 
-use super::focus::focus;
+use super::focus::{focus, focus_as};
 use super::state::{
     BehaviorKind, EdgeText, Field, IDLE_LIMIT_SECONDS, Message, Notice, Page, Problem, Question,
     Recording, SAMPLES, Settings, Take,
@@ -37,6 +37,9 @@ const PANEL: Color = Color::from_rgb8(0x19, 0x19, 0x1b);
 const CONTROL: Color = Color::from_rgb8(0x23, 0x23, 0x25);
 const LIFTED: Color = Color::from_rgb8(0x30, 0x30, 0x33);
 const MUTED: Color = Color::from_rgb8(0x85, 0x85, 0x8b);
+
+/// The button that says no to a question.
+pub const CANCEL: &str = "cancel";
 
 const PAGE_PADDING: f32 = 24.0;
 const PANEL_WIDTH: f32 = 412.0;
@@ -152,43 +155,34 @@ fn footer<'a>(settings: &'a Settings, problems: &[Problem]) -> Element<'a, Messa
                 "Reset to defaults",
             ),
             Question::Overwrite => (
-                "The config file changed after this window opened. Replace it with what you see here?",
+                "The config file changed after this window read it. Replace it, or read it and lose the changes made here?",
                 "Replace the file",
             ),
             _ => ("Close without saving your changes?", "Discard changes"),
         };
-        row![
-            text(ask).size(13).width(Fill),
-            action_button("Cancel", Tone::Quiet, Some(Message::No)),
-            action_button(yes, Tone::Main, Some(Message::Yes)),
-        ]
+        let read = (question == Question::Overwrite)
+            .then(|| action_button("Read the file", Tone::Quiet, Some(Message::Reload)));
+        row![footer_text(ask, INK), cancel_button()]
+            .push(read)
+            .push(action_button(yes, Tone::Main, Some(Message::Yes)))
     } else {
         let changed = settings.changed();
         let idle = settings.recording.is_none();
         let state: Element<'_, Message> = match (problems.first(), &settings.notice) {
             (Some(problem), _) => row![
-                text(format!("Cannot save: {}", describe(settings, problem)))
-                    .size(13)
-                    .color(ERROR)
-                    .width(Fill),
+                footer_text(
+                    format!("Cannot save: {}", describe(settings, problem)),
+                    ERROR
+                ),
                 action_button("Show", Tone::Quiet, Some(Message::ShowProblem)),
             ]
             .spacing(16)
             .align_y(Vertical::Center)
             .width(Fill)
             .into(),
-            (None, Some(Notice::Problem(problem))) => {
-                text(problem).size(13).color(ERROR).width(Fill).into()
-            }
-            (None, Some(Notice::Done(done))) => {
-                text(done).size(13).color(SECONDARY).width(Fill).into()
-            }
-            (None, None) if changed => text("Unsaved changes").size(13).width(Fill).into(),
-            (None, None) => text("No unsaved changes")
-                .size(13)
-                .color(SECONDARY)
-                .width(Fill)
-                .into(),
+            (None, Some(notice)) => notice_text(notice),
+            (None, None) if settings.is_unsaved() => footer_text("Unsaved changes", INK),
+            (None, None) => footer_text("No unsaved changes", SECONDARY),
         };
         let when = |possible, message| (possible && idle).then_some(message);
         row![
@@ -212,10 +206,23 @@ fn footer<'a>(settings: &'a Settings, problems: &[Problem]) -> Element<'a, Messa
         .into()
 }
 
+fn footer_text<'a>(content: impl text::IntoFragment<'a>, color: Color) -> Element<'a, Message> {
+    container(note(content, color)).width(Fill).into()
+}
+
+fn notice_text(notice: &Notice) -> Element<'_, Message> {
+    match notice {
+        Notice::Problem(problem) => footer_text(problem, ERROR),
+        Notice::Done(done) => footer_text(done, SECONDARY),
+    }
+}
+
 fn describe(settings: &Settings, problem: &Problem) -> String {
     let edge = |side, what| format!("{} {what}", side_name(side));
     let shape = |i: usize| match settings.draft.shapes.get(i) {
-        Some(shape) if !shape.name.trim().is_empty() => shape.name.clone(),
+        Some(shape) if !shape.name.trim().is_empty() => {
+            pad_view::shorten(&shape.name, 13.0, SANS, 200.0)
+        }
         _ => format!("Shape number {}", i + 1),
     };
     let place = match problem.field {
@@ -236,7 +243,7 @@ fn broken<'a>(settings: &'a Settings, problem: &'a str) -> Element<'a, Message> 
         column![
             text("This deletes what is in the file now").size(13),
             row![
-                action_button("Cancel", Tone::Quiet, Some(Message::No)),
+                cancel_button(),
                 action_button("Replace the file", Tone::Main, Some(Message::Yes)),
             ]
             .spacing(8),
@@ -256,7 +263,12 @@ fn broken<'a>(settings: &'a Settings, problem: &'a str) -> Element<'a, Message> 
         ]
     };
     let error = container(scrollable(
-        text(problem).size(13).font(MONO).color(ERROR).width(Fill),
+        text(problem)
+            .size(13)
+            .font(MONO)
+            .color(ERROR)
+            .width(Fill)
+            .wrapping(text::Wrapping::WordOrGlyph),
     ))
     .padding(16)
     .width(Fill)
@@ -269,13 +281,19 @@ fn broken<'a>(settings: &'a Settings, problem: &'a str) -> Element<'a, Message> 
         text(settings.path.display().to_string())
             .size(13)
             .font(MONO)
-            .color(SECONDARY),
+            .color(SECONDARY)
+            .wrapping(text::Wrapping::WordOrGlyph),
         error,
         choices.spacing(12),
     ]
+    .push(settings.notice.as_ref().map(notice_text))
     .spacing(16)
     .max_width(720);
-    container(page).padding(40).center_x(Fill).into()
+    let page = container(page).padding(40).center_x(Fill);
+    scroll(
+        "broken",
+        column![].push(touchpad_banner(settings)).push(page),
+    )
 }
 
 fn page<'a>(
@@ -420,7 +438,7 @@ fn touchpad_banner(settings: &Settings) -> Option<Element<'_, Message>> {
             .into()
     });
     let until_then = format!(
-        "Until then the picture is {} x {} mm and shapes cannot be recorded",
+        "Until then the picture is {:.0} x {:.0} mm, shapes cannot be recorded and sizes cannot be checked",
         settings.pad.width_mm, settings.pad.height_mm
     );
     let copy = settings
@@ -572,7 +590,7 @@ fn edge_panel<'a>(
         error_of(problems, Field::Color(side)),
     ));
     if let Behavior::Buttons(buttons) = &edge.behavior {
-        panel = panel.push(button_list(buttons, side, problems));
+        panel = panel.push(button_list(buttons, &texts.commands, side, problems));
     }
     panel.into()
 }
@@ -622,6 +640,7 @@ fn color_field<'a>(
 
 fn button_list<'a>(
     buttons: &'a [Button],
+    commands: &[String],
     side: Side,
     problems: &[Problem],
 ) -> Element<'a, Message> {
@@ -633,7 +652,7 @@ fn button_list<'a>(
                 Message::ButtonLabel(i, label)
             }),
             pick(
-                actions(&button.action),
+                actions(commands.get(i)),
                 action_name(&button.action),
                 Length::Fixed(144.0),
                 move |action| Message::ButtonAction(i, action)
@@ -718,7 +737,10 @@ fn shapes_page<'a>(settings: &'a Settings, problems: &[Problem]) -> Element<'a, 
         container(controls).padding([16, 24])
     ];
     let panel = match settings.draft.shapes.get(settings.shape) {
-        Some(shape) => shape_panel(shape, settings.shape, problems, can_record),
+        Some(shape) => {
+            let command = settings.shape_commands.get(settings.shape);
+            shape_panel(shape, settings.shape, command, problems, can_record)
+        }
         None => shape_tips(),
     };
     page(left, panel)
@@ -788,6 +810,7 @@ fn shape_tile(shape: &Shape, index: usize, selected: bool, size: Size) -> Elemen
 fn shape_panel<'a>(
     shape: &'a Shape,
     index: usize,
+    command: Option<&String>,
     problems: &[Problem],
     can_record: bool,
 ) -> Element<'a, Message> {
@@ -813,7 +836,7 @@ fn shape_panel<'a>(
         field(
             "Action",
             pick(
-                actions(&shape.action),
+                actions(command),
                 action_name(&shape.action),
                 Fill,
                 Message::ShapeAction
@@ -1142,7 +1165,16 @@ fn control_text<'a>(label: impl text::IntoFragment<'a>) -> text::Text<'a> {
 }
 
 fn action_button<'a>(label: &'a str, tone: Tone, message: Option<Message>) -> Element<'a, Message> {
-    let content = button(control_text(label))
+    press(plain_button(label, tone), message)
+}
+
+fn cancel_button<'a>() -> Element<'a, Message> {
+    let content = plain_button("Cancel", Tone::Quiet).on_press(Message::No);
+    focus_as(CANCEL, content, |key| pressed(key).then_some(Message::No))
+}
+
+fn plain_button(label: &str, tone: Tone) -> button::Button<'_, Message> {
+    button(control_text(label))
         .padding([8, 16])
         .style(move |_, status| {
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -1156,8 +1188,7 @@ fn action_button<'a>(label: &'a str, tone: Tone, message: Option<Message>) -> El
                 (Tone::Quiet, true) => (LIFTED, INK),
             };
             flat(background, ink)
-        });
-    press(content, message)
+        })
 }
 
 fn choice_button<'a>(
@@ -1435,7 +1466,11 @@ fn under_field<'a>(content: impl text::IntoFragment<'a>, color: Color) -> Elemen
 }
 
 fn note<'a>(content: impl text::IntoFragment<'a>, color: Color) -> Element<'a, Message> {
-    text(content).size(13).color(color).into()
+    text(content)
+        .size(13)
+        .color(color)
+        .wrapping(text::Wrapping::WordOrGlyph)
+        .into()
 }
 
 #[derive(Clone)]
@@ -1539,13 +1574,10 @@ fn trigger_key_name(key: TriggerKey) -> &'static str {
     }
 }
 
-/// Every Action. A custom command keeps its text.
-fn actions(current: &Action) -> Vec<Choice<Action>> {
-    let command = match current {
-        Action::Command { .. } => current.clone(),
-        _ => Action::Command {
-            command: String::new(),
-        },
+/// Every Action, with the last custom command.
+fn actions(command: Option<&String>) -> Vec<Choice<Action>> {
+    let command = Action::Command {
+        command: command.cloned().unwrap_or_default(),
     };
     [
         Action::Screenshot,

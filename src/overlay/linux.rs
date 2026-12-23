@@ -129,3 +129,19 @@ fn after(delay: Duration, message: Message) -> Task<Message> {
     });
     Task::future(wait).then(|message| message.map_or_else(|_| Task::none(), Task::done))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::overlay::PAD_SIZE;
+
+    #[test]
+    fn the_overlay_takes_no_input() {
+        for surface in [Surface::Pad(PAD_SIZE), Surface::Compact, Surface::Note] {
+            let settings = surface_settings(surface);
+            assert!(settings.events_transparent, "{surface:?}");
+            let keyboard = settings.keyboard_interactivity;
+            assert_eq!(keyboard, KeyboardInteractivity::None, "{surface:?}");
+        }
+    }
+}

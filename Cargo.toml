@@ -52,6 +52,9 @@ features = [
 [build-dependencies]
 winresource = { version = "0.1", default-features = false }
 
+[dev-dependencies]
+iced_runtime = "0.14"
+
 # softbuffer 0.4.8 commits opaque Wayland buffers. This copy uses Argb8888 so the Overlay can be transparent.
 [patch.crates-io]
 softbuffer = { path = "vendor/softbuffer" }

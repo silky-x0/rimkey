@@ -1,9 +1,10 @@
 //! What the settings window knows and how each Message changes it. No window, no touchpad.
 
+use std::fs;
 use std::path::PathBuf;
 
 use crate::config::{
-    self, Action, BUTTON_COUNT, Behavior, Button, Color, Config, Edge, MAX_SAMPLE_POINTS,
+    self, Action, BUTTON_COUNT, Behavior, Button, Color, Config, Edge, Edges, MAX_SAMPLE_POINTS,
     MIN_CANVAS_MM, Shape, TriggerKey,
 };
 use crate::geometry::{Layout, Pad, Point, Side, Zone};
@@ -13,6 +14,15 @@ use crate::shapes;
 
 pub const SAMPLES: usize = 3;
 pub const IDLE_LIMIT_SECONDS: u8 = 20;
+/// Assumed while there is no touchpad to ask.
+const USUAL_PAD: Pad = Pad {
+    width_mm: 100.0,
+    height_mm: 52.0,
+};
+const LARGEST_PAD: Pad = Pad {
+    width_mm: *config::PAD_WIDTH_MM.end(),
+    height_mm: *config::PAD_HEIGHT_MM.end(),
+};
 
 pub struct Settings {
     pub path: PathBuf,
@@ -25,10 +35,14 @@ pub struct Settings {
     pub first_run: bool,
     /// Why the config file could not be read. Nothing is saved while this is set.
     pub broken: Option<String>,
+    /// The text of the file when it was last read or written.
+    file: Option<String>,
     pub saved: Config,
     pub draft: Config,
     pub delay_text: String,
     pub edge_texts: [EdgeText; 4],
+    /// The last custom command of each Shape, for when the user comes back to it.
+    pub shape_commands: Vec<String>,
     pub page: Page,
     pub zone: Zone,
     pub shape: usize,
@@ -45,6 +59,8 @@ pub struct EdgeText {
     pub seek: String,
     /// The Buttons this edge had, in case the user comes back to a Button Row.
     buttons: Vec<Button>,
+    /// The last custom command of each of them.
+    pub commands: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,17 +205,36 @@ pub enum Message {
 
 impl Edge {
     fn text(&self) -> EdgeText {
+        let buttons = match &self.behavior {
+            Behavior::Buttons(buttons) => buttons.clone(),
+            _ => vec![new_button()],
+        };
         EdgeText {
             color: String::from(self.color),
             seek: match self.behavior {
                 Behavior::Seek { seconds } => seconds.to_string(),
                 _ => "5".into(),
             },
-            buttons: match &self.behavior {
-                Behavior::Buttons(buttons) => buttons.clone(),
-                _ => vec![new_button()],
-            },
+            commands: buttons.iter().map(|b| command_of(&b.action)).collect(),
+            buttons,
         }
+    }
+}
+
+fn command_of(action: &Action) -> String {
+    match action {
+        Action::Command { command } => command.clone(),
+        _ => String::new(),
+    }
+}
+
+/// `USUAL_PAD`, larger if `edges` would not fit it.
+fn pad_around(edges: &Edges) -> Pad {
+    let canvas = Layout::new(edges, USUAL_PAD).canvas();
+    let missing = |room: f32| (MIN_CANVAS_MM - room).max(0.0).ceil();
+    Pad {
+        width_mm: USUAL_PAD.width_mm + missing(canvas.width()),
+        height_mm: USUAL_PAD.height_mm + missing(canvas.height()),
     }
 }
 
@@ -227,13 +262,7 @@ impl Settings {
     pub fn new(path: PathBuf, pad: Result<Pad, String>) -> Self {
         let (pad, pad_problem) = match pad {
             Ok(pad) => (pad, None),
-            Err(problem) => {
-                let usual = Pad {
-                    width_mm: 100.0,
-                    height_mm: 52.0,
-                };
-                (usual, Some(without_code(&problem).into()))
-            }
+            Err(problem) => (USUAL_PAD, Some(without_code(&problem).into())),
         };
         let config = Config::default();
         let mut settings = Self {
@@ -243,8 +272,10 @@ impl Settings {
             pad,
             pad_problem,
             broken: None,
+            file: None,
             delay_text: String::new(),
             edge_texts: Side::ALL.map(|side| config.edges.get(side).text()),
+            shape_commands: Vec::new(),
             saved: config.clone(),
             draft: config,
             page: Page::Zones,
@@ -259,8 +290,22 @@ impl Settings {
         settings
     }
 
+    fn text_on_disk(&self) -> Option<String> {
+        fs::read_to_string(&self.path).ok()
+    }
+
     fn load(&mut self) {
-        match Config::load(&self.path, self.pad) {
+        self.file = self.text_on_disk();
+        let mut loaded = Config::load(&self.path, self.pad);
+        // The size of the touchpad is only a guess then, and so is a problem with it.
+        if self.pad_problem.is_some()
+            && loaded.is_err()
+            && let Ok(config) = Config::load(&self.path, LARGEST_PAD)
+        {
+            self.pad = pad_around(&config.edges);
+            loaded = Ok(config);
+        }
+        match loaded {
             Ok(config) => {
                 self.broken = None;
                 self.saved = config.clone();
@@ -273,6 +318,8 @@ impl Settings {
     fn set_draft(&mut self, config: Config) {
         self.delay_text = config.overlay_delay_ms.to_string();
         self.edge_texts = Side::ALL.map(|side| config.edges.get(side).text());
+        let shapes = config.shapes.iter();
+        self.shape_commands = shapes.map(|shape| command_of(&shape.action)).collect();
         self.shape = self.shape.min(config.shapes.len().saturating_sub(1));
         self.draft = config;
     }
@@ -281,14 +328,14 @@ impl Settings {
         match pad {
             Ok(pad) => {
                 let reload = pad != self.pad && (self.broken.is_some() || !self.changed());
-                let on_disk = Config::load(&self.path, self.pad);
-                let saved_is_on_disk = on_disk.is_ok_and(|config| config == self.saved);
                 self.pad = pad;
                 self.pad_problem = None;
                 self.notice = Some(Notice::Done("Touchpad found".into()));
                 if reload {
                     self.load();
-                } else if saved_is_on_disk && let Ok(config) = Config::load(&self.path, pad) {
+                } else if self.text_on_disk() == self.file
+                    && let Ok(config) = Config::load(&self.path, pad)
+                {
                     // The defaults of missing settings depend on the size.
                     self.saved = config;
                 }
@@ -318,8 +365,14 @@ impl Settings {
         // While the file is broken there is no draft to change, only the choice to replace it.
         if self.broken.is_some() {
             match message {
-                Message::Reload => self.load(),
-                Message::Ask(question) => self.question = Some(question),
+                Message::Reload => {
+                    self.notice = None;
+                    self.load();
+                }
+                Message::Ask(question) => {
+                    self.notice = None;
+                    self.question = Some(question);
+                }
                 Message::Yes if self.question == Some(Question::ReplaceBroken) => {
                     self.question = None;
                     match Config::defaults_for(self.pad) {
@@ -358,32 +411,46 @@ impl Settings {
                 return;
             }
             Message::Undo => {
+                self.question = None;
                 if let Some(recording) = &mut self.recording {
-                    recording.strokes.pop();
-                    recording.results.pop();
+                    if !recording.too_short {
+                        recording.strokes.pop();
+                        recording.results.pop();
+                    }
                     recording.too_short = false;
                     recording.idle_seconds = 0;
                 }
                 return;
             }
             Message::Redo => {
+                self.question = None;
                 if let Some(recording) = &mut self.recording {
                     *recording = Recording::new(recording.take);
                 }
                 return;
             }
-            Message::Accept => return self.accept(),
+            Message::Accept => {
+                self.question = None;
+                return self.accept();
+            }
             Message::CopyCommand => {
                 return self.notice = Some(Notice::Done("Command copied".into()));
             }
-            Message::Escape if self.recording.is_some() => {
+            Message::Escape if self.recording.is_some() && self.question.is_none() => {
                 return self.update(Message::StopRecording);
             }
             Message::Escape | Message::No => return self.question = None,
-            Message::CloseRequested if self.recording.is_some() || !self.changed() => {
-                return self.closing = true;
+            Message::CloseRequested => {
+                if self.is_capturing() {
+                    self.recording = None;
+                }
+                if self.is_unsaved() {
+                    self.question = Some(Question::Close);
+                } else {
+                    self.closing = true;
+                }
+                return;
             }
-            Message::CloseRequested => return self.question = Some(Question::Close),
             Message::FocusNext
             | Message::FocusPrevious
             | Message::ScrollToFocus(_)
@@ -391,7 +458,8 @@ impl Settings {
             | Message::CheckTouchpad => return,
             _ => {}
         }
-        if self.recording.is_some() {
+        // The only question during a recording is whether to close the window.
+        if self.recording.is_some() && !matches!(message, Message::Yes) {
             return;
         }
         self.notice = None;
@@ -409,10 +477,14 @@ impl Settings {
             Message::Shape(index) => self.shape = index,
             Message::ShapeEnabled(enabled) => self.edit_shape(|shape| shape.enabled = enabled),
             Message::ShapeName(name) => self.edit_shape(|shape| shape.name = name),
-            Message::ShapeAction(action) => self.edit_shape(|shape| shape.action = action),
+            Message::ShapeAction(action) => {
+                remember(&mut self.shape_commands, self.shape, &action);
+                self.edit_shape(|shape| shape.action = action);
+            }
             Message::DeleteShape => {
                 if self.shape < self.draft.shapes.len() {
                     self.draft.shapes.remove(self.shape);
+                    self.shape_commands.remove(self.shape);
                     self.shape = self.shape.min(self.draft.shapes.len().saturating_sub(1));
                 }
             }
@@ -421,6 +493,10 @@ impl Settings {
                 self.recording = Some(Recording::new(take));
             }
             Message::Save => self.save(),
+            Message::Reload => {
+                self.load();
+                self.notice = Some(Notice::Done("The file is read again".into()));
+            }
             Message::Revert => self.set_draft(self.saved.clone()),
             Message::Ask(question) => self.question = Some(question),
             Message::Yes => match answered {
@@ -496,7 +572,7 @@ impl Settings {
             }
             message => {
                 if let Behavior::Buttons(buttons) = &mut edge.behavior {
-                    edit_buttons(buttons, message);
+                    edit_buttons(buttons, &mut text.commands, message);
                 }
             }
         }
@@ -526,12 +602,13 @@ impl Settings {
                 )));
             }
             RecordEvent::Lift => {
-                let stroke = std::mem::take(&mut recording.stroke);
+                // Thinning shortens a stroke a little, and the file gets the thinned one.
+                let stroke = thinned(std::mem::take(&mut recording.stroke));
                 recording.too_short = shapes::length(&stroke) < shapes::MIN_LENGTH_MM;
                 if recording.too_short {
                     return;
                 }
-                recording.strokes.push(thinned(stroke));
+                recording.strokes.push(stroke);
                 let (stroke, shapes) = (recording.strokes.last(), &self.draft.shapes);
                 if recording.take == Take::Try {
                     let matched = stroke.and_then(|stroke| shapes::recognise(stroke, shapes));
@@ -570,6 +647,7 @@ impl Settings {
             samples,
         });
         self.shape = shapes.len() - 1;
+        self.shape_commands.push(String::new());
     }
 
     fn second_passed(&mut self) {
@@ -590,13 +668,19 @@ impl Settings {
         self.draft != self.saved || !self.problems().is_empty()
     }
 
+    /// Whether closing the window would lose something.
+    pub fn is_unsaved(&self) -> bool {
+        self.recording.as_ref().is_some_and(Recording::is_complete) || self.changed()
+    }
+
     fn save(&mut self) {
         if !self.changed() || !self.problems().is_empty() {
             return;
         }
-        match Config::load(&self.path, self.pad) {
-            Ok(on_disk) if on_disk == self.saved => self.write(),
-            _ => self.question = Some(Question::Overwrite),
+        if self.text_on_disk() == self.file {
+            self.write();
+        } else {
+            self.question = Some(Question::Overwrite);
         }
     }
 
@@ -604,9 +688,14 @@ impl Settings {
         match self.draft.save(&self.path, self.pad) {
             Ok(()) => {
                 self.broken = None;
+                self.file = self.text_on_disk();
                 self.saved = self.draft.clone();
                 self.first_run = false;
-                self.notice = Some(Notice::Done("Saved".into()));
+                let text = match self.pad_problem {
+                    Some(_) => "Saved, but the sizes are not checked against your touchpad",
+                    None => "Saved",
+                };
+                self.notice = Some(Notice::Done(text.into()));
             }
             Err(error) => {
                 self.notice = Some(Notice::Problem(format!(
@@ -716,19 +805,34 @@ fn warnings(recording: &Recording, shapes: &[Shape]) -> Vec<String> {
     warnings
 }
 
-fn edit_buttons(buttons: &mut Vec<Button>, message: Message) {
+fn remember(commands: &mut [String], index: usize, action: &Action) {
+    if let (Some(last), Action::Command { command }) = (commands.get_mut(index), action) {
+        last.clone_from(command);
+    }
+}
+
+/// `commands` has the last custom command of each Button.
+fn edit_buttons(buttons: &mut Vec<Button>, commands: &mut Vec<String>, message: Message) {
     match message {
-        Message::AddButton if buttons.len() < *BUTTON_COUNT.end() => buttons.push(new_button()),
+        Message::AddButton if buttons.len() < *BUTTON_COUNT.end() => {
+            buttons.push(new_button());
+            commands.push(String::new());
+        }
         Message::RemoveButton(i) if buttons.len() > *BUTTON_COUNT.start() && i < buttons.len() => {
             buttons.remove(i);
+            commands.remove(i);
         }
-        Message::SwapButton(i) if i + 1 < buttons.len() => buttons.swap(i, i + 1),
+        Message::SwapButton(i) if i + 1 < buttons.len() => {
+            buttons.swap(i, i + 1);
+            commands.swap(i, i + 1);
+        }
         Message::ButtonLabel(i, label) => {
             if let Some(button) = buttons.get_mut(i) {
                 button.label = label;
             }
         }
         Message::ButtonAction(i, action) => {
+            remember(commands, i, &action);
             if let Some(button) = buttons.get_mut(i) {
                 button.action = action;
             }
@@ -1116,6 +1220,131 @@ mod tests {
             matches!(&settings.notice, Some(Notice::Problem(text)) if text.contains("unplugged"))
         );
         assert!(!settings.changed());
+    }
+
+    #[test]
+    fn closing_never_drops_work_without_a_question() {
+        let mut rig = Rig::new("close-edits");
+        rig.send([Message::Delay("300".into()), Message::Record(Take::Try)]);
+        let settings = rig.send([Message::CloseRequested]);
+        assert_eq!(settings.recording, None);
+        assert_eq!(settings.question, Some(Question::Close));
+        assert!(!settings.closing);
+        assert!(rig.send([Message::Yes]).closing);
+
+        let mut rig = Rig::new("close-samples");
+        rig.send([Message::Record(Take::NewShape)]);
+        for _ in 0..3 {
+            rig.draw(&cup());
+        }
+        let settings = rig.send([Message::CloseRequested]);
+        assert!(!settings.closing);
+        assert_eq!(settings.question, Some(Question::Close));
+        // Esc answers the question first, and the Samples stay.
+        let settings = rig.send([Message::Escape]);
+        assert_eq!(settings.question, None);
+        assert!(settings.recording.is_some());
+        rig.send([Message::CloseRequested, Message::Accept]);
+        assert_eq!(rig.settings.question, None);
+        assert_eq!(rig.settings.draft.shapes.len(), 4);
+
+        let mut rig = Rig::new("close-samples-anyway");
+        rig.send([Message::Record(Take::NewShape)]);
+        for _ in 0..3 {
+            rig.draw(&cup());
+        }
+        assert!(rig.send([Message::CloseRequested, Message::Yes]).closing);
+
+        // Nothing to lose.
+        let mut rig = Rig::new("close-unfinished");
+        rig.send([Message::Record(Take::NewShape)]);
+        rig.draw(&cup());
+        assert!(rig.send([Message::CloseRequested]).closing);
+    }
+
+    #[test]
+    fn a_stroke_that_is_accepted_can_be_saved() {
+        // Long only by its jitter, which thinning takes away.
+        let shaky = |i| [i as f32 * 0.0022, if i % 2 == 0 { 0.0 } else { 0.5 }];
+        let shaky: Vec<Point> = (0..1998).map(shaky).collect();
+        assert!(shapes::length(&shaky) > shapes::MIN_LENGTH_MM);
+        let mut rig = Rig::new("thinned");
+        rig.send([Message::Record(Take::NewShape)]);
+        assert!(rig.draw(&shaky).recording.as_ref().unwrap().too_short);
+
+        // Slow half circles, barely long enough, on the grid of a touchpad.
+        for count in (1000..2500).step_by(151) {
+            for tenth in 0..12 {
+                let radius = (5.0 + tenth as f32 / 20.0) / std::f32::consts::PI;
+                let point = |i: i32| {
+                    let angle = i as f32 / count as f32 * std::f32::consts::PI;
+                    [angle.cos(), angle.sin()].map(|v| (radius * v * 32.0).round() / 32.0)
+                };
+                let stroke: Vec<Point> = (0..count).map(point).collect();
+                rig.send([Message::Escape, Message::Record(Take::NewShape)]);
+                for _ in 0..3 {
+                    rig.draw(&stroke);
+                }
+                let settings = rig.send([Message::Accept]);
+                assert_eq!(settings.problems(), [], "{count} points, radius {radius}");
+                rig.send([Message::Escape, Message::Revert]);
+            }
+        }
+    }
+
+    #[test]
+    fn undo_after_a_stroke_that_was_too_short_keeps_the_good_ones() {
+        let mut rig = Rig::new("undo-short");
+        rig.send([Message::Record(Take::NewShape)]);
+        rig.draw(&cup());
+        rig.draw(&[[0.0, 0.0], [1.0, 0.0]]);
+        let recording = |settings: &Settings| {
+            let recording = settings.recording.as_ref().unwrap();
+            (recording.strokes.len(), recording.too_short)
+        };
+        assert_eq!(recording(&rig.settings), (1, true));
+        assert_eq!(recording(rig.send([Message::Undo])), (1, false));
+        assert_eq!(recording(rig.send([Message::Undo])), (0, false));
+    }
+
+    #[test]
+    fn a_file_changed_elsewhere_can_be_read_instead() {
+        let mut rig = Rig::new("read-instead");
+        let other = "overlay_delay_ms = 7";
+        fs::write(&rig.settings.path, other).unwrap();
+        rig.send([Message::Delay("300".into()), Message::Save]);
+        let settings = rig.send([Message::Reload]);
+        assert_eq!(settings.question, None);
+        assert_eq!(settings.delay_text, "7");
+        assert!(!settings.changed());
+        assert_eq!(fs::read_to_string(&settings.path).unwrap(), other);
+    }
+
+    #[test]
+    fn saving_without_a_touchpad_says_that_nothing_was_checked() {
+        let mut rig = Rig::new("save-unchecked");
+        let path = rig.settings.path.clone();
+        rig.settings = Settings::new(path, Err("gone".into()));
+        let settings = rig.send([Message::Delay("300".into()), Message::Save]);
+        assert!(!settings.changed());
+        let said = |settings: &Settings| match &settings.notice {
+            Some(Notice::Done(text) | Notice::Problem(text)) => text.clone(),
+            None => String::new(),
+        };
+        assert!(said(settings).contains("touchpad"), "{}", said(settings));
+
+        // The touchpad turns out to be smaller, which is no change to the file.
+        rig.send([LEFT, Message::Size(60.0), Message::Save]);
+        rig.send([Message::Size(61.0)]);
+        let small = Pad {
+            width_mm: 60.0,
+            ..PAD
+        };
+        let settings = rig.send([Message::Pad(Ok(small))]);
+        assert!(!settings.problems().is_empty());
+        let settings = rig.send([Message::Size(20.0), Message::Save]);
+        assert_eq!((settings.question, settings.changed()), (None, false));
+        assert_eq!(said(settings), "Saved");
     }
 
     #[test]
