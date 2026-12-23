@@ -162,7 +162,7 @@ impl Default for Edges {
             right: edge(12.0, [0x4d, 0xa3, 0xff], Behavior::Volume),
             top: edge(
                 10.0,
-                [0x9b, 0x8c, 0xff],
+                [0xe5, 0x73, 0x8f],
                 Behavior::Buttons(vec![
                     button("Screenshot", Action::Screenshot),
                     button("Play/Pause", Action::PlayPause),
