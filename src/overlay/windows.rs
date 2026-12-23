@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
 use iced::advanced::graphics;
@@ -18,7 +18,7 @@ use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
-use super::{Event, FAILURE_SIZE, FAILURE_TIME, State, Surface};
+use super::{Event, State, Surface, Waited};
 use crate::pad_view;
 use crate::platform::Tray;
 
@@ -26,12 +26,17 @@ pub const CLASS: PCWSTR = w!("RimkeyOverlay");
 const DISTANCE_FROM_TASKBAR: f32 = 16.0;
 const STANDARD_DPI: f32 = 96.0;
 const TEXT_SIZE: f32 = 16.0;
-const EVENTS: u32 = WM_APP;
-const FAILURE_OVER: usize = 1;
+const MESSAGES: u32 = WM_APP;
+
+enum Message {
+    Event(Box<Event>),
+    Waited(Waited),
+}
 
 struct Overlay {
     window: HWND,
-    events: Receiver<Event>,
+    messages: Receiver<Message>,
+    sender: Sender<Message>,
     state: State,
     renderer: Renderer,
     cache: Cache,
@@ -55,7 +60,7 @@ thread_local! {
 pub fn run(mut events: UnboundedReceiver<Event>) -> Result<(), String> {
     let window = open().map_err(|error| error.message())?;
     let _tray = Tray::new()?;
-    let (sender, received) = channel();
+    let (sender, messages) = channel();
     let target = window.0 as isize;
     let mut fonts = graphics::text::font_system()
         .write()
@@ -72,24 +77,21 @@ pub fn run(mut events: UnboundedReceiver<Event>) -> Result<(), String> {
     .ok_or("the overlay cannot draw")?;
     OVERLAY.set(Some(Overlay {
         window,
-        events: received,
+        messages,
+        sender: sender.clone(),
         state: State::default(),
         renderer,
         cache: Cache::default(),
         shown: None,
     }));
     thread::spawn(move || {
-        let post = |message| {
-            // SAFETY: the messages carry no pointers.
-            let _ = unsafe { PostMessageW(Some(HWND(target as _)), message, WPARAM(0), LPARAM(0)) };
-        };
         while let Some(event) = block_on(events.next()) {
-            if sender.send(event).is_err() {
+            if sender.send(Message::Event(event.into())).is_err() {
                 return;
             }
-            post(EVENTS);
+            post(target, MESSAGES);
         }
-        post(WM_CLOSE);
+        post(target, WM_CLOSE);
     });
     let mut message = MSG::default();
     // SAFETY: `message` is valid.
@@ -101,6 +103,11 @@ pub fn run(mut events: UnboundedReceiver<Event>) -> Result<(), String> {
     }
     OVERLAY.set(None);
     Ok(())
+}
+
+fn post(window: isize, message: u32) {
+    // SAFETY: the messages carry no pointers.
+    let _ = unsafe { PostMessageW(Some(HWND(window as _)), message, WPARAM(0), LPARAM(0)) };
 }
 
 fn open() -> windows::core::Result<HWND> {
@@ -137,24 +144,18 @@ unsafe extern "system" fn on_message(
     value: WPARAM,
     pointer: LPARAM,
 ) -> LRESULT {
-    let update = |change: fn(&mut Overlay)| {
-        OVERLAY.with(|overlay| {
-            if let Ok(mut overlay) = overlay.try_borrow_mut()
-                && let Some(overlay) = overlay.as_mut()
-            {
-                change(overlay);
-                overlay.refresh();
-            }
-        });
-        LRESULT(0)
-    };
     match message {
-        EVENTS => update(Overlay::take_events),
-        WM_TIMER if value.0 == FAILURE_OVER => update(|overlay| {
-            // SAFETY: the window belongs to this thread.
-            let _ = unsafe { KillTimer(Some(overlay.window), FAILURE_OVER) };
-            overlay.state.failure = None;
-        }),
+        MESSAGES => {
+            OVERLAY.with(|overlay| {
+                if let Ok(mut overlay) = overlay.try_borrow_mut()
+                    && let Some(overlay) = overlay.as_mut()
+                {
+                    overlay.take_messages();
+                    overlay.refresh();
+                }
+            });
+            LRESULT(0)
+        }
         WM_DESTROY => {
             // SAFETY: takes no pointers.
             unsafe { PostQuitMessage(0) };
@@ -166,14 +167,21 @@ unsafe extern "system" fn on_message(
 }
 
 impl Overlay {
-    fn take_events(&mut self) {
-        while let Ok(event) = self.events.try_recv() {
-            let failures = self.state.failures;
-            self.state.handle(event);
-            if self.state.failures != failures {
-                let time = FAILURE_TIME.as_millis() as u32;
-                // SAFETY: the window belongs to this thread.
-                unsafe { SetTimer(Some(self.window), FAILURE_OVER, time, None) };
+    fn take_messages(&mut self) {
+        while let Ok(message) = self.messages.try_recv() {
+            match message {
+                Message::Event(event) => {
+                    for (time, waited) in self.state.update(*event) {
+                        let (window, sender) = (self.window.0 as isize, self.sender.clone());
+                        thread::spawn(move || {
+                            thread::sleep(time);
+                            if sender.send(Message::Waited(waited)).is_ok() {
+                                post(window, MESSAGES);
+                            }
+                        });
+                    }
+                }
+                Message::Waited(waited) => self.state.finish(waited),
             }
         }
     }
@@ -191,11 +199,7 @@ impl Overlay {
             Some((shown, place)) if shown == surface => place,
             _ => Place::now(),
         };
-        let size = match surface {
-            Surface::Pad(size) => size,
-            Surface::Failure => FAILURE_SIZE,
-        };
-        let image = self.draw(size, place.scale);
+        let image = self.draw(surface.size(), place.scale);
         if let Err(error) = show(self.window, &image, place) {
             eprintln!("cannot show the overlay: {error}");
         }

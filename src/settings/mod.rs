@@ -9,7 +9,7 @@ use iced::futures::channel::mpsc;
 use iced::futures::{Stream, StreamExt};
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::operation;
-use iced::{Element, Event, Size, Subscription, Task, event, task, window};
+use iced::{Element, Event, Size, Subscription, Task, clipboard, event, task, window};
 
 use crate::config::Config;
 use crate::pad_view;
@@ -25,9 +25,13 @@ struct App {
 /// Blocks until the window closes.
 pub fn run() -> Result<(), String> {
     let path = Config::default_path().ok_or("there is no config folder")?;
-    let boot = move || App {
-        settings: Settings::new(path.clone(), platform::pad()),
-        recorder: None,
+    let boot = move || {
+        let mut settings = Settings::new(path.clone(), platform::pad());
+        settings.running = platform::daemon_running();
+        App {
+            settings,
+            recorder: None,
+        }
     };
     let app = iced::application(boot, App::update, App::view);
     pad_view::FONTS
@@ -62,13 +66,23 @@ impl App {
             Message::ScrollToFocus(target) => {
                 return target.map_or_else(Task::none, focus::scroll_to);
             }
+            Message::CopyCommand => {
+                let copy = self.settings.commands().map(clipboard::write);
+                self.settings.update(Message::CopyCommand);
+                return copy.unwrap_or_else(Task::none);
+            }
+            Message::CheckTouchpad => self.settings.update(Message::Pad(platform::pad())),
+            Message::Focused => {
+                let running = platform::daemon_running();
+                self.settings.update(Message::Running(running));
+            }
             message => self.settings.update(message),
         }
         if self.settings.closing {
             self.recorder = None;
             return iced::exit();
         }
-        if self.settings.recording.is_none() {
+        if !self.settings.is_capturing() {
             self.recorder = None;
             return Task::none();
         }
@@ -95,9 +109,9 @@ impl App {
 
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
-            event::listen_with(|event, _, _| shortcut(&event)),
+            event::listen_with(|event, status, _| shortcut(&event, status)),
             window::close_requests().map(|_| Message::CloseRequested),
-            if self.settings.recording.is_some() {
+            if self.settings.is_capturing() {
                 Subscription::run(seconds)
             } else {
                 Subscription::none()
@@ -106,14 +120,18 @@ impl App {
     }
 }
 
-fn shortcut(event: &Event) -> Option<Message> {
+fn shortcut(event: &Event, status: event::Status) -> Option<Message> {
     match event {
-        // Without the focus Esc no longer reaches this window.
-        Event::Window(window::Event::Unfocused) => Some(Message::StopRecording),
+        Event::Window(window::Event::Unfocused) => Some(Message::Unfocused),
+        Event::Window(window::Event::Focused) => Some(Message::Focused),
         Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => match key.as_ref() {
             Key::Named(Named::Tab) if modifiers.shift() => Some(Message::FocusPrevious),
             Key::Named(Named::Tab) => Some(Message::FocusNext),
             Key::Named(Named::Escape) => Some(Message::Escape),
+            // A captured key went to a text field or to the button with the focus.
+            _ if status == event::Status::Captured && !modifiers.command() => None,
+            Key::Named(Named::Backspace) => Some(Message::Undo),
+            Key::Named(Named::Enter) => Some(Message::Accept),
             Key::Character("s") if modifiers.command() => Some(Message::Save),
             _ => None,
         },

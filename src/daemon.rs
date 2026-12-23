@@ -341,7 +341,7 @@ mod tests {
             phase: Phase::Down,
             at: [50.0, 25.0],
         };
-        for (later, input, compact) in [(20, landing, true), (150, Input::Tick, false)] {
+        for (later, input, compact) in [(20, landing, true), (200, Input::Tick, false)] {
             let mut engine = Engine::new(Config::default(), pad);
             let start = Instant::now();
             let trigger = Input::TriggerDown {

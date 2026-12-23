@@ -1,4 +1,5 @@
 //! Shows the Overlay without a touchpad: `cargo run --example overlay -- volume 3`.
+//! `compact-volume` shows the same state in the compact form, and `demo` a short tour.
 
 use std::f32::consts::TAU;
 use std::thread;
@@ -34,11 +35,13 @@ fn main() -> Result<(), String> {
             send(Event::Show {
                 config,
                 layout,
-                compact: false,
+                compact: state.starts_with("compact-"),
             });
         }
-        match state.as_str() {
+        let state = state.trim_start_matches("compact-");
+        match state {
             "idle" => {}
+            "demo" => demo(&send),
             "moving" => {
                 let steps = (seconds * 125.0) as usize;
                 for i in 1..steps {
@@ -47,18 +50,64 @@ fn main() -> Result<(), String> {
                 }
             }
             _ => {
-                for event in events(&state) {
+                for event in events(state) {
                     send(event);
                 }
                 hold();
             }
         }
         send(Event::Hide);
-        if state.ends_with("failure") {
+        if state.starts_with("late") {
             thread::sleep(Duration::from_secs(4));
         }
     });
     overlay::run(rx)
+}
+
+/// Rest, a volume slide, a seek and a circle, at the pace of a hand.
+fn demo(send: &dyn Fn(Event)) {
+    let pause = |ms| thread::sleep(Duration::from_millis(ms));
+    let lift = || send(Event::View(View::default()));
+    let ease = |t: f32| t * t * (3.0 - 2.0 * t);
+    pause(900);
+    for i in 0..=70 {
+        let slid = 14.0 * ease(i as f32 / 70.0);
+        send(touch(Zone::Edge(Side::Right), &[[95.0, 34.0 - slid]], None));
+        send(Event::Status(Status::Level {
+            level: Level::Volume,
+            percent: 42 + (2.0 * slid) as u32,
+            muted: false,
+        }));
+        pause(16);
+    }
+    pause(250);
+    lift();
+    pause(450);
+    let mut sent = 0;
+    for i in 0..=60 {
+        let slid = 26.0 * ease(i as f32 / 60.0);
+        send(touch(
+            Zone::Edge(Side::Bottom),
+            &[[38.0 + slid, 47.0]],
+            None,
+        ));
+        if (slid / 8.0) as i32 > sent {
+            sent += 1;
+            send(Event::Status(Status::Seek { seconds: 5 }));
+        }
+        pause(16);
+    }
+    pause(250);
+    lift();
+    pause(450);
+    for i in 1..=80 {
+        let points = (160.0 * ease(i as f32 / 80.0)) as usize;
+        send(touch(Zone::Canvas, &circle(points.max(1)), None));
+        pause(16);
+    }
+    lift();
+    send(Event::Status(Status::Ran("Circle".into())));
+    pause(1100);
 }
 
 fn circle(points: usize) -> Vec<Point> {
@@ -93,7 +142,8 @@ fn events(state: &str) -> Vec<Event> {
     };
     let slide = |side, at| touch(Zone::Edge(side), &[at], None);
     let status = Event::Status;
-    let error = "grimblast is not installed";
+    let error = std::env::args().nth(3);
+    let error = error.unwrap_or("grimblast is not installed".into());
     match state {
         "volume" => vec![
             slide(Side::Right, [95.0, 30.0]),
@@ -116,10 +166,10 @@ fn events(state: &str) -> Vec<Event> {
         "ran-long" => vec![status(Status::Ran(
             "Move this window to an empty workspace on the other monitor".into(),
         ))],
-        "no-match" => vec![status(Status::ShapeUnknown)],
-        "failure" | "late-failure" => vec![status(Status::Failed(error.into()))],
+        "no-match" | "late-miss" => vec![status(Status::ShapeUnknown)],
+        "failure" | "late-failure" => vec![status(Status::Failed(error))],
         "both" => vec![
-            status(Status::Failed(error.into())),
+            status(Status::Failed(error)),
             slide(Side::Right, [95.0, 30.0]),
             level(Level::Volume, 7, false),
         ],

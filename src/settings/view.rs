@@ -8,7 +8,7 @@ use iced::theme::Palette;
 use iced::widget::canvas::{self, Frame, Path, Stroke};
 use iced::widget::{
     Column, Row, button, canvas as canvas_widget, column, container, pick_list, responsive, row,
-    scrollable, slider, space, text, text_input, toggler,
+    scrollable, slider, space, stack, text, text_input, toggler,
 };
 use iced::{
     Border, Color, Element, Fill, Font, Length, Point, Rectangle, Renderer, Size, Theme, border,
@@ -26,9 +26,11 @@ use crate::config::{
 };
 use crate::engine::View;
 use crate::geometry::{self, Layout, Side, Zone};
+use crate::overlay::Status;
 use crate::pad_view::{
     self, ACCENT, ERROR, HAIRLINE, INK, MONO, PadView, SANS, SECONDARY, draw_stroke, mix, rgb,
 };
+use crate::{shapes, words};
 
 const WINDOW: Color = Color::from_rgb8(0x14, 0x14, 0x15);
 const PANEL: Color = Color::from_rgb8(0x19, 0x19, 0x1b);
@@ -43,9 +45,8 @@ const UNIT_WIDTH: f32 = 24.0;
 const CONTROL_HEIGHT: f32 = 32.0;
 const LINE: f32 = 16.0;
 
-const SWATCHES: [config::Color; 8] = [
+const SWATCHES: [config::Color; 7] = [
     swatch(0xf5b83d),
-    swatch(0xf2784b),
     swatch(0xe0524d),
     swatch(0xe5738f),
     swatch(0x4da3ff),
@@ -83,14 +84,12 @@ pub fn view(settings: &Settings) -> Element<'_, Message> {
         (Page::Zones, _) => zones_page(settings, &problems),
         (Page::Shapes, _) => shapes_page(settings, &problems),
     };
-    column![
-        header(settings),
-        horizontal_line(),
-        page,
-        horizontal_line(),
-        footer(settings, &problems)
-    ]
-    .into()
+    column![header(settings), horizontal_line()]
+        .push(touchpad_banner(settings))
+        .push(page)
+        .push(horizontal_line())
+        .push(footer(settings, &problems))
+        .into()
 }
 
 fn horizontal_line<'a>() -> Element<'a, Message> {
@@ -108,7 +107,7 @@ fn vertical_line<'a>() -> Element<'a, Message> {
 fn header(settings: &Settings) -> Element<'_, Message> {
     let tab = |name, page| {
         let open = settings.recording.is_none().then_some(Message::Page(page));
-        choice_button(name, settings.page == page, open)
+        tab_button(name, settings.page == page, open)
     };
     let title = row![
         icon(Icon::Mark, SECONDARY, Size::new(20.0, 20.0)),
@@ -119,15 +118,30 @@ fn header(settings: &Settings) -> Element<'_, Message> {
     container(
         row![
             title,
-            space::horizontal(),
+            container(daemon_status(settings)).width(Fill),
             tab("Zones", Page::Zones),
             tab("Shapes", Page::Shapes),
         ]
-        .spacing(4)
+        .spacing(16)
         .align_y(Vertical::Center),
     )
     .padding([12, 24])
     .into()
+}
+
+fn daemon_status(settings: &Settings) -> Element<'_, Message> {
+    let (color, status) = if settings.running {
+        (INK, "Running".into())
+    } else {
+        let start = format!("Not running. To start it, {}", words::START_RIMKEY);
+        (MUTED, start)
+    };
+    let dot = container(space().width(6).height(6))
+        .style(move |_| container::background(color).border(border::rounded(3)));
+    row![dot, note(status, SECONDARY)]
+        .spacing(8)
+        .align_y(Vertical::Center)
+        .into()
 }
 
 fn footer<'a>(settings: &'a Settings, problems: &[Problem]) -> Element<'a, Message> {
@@ -155,10 +169,11 @@ fn footer<'a>(settings: &'a Settings, problems: &[Problem]) -> Element<'a, Messa
             (Some(problem), _) => row![
                 text(format!("Cannot save: {}", describe(settings, problem)))
                     .size(13)
-                    .color(ERROR),
+                    .color(ERROR)
+                    .width(Fill),
                 action_button("Show", Tone::Quiet, Some(Message::ShowProblem)),
             ]
-            .spacing(12)
+            .spacing(16)
             .align_y(Vertical::Center)
             .width(Fill)
             .into(),
@@ -230,7 +245,7 @@ fn broken<'a>(settings: &'a Settings, problem: &'a str) -> Element<'a, Message> 
         column![
             text("Correct the file and read it again, or replace it with the defaults").size(13),
             row![
-                action_button("Read it again", Tone::Main, Some(Message::Reload)),
+                action_button("Read it again", Tone::Quiet, Some(Message::Reload)),
                 action_button(
                     "Replace with defaults",
                     Tone::Quiet,
@@ -267,9 +282,7 @@ fn page<'a>(
     left: impl Into<Element<'a, Message>>,
     panel: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    let panel = scrollable(container(panel).padding(24))
-        .id("panel")
-        .height(Fill);
+    let panel = scroll("panel", container(panel).padding(24));
     row![
         container(left).width(Fill).height(Fill),
         vertical_line(),
@@ -331,6 +344,7 @@ fn zones_page<'a>(settings: &'a Settings, problems: &[Problem]) -> Element<'a, M
             failure: None,
             hint: "Canvas",
             on_zone: Some(Message::Zone),
+            ghost: false,
         };
         let zones = Side::ALL.map(Zone::Edge).into_iter().chain([Zone::Canvas]);
         let zones = zones.map(|zone| {
@@ -363,25 +377,29 @@ fn zones_page<'a>(settings: &'a Settings, problems: &[Problem]) -> Element<'a, M
         );
         let (hint, color) = match delay_error.clone() {
             Some(error) => (error, ERROR),
-            None => ("Touching the pad shows the overlay at once".into(), MUTED),
+            None => ("Touch sooner for a compact readout".into(), MUTED),
         };
         let delay = column![delay, under_field(hint, color)].spacing(8);
         let wide = room.width >= 640.0;
         let mut below = if wide { 128.0 } else { 172.0 };
-        if settings.pad_problem.is_some() {
-            below += 80.0;
+        if settings.first_run {
+            below += 32.0;
         }
         let fields: Element<'_, Message> = if wide {
             row![trigger_key, delay].spacing(32).into()
         } else {
             column![trigger_key, delay].spacing(12).into()
         };
+        let welcome = settings.first_run.then(|| {
+            let key = trigger_key_name(settings.draft.trigger_key);
+            note(format!("Hold {key} to see the overlay"), INK)
+        });
         column![
             pad_canvas(settings, picture, room, below),
             Row::with_children(zones).spacing(4),
             fields,
-            touchpad_problem(settings),
         ]
+        .push(welcome)
         .spacing(12)
         .into()
     });
@@ -392,26 +410,70 @@ fn zones_page<'a>(settings: &'a Settings, problems: &[Problem]) -> Element<'a, M
     page(container(left).padding(PAGE_PADDING), panel)
 }
 
-fn touchpad_problem(settings: &Settings) -> Element<'_, Message> {
-    match &settings.pad_problem {
-        Some(problem) => note(
-            format!(
-                "{problem}\nUntil then the picture is {} x {} mm and shapes cannot be recorded",
-                settings.pad.width_mm, settings.pad.height_mm
-            ),
-            ERROR,
-        ),
-        None => space().into(),
-    }
+fn touchpad_banner(settings: &Settings) -> Option<Element<'_, Message>> {
+    let problem = settings.pad_problem.as_ref()?;
+    let lines = problem.lines().map(|line| {
+        let is_command = line.starts_with("  ");
+        text(line.trim())
+            .size(13)
+            .font(if is_command { MONO } else { SANS })
+            .into()
+    });
+    let until_then = format!(
+        "Until then the picture is {} x {} mm and shapes cannot be recorded",
+        settings.pad.width_mm, settings.pad.height_mm
+    );
+    let copy = settings
+        .commands()
+        .map(|_| action_button("Copy command", Tone::Quiet, Some(Message::CopyCommand)));
+    let banner = row![
+        Column::with_children(lines)
+            .push(note(until_then, SECONDARY))
+            .spacing(4)
+            .width(Fill)
+    ]
+    .push(copy)
+    .push(action_button(
+        "Check again",
+        Tone::Quiet,
+        Some(Message::CheckTouchpad),
+    ))
+    .spacing(8)
+    .align_y(Vertical::Center);
+    let banner = container(banner)
+        .padding(16)
+        .style(|_| container::background(PANEL).border(border::rounded(8).width(1).color(ERROR)));
+    Some(container(banner).padding([16, 24]).into())
 }
 
 fn canvas_panel(settings: &Settings) -> Element<'_, Message> {
     let canvas = Layout::new(&settings.draft.edges, settings.pad).canvas();
-    let shapes = settings.draft.shapes.iter().filter(|shape| shape.enabled);
-    let mut list = column![].spacing(8);
-    for shape in shapes {
-        list = list.push(text(format!("{}: {}", shape.name, action_name(&shape.action))).size(13));
-    }
+    let mut shapes = settings
+        .draft
+        .shapes
+        .iter()
+        .filter(|shape| shape.enabled)
+        .peekable();
+    let list = if shapes.peek().is_none() {
+        shape_tips()
+    } else {
+        let rows = shapes.map(|shape| {
+            let drawing = canvas_widget(Drawing {
+                points: &shape.samples[0],
+                color: INK,
+            });
+            let action = note(action_name(&shape.action), SECONDARY);
+            row![
+                container(drawing.width(48).height(40))
+                    .style(|_| container::background(WINDOW).border(border::rounded(8))),
+                column![note(shape.name.as_str(), INK), action],
+            ]
+            .spacing(12)
+            .align_y(Vertical::Center)
+            .into()
+        });
+        Column::with_children(rows).spacing(8).into()
+    };
     column![
         text("Canvas").size(16).font(medium()),
         note(
@@ -426,6 +488,23 @@ fn canvas_panel(settings: &Settings) -> Element<'_, Message> {
         action_button("Edit shapes", Tone::Quiet, Some(Message::Page(Page::Shapes))),
     ]
     .spacing(16)
+    .into()
+}
+
+fn shape_tips<'a>() -> Element<'a, Message> {
+    column![
+        text("Drawing a shape").size(13).font(medium()),
+        note(
+            "Draw it in one stroke, without lifting your finger",
+            SECONDARY
+        ),
+        note(
+            format!("Make it at least {} mm long", shapes::MIN_LENGTH_MM),
+            SECONDARY
+        ),
+        note("The direction does not matter", SECONDARY),
+    ]
+    .spacing(8)
     .into()
 }
 
@@ -589,83 +668,58 @@ fn button_list<'a>(
     };
     column![
         text(order).size(13).color(SECONDARY),
-        Column::with_children(rows).spacing(8),
+        Column::with_children(rows).spacing(12),
         action_button("Add a button", Tone::Quiet, add),
     ]
-    .spacing(8)
+    .spacing(12)
     .into()
 }
 
 fn shapes_page<'a>(settings: &'a Settings, problems: &[Problem]) -> Element<'a, Message> {
     let can_record = settings.pad_problem.is_none();
-    let changed = settings.changed();
-    let left = responsive(move |outer| {
-        let room = Size::new(
-            outer.width - 2.0 * PAGE_PADDING,
-            outer.height - 2.0 * PAGE_PADDING,
-        );
-        let record = |take| can_record.then_some(Message::Record(take));
-        let shapes = &settings.draft.shapes;
-        // Save is the primary action while there is something to save.
-        let tone = if changed { Tone::Quiet } else { Tone::Main };
-        let mut left = column![].spacing(16);
-        // First, because the page is scrolled to its top when a recording ends.
-        if let Some(tried) = &settings.tried {
-            let result = match &tried.matched {
-                Some(name) => format!("Matched {name}"),
-                None => "No match".into(),
-            };
-            let drawing = canvas_widget(Drawing {
-                points: &tried.stroke,
-                color: ACCENT,
-            });
-            left = left.push(
-                row![
-                    container(drawing.width(128).height(96))
-                        .style(|_| container::background(PANEL).border(border::rounded(8))),
-                    text(result).size(16).width(Fill),
-                ]
-                .spacing(16)
-                .align_y(Vertical::Center),
+    let shapes = &settings.draft.shapes;
+    let list: Element<'_, Message> = if shapes.is_empty() {
+        let none = "No shapes yet. Record one, then draw it on the canvas to run an action.";
+        container(note(none, SECONDARY))
+            .padding(PAGE_PADDING)
+            .height(Fill)
+            .into()
+    } else {
+        responsive(move |outer| {
+            let room = Size::new(
+                outer.width - 2.0 * PAGE_PADDING,
+                outer.height - 2.0 * PAGE_PADDING,
             );
-        }
-        if shapes.is_empty() {
-            left = left.push(note(
-                "No shapes yet. Record one, then draw it on the canvas to run an action.",
-                SECONDARY,
-            ));
-        } else {
-            let mut below = 132.0;
-            if settings.tried.is_some() || settings.pad_problem.is_some() {
-                below += 112.0;
-            }
-            left = left.push(gallery(
-                settings,
-                Size::new(room.width, room.height - below),
-            ));
-        }
-        left = left
-            .push(
-                row![
-                    action_button("Record a new shape", tone, record(Take::NewShape)),
-                    action_button(
-                        "Draw once to test",
-                        Tone::Quiet,
-                        record(Take::Try).filter(|_| !shapes.is_empty())
-                    ),
-                ]
-                .spacing(8),
-            )
-            .push(note(
-                "Recording takes the touchpad away from the pointer. It ends after three strokes (one for a test), when you press Esc, or after 10 seconds without a touch.",
-                MUTED,
-            ))
-            .push(touchpad_problem(settings));
-        scroll("shapes", container(left).padding(PAGE_PADDING))
-    });
+            let tiles = container(gallery(settings, room)).padding(PAGE_PADDING);
+            scroll("shapes", tiles)
+        })
+        .into()
+    };
+    let record = |take| can_record.then_some(Message::Record(take));
+    let controls = column![
+        row![
+            action_button("Record a new shape", Tone::Quiet, record(Take::NewShape)),
+            action_button(
+                "Test shapes",
+                Tone::Quiet,
+                record(Take::Try).filter(|_| !shapes.is_empty())
+            ),
+        ]
+        .spacing(8),
+        note(
+            "Both take the touchpad away from the pointer until you finish or press Esc",
+            MUTED,
+        ),
+    ]
+    .spacing(12);
+    let left = column![
+        list,
+        horizontal_line(),
+        container(controls).padding([16, 24])
+    ];
     let panel = match settings.draft.shapes.get(settings.shape) {
         Some(shape) => shape_panel(shape, settings.shape, problems, can_record),
-        None => space().into(),
+        None => shape_tips(),
     };
     page(left, panel)
 }
@@ -786,32 +840,30 @@ fn recording_page<'a>(settings: &'a Settings, recording: &'a Recording) -> Eleme
     let is_try = recording.take == Take::Try;
     let done = recording.strokes.len();
     let title = if is_try {
-        "Draw a shape to test it".into()
+        "Draw shapes to test them".into()
+    } else if recording.is_complete() {
+        "Check the three samples".into()
     } else {
-        format!("Draw the shape, {} of {SAMPLES}", (done + 1).min(SAMPLES))
+        format!("Draw the shape, {} of {SAMPLES}", done + 1)
     };
     let left = responsive(move |room| {
-        let mut edges = settings.draft.edges.clone();
-        for edge in [
-            &mut edges.left,
-            &mut edges.right,
-            &mut edges.top,
-            &mut edges.bottom,
-        ] {
-            edge.enabled = false;
-        }
         let picture = PadView {
             config: &settings.draft,
-            layout: Layout::new(&edges, settings.pad),
+            layout: Layout::new(&settings.draft.edges, settings.pad),
             view: View {
                 touch: recording.stroke.last().copied(),
                 stroke: recording.stroke.clone(),
                 ..View::default()
             },
-            status: None,
+            status: recording.results.last(),
             failure: recording.too_short.then_some("Too short, draw it larger"),
-            hint: "Draw on the touchpad",
+            hint: if recording.is_complete() {
+                "The touchpad moves the pointer again"
+            } else {
+                "Draw on the touchpad"
+            },
             on_zone: None,
+            ghost: true,
         };
         column![
             text(title.clone()).size(16).font(medium()),
@@ -820,40 +872,113 @@ fn recording_page<'a>(settings: &'a Settings, recording: &'a Recording) -> Eleme
         .spacing(16)
         .into()
     });
+    let panel = if recording.is_complete() {
+        review_panel(recording)
+    } else {
+        capture_panel(recording, is_try)
+    };
+    page(container(left).padding(PAGE_PADDING), panel)
+}
+
+fn capture_panel(recording: &Recording, is_try: bool) -> Element<'_, Message> {
     let left_seconds = IDLE_LIMIT_SECONDS - recording.idle_seconds;
     let seconds = if left_seconds == 1 {
         "second"
     } else {
         "seconds"
     };
-    let mut panel = column![
+    let (how, keys, drawn) = if is_try {
+        (
+            "Every stroke is a new test, as many as you like.",
+            "Esc to stop",
+            test_results(recording),
+        )
+    } else {
+        (
+            "Draw the same shape three times, each in one stroke.",
+            "Esc to cancel, Backspace to undo",
+            sample_slots(recording),
+        )
+    };
+    column![
         text("The touchpad does not move the pointer now").size(16),
+        note(how, SECONDARY),
+        drawn,
+        text(keys).size(13),
         note(
-            if is_try {
-                "Draw one shape in a single stroke. The touchpad comes back when you lift your finger."
-            } else {
-                "Draw the same shape three times, each in a single stroke. The touchpad comes back after the third."
-            },
-            SECONDARY
+            format!("Stops in {left_seconds} {seconds} without a touch"),
+            MUTED
         ),
-    ]
-    .spacing(16);
-    if !is_try {
-        let slots = (0..SAMPLES).map(|i| match recording.strokes.get(i) {
-            Some(stroke) => sample_slot(stroke, INK),
-            None if i == done => sample_slot(&recording.stroke, ACCENT),
-            None => sample_slot(&[], SECONDARY),
-        });
-        panel = panel.push(Row::with_children(slots).spacing(8));
-    }
-    panel = panel
-        .push(text(format!("Stops in {left_seconds} {seconds} without a touch")).size(13))
-        .push(action_button(
-            "Stop (Esc)",
+        action_button(
+            if is_try { "Stop" } else { "Cancel" },
             Tone::Quiet,
             Some(Message::StopRecording),
-        ));
-    page(container(left).padding(PAGE_PADDING), panel)
+        ),
+    ]
+    .spacing(16)
+    .into()
+}
+
+/// The newest result is first.
+fn test_results(recording: &Recording) -> Element<'_, Message> {
+    let results = recording.strokes.iter().zip(&recording.results).rev();
+    let rows = results.take(5).map(|(stroke, result)| {
+        let (name, color) = match result {
+            Status::Ran(name) => (name.as_str(), INK),
+            _ => (pad_view::NO_MATCH, SECONDARY),
+        };
+        let drawing = canvas_widget(Drawing {
+            points: stroke,
+            color,
+        });
+        row![
+            container(drawing.width(64).height(48))
+                .style(|_| container::background(WINDOW).border(border::rounded(8))),
+            note(name, color),
+        ]
+        .spacing(12)
+        .align_y(Vertical::Center)
+        .into()
+    });
+    Column::with_children(rows).spacing(8).into()
+}
+
+fn sample_slots(recording: &Recording) -> Element<'_, Message> {
+    let slots = (0..SAMPLES).map(|i| match recording.strokes.get(i) {
+        Some(stroke) => sample_slot(stroke, INK),
+        None if i == recording.strokes.len() => sample_slot(&recording.stroke, ACCENT),
+        None => sample_slot(&[], SECONDARY),
+    });
+    Row::with_children(slots).spacing(8).into()
+}
+
+fn review_panel(recording: &Recording) -> Element<'_, Message> {
+    let verdict = if recording.warnings.is_empty() {
+        column![note(
+            "They are alike and unlike your other shapes",
+            SECONDARY
+        )]
+    } else {
+        let warnings = recording.warnings.iter();
+        Column::with_children(warnings.map(|text| note(text.as_str(), INK)))
+    };
+    column![
+        text("Use these samples?").size(16),
+        sample_slots(recording),
+        verdict.spacing(8),
+        row![
+            action_button("Use these", Tone::Main, Some(Message::Accept)),
+            action_button("Record again", Tone::Quiet, Some(Message::Redo)),
+            action_button("Cancel", Tone::Quiet, Some(Message::StopRecording)),
+        ]
+        .spacing(8),
+        note(
+            "Enter to use them, Backspace to draw the last one again, Esc to cancel",
+            MUTED
+        ),
+    ]
+    .spacing(16)
+    .into()
 }
 
 fn sample_slot(points: &[geometry::Point], color: Color) -> Element<'_, Message> {
@@ -892,7 +1017,8 @@ impl canvas::Program<Message> for Drawing<'_> {
         };
         let ((left, right), (top, bottom)) = (range(0), range(1));
         let (width, height) = ((right - left).max(1.0), (bottom - top).max(1.0));
-        let scale = ((bounds.width - 24.0) / width).min((bounds.height - 24.0) / height);
+        let margin = (bounds.height / 3.0).min(24.0);
+        let scale = ((bounds.width - margin) / width).min((bounds.height - margin) / height);
         let points: Vec<_> = self
             .points
             .iter()
@@ -903,7 +1029,8 @@ impl canvas::Program<Message> for Drawing<'_> {
                 )
             })
             .collect();
-        draw_stroke(&mut frame, &points, 3.0, self.color);
+        let line = (bounds.height / 28.0).clamp(2.0, 3.0);
+        draw_stroke(&mut frame, &points, line, self.color);
         vec![frame.into_geometry()]
     }
 }
@@ -947,7 +1074,7 @@ impl canvas::Program<Message> for Glyph {
                 line(&[(-3.5, 3.5), (3.5, -3.5)]);
             }
             Icon::Mark => {
-                // packaging/rimkey.svg
+                // packaging/rimkey.svg. The scale of a frame does not reach the width of a line.
                 let scale = bounds.height / 64.0;
                 frame.scale(scale);
                 let pad = Path::new(|path| {
@@ -963,7 +1090,7 @@ impl canvas::Program<Message> for Glyph {
                 let edge = Size::new(12.0, 64.0);
                 let edge = Path::rounded_rectangle(Point::new(8.0, 0.0), edge, border::radius(4));
                 frame.fill(&edge, INK);
-                frame.fill(&Path::circle(Point::new(14.0, 30.0), 14.0), INK);
+                frame.fill(&Path::circle(Point::new(14.0, 32.0), 14.0), INK);
             }
         }
         vec![frame.into_geometry()]
@@ -1044,6 +1171,28 @@ fn choice_button<'a>(
     press(content, message)
 }
 
+/// Text over a line in the accent when selected.
+fn tab_button<'a>(
+    label: &'a str,
+    selected: bool,
+    message: Option<Message>,
+) -> Element<'a, Message> {
+    let line = selected
+        .then(|| container(space().width(Fill).height(2)).style(|_| container::background(ACCENT)));
+    let label = container(control_text(label)).padding([8, 4]);
+    let content = button(stack![label].push(line.map(|line| container(line).align_bottom(Fill))))
+        .padding(0)
+        .style(move |_, status| button::Style {
+            text_color: match status {
+                _ if selected => INK,
+                button::Status::Hovered | button::Status::Pressed => INK,
+                _ => SECONDARY,
+            },
+            ..button::Style::default()
+        });
+    press(content, message)
+}
+
 fn icon_button<'a>(which: Icon, message: Option<Message>) -> Element<'a, Message> {
     let color = match message {
         Some(_) => INK,
@@ -1077,10 +1226,12 @@ fn control_style(selected: bool, status: button::Status) -> button::Style {
 }
 
 fn tile_style(selected: bool, status: button::Status) -> button::Style {
-    match (selected, status) {
-        (false, button::Status::Active) => flat(PANEL, INK),
-        _ => control_style(selected, status),
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let mut style = flat(if hovered { CONTROL } else { PANEL }, INK);
+    if selected {
+        style.border = border::rounded(8).width(2).color(ACCENT);
     }
+    style
 }
 
 fn switch<'a>(on: bool, message: fn(bool) -> Message) -> Element<'a, Message> {
@@ -1343,13 +1494,13 @@ fn pick<'a, T: Clone + 'a>(
         .menu_style(|_| iced::overlay::menu::Style {
             background: CONTROL.into(),
             border: Border {
-                color: LIFTED,
+                color: HAIRLINE,
                 width: 1.0,
                 radius: border::radius(8),
             },
             text_color: INK,
-            selected_text_color: WINDOW,
-            selected_background: ACCENT.into(),
+            selected_text_color: INK,
+            selected_background: LIFTED.into(),
             shadow: iced::Shadow::default(),
         });
     focus(list, move |key| match key {
@@ -1382,8 +1533,8 @@ fn trigger_key_name(key: TriggerKey) -> &'static str {
         TriggerKey::RightAlt => "Right Alt",
         TriggerKey::LeftCtrl => "Left Ctrl",
         TriggerKey::RightCtrl => "Right Ctrl",
-        TriggerKey::LeftSuper => "Left Super",
-        TriggerKey::RightSuper => "Right Super",
+        TriggerKey::LeftSuper => words::LEFT_SUPER,
+        TriggerKey::RightSuper => words::RIGHT_SUPER,
         TriggerKey::Menu => "Menu",
     }
 }
@@ -1423,8 +1574,8 @@ fn action_name(action: &Action) -> &'static str {
         Action::PreviousTrack => "Previous track",
         Action::Mute => "Mute",
         Action::MicMute => "Mic mute",
-        Action::EmptyWorkspace => "Empty workspace",
-        Action::Launcher => "Launcher",
+        Action::EmptyWorkspace => words::EMPTY_WORKSPACE,
+        Action::Launcher => words::LAUNCHER,
         Action::LockScreen => "Lock screen",
         Action::Command { .. } => "Custom command",
     }

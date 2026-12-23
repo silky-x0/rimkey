@@ -13,7 +13,7 @@ use iced_layershell::reexport::{
 use iced_layershell::settings::{LayerShellSettings, StartMode};
 use iced_layershell::to_layer_message;
 
-use super::{Event, FAILURE_SIZE, FAILURE_TIME, State, Surface};
+use super::{Event, State, Surface, Waited};
 use crate::pad_view;
 
 const DISTANCE_FROM_SCREEN_EDGE: i32 = 40;
@@ -22,7 +22,7 @@ const DISTANCE_FROM_SCREEN_EDGE: i32 = 40;
 #[derive(Debug, Clone)]
 enum Message {
     Event(Event),
-    FailureOver { number: u32 },
+    Waited(Waited),
     Closed,
 }
 
@@ -69,28 +69,20 @@ pub fn run(events: UnboundedReceiver<Event>) -> Result<(), String> {
 
 impl App {
     fn update(&mut self, message: Message) -> Task<Message> {
-        let mut task = Task::none();
+        let mut tasks = Vec::new();
         match message {
             Message::Event(event) => {
-                let failures = self.state.failures;
-                self.state.handle(event);
-                let number = self.state.failures;
-                if number != failures {
-                    task = after(FAILURE_TIME, Message::FailureOver { number });
-                }
+                let waits = self.state.update(event).into_iter();
+                tasks.extend(waits.map(|(time, waited)| after(time, Message::Waited(waited))));
             }
-            Message::FailureOver { number } => {
-                if number == self.state.failures {
-                    self.state.failure = None;
-                }
-            }
+            Message::Waited(waited) => self.state.finish(waited),
             Message::Closed => return iced::exit(),
             _ => {}
         }
 
         let wanted = self.state.surface();
         if wanted == self.surface.map(|(_, surface)| surface) {
-            return task;
+            return Task::batch(tasks);
         }
         let close = self
             .surface
@@ -101,7 +93,8 @@ impl App {
             self.surface = Some((id, surface));
             open
         });
-        Task::batch([close, open, task])
+        tasks.extend([close, open]);
+        Task::batch(tasks)
     }
 
     fn view(&self, id: window::Id) -> Element<'_, Message> {
@@ -114,10 +107,7 @@ impl App {
 }
 
 fn surface_settings(surface: Surface) -> NewLayerShellSettings {
-    let size = match surface {
-        Surface::Pad(size) => size,
-        Surface::Failure => FAILURE_SIZE,
-    };
+    let size = surface.size();
     NewLayerShellSettings {
         size: Some((size.width.round() as u32, size.height.round() as u32)),
         layer: Layer::Overlay,
@@ -138,28 +128,4 @@ fn after(delay: Duration, message: Message) -> Task<Message> {
         let _ = done.send(message);
     });
     Task::future(wait).then(|message| message.map_or_else(|_| Task::none(), Task::done))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::overlay::Status;
-
-    fn failed() -> Event {
-        Event::Status(Status::Failed("no player".into()))
-    }
-
-    #[test]
-    fn a_failure_stays_for_its_full_time() {
-        let mut app = App {
-            state: State::default(),
-            surface: None,
-        };
-        let _ = app.update(Message::Event(failed()));
-        let _ = app.update(Message::Event(failed()));
-        let _ = app.update(Message::FailureOver { number: 1 });
-        assert!(app.surface.is_some());
-        let _ = app.update(Message::FailureOver { number: 2 });
-        assert!(app.surface.is_none());
-    }
 }
