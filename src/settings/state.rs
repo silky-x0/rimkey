@@ -998,7 +998,13 @@ mod tests {
             Message::ButtonLabel(4, "Next".into()),
             Message::ButtonAction(4, Action::NextTrack),
         ]);
-        let expected = ["Mute", "Screenshot", "Mic mute", "Empty workspace", "Next"];
+        let expected = [
+            "Mute",
+            "Screenshot",
+            "Mic mute",
+            crate::words::EMPTY_WORKSPACE,
+            "Next",
+        ];
         assert_eq!(labels(settings), expected);
         let there_and_back = [BehaviorKind::Volume, BehaviorKind::Buttons];
         let settings = rig.send(there_and_back.map(Message::Behavior));
