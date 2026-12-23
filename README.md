@@ -1,0 +1,437 @@
+# Rimkey
+
+Hold a key, and your laptop's touchpad becomes a set of sliders, buttons and drawn shortcuts. Let go, and it is a touchpad again.
+
+<p align="center">
+  <img src="docs/images/overlay.gif" width="640" alt="The Rimkey overlay, a picture of the touchpad. A finger slides up the right edge and the volume rises from 42 to 70%. It slides along the bottom and playback jumps 15 seconds forward. Then it draws a circle in the middle and the overlay answers with the name Circle.">
+</p>
+
+The key is left Alt unless you choose another one, and Rimkey calls it the trigger key. While you hold it, a picture of the touchpad shows on the screen, so you can see which part your finger is on.
+
+- [What each part of the touchpad does](#what-each-part-of-the-touchpad-does)
+- [Install on Linux](#install-on-linux)
+- [Install on Windows](#install-on-windows)
+- [First use](#first-use)
+- [Customise it](#customise-it)
+- [Shapes](#shapes)
+- [Configuration file](#configuration-file)
+- [Troubleshooting](#troubleshooting)
+- [How it works, and what it does with your keys](#how-it-works-and-what-it-does-with-your-keys)
+- [Build and test](#build-and-test)
+- [Limits](#limits)
+
+## What each part of the touchpad does
+
+These are the defaults. You can change all of them.
+
+| Part | What you do | What happens |
+| --- | --- | --- |
+| Left edge | Slide up or down | Screen brightness, 1% for every 0.5 mm |
+| Right edge | Slide up or down | Volume, 1% for every 0.5 mm |
+| Bottom edge | Slide right or left | Playback jumps 5 seconds forward or back for every 8 mm |
+| Top edge | Tap one of five buttons | Screenshot, Play/Pause, Mute, Mic mute, Empty workspace |
+| Middle | Draw a shape | A circle opens the launcher, a tick takes a screenshot, a Z locks the screen |
+
+<p align="center">
+  <img src="docs/images/overlay-volume.png" width="49%" alt="The overlay during a slide on the right edge. The edge is blue and the middle reads Volume 63%.">
+  <img src="docs/images/overlay-drawing.png" width="49%" alt="The overlay while a circle is drawn in the middle. The line so far is orange.">
+</p>
+
+- A slider moves by how far your finger slides, not by where it lands. Touching the right edge does not make the volume jump.
+- Volume stops at 100% and brightness at 1%, so the screen never goes black.
+- A finger belongs to the part where it landed until you lift it. You can slide past the end of an edge.
+- A button runs when you lift your finger. To change your mind, slide off the button before you lift.
+- Only the first finger counts. The others are ignored.
+- Screenshot waits until you release the trigger key, then lets you select a part of the screen. The picture goes to the clipboard and to the `Screenshots` folder in your Pictures folder.
+
+## Install on Linux
+
+### What you need
+
+- A laptop touchpad that reports each finger separately. Mice do not work.
+- A Wayland compositor with the `wlr-layer-shell` protocol. Rimkey has only been tried on Hyprland. Sway and KDE Plasma have the protocol and should work, but nobody has tested them. GNOME does not have it, so Rimkey does not work there. It does not work on X11 either.
+- systemd. Rimkey uses it to start at login and to check whether the screen is locked.
+- The tools for the actions you want to use:
+
+| Action | Tools |
+| --- | --- |
+| Volume, Mute, Mic mute | `wpctl`, from WirePlumber, with PipeWire running |
+| Brightness | `brightnessctl` |
+| Seek, Play/Pause, Next track, Previous track | `playerctl` |
+| Screenshot | `slurp`, `grim`, and `wl-copy` from wl-clipboard |
+| Launcher | `rofi`, `fuzzel` or `wofi`. The first one found is used, in that order |
+| Lock screen | `hypridle` or `swayidle` if one of them is running, otherwise `hyprlock` |
+| Empty workspace | Hyprland with a Lua config |
+
+A missing tool only affects its own action. Rimkey then shows a message such as "playerctl is not installed".
+
+### 1. Allow Rimkey to use the touchpad
+
+Rimkey reads the touchpad and keyboard directly from the kernel, and uses `/dev/uinput` to [press one key](#how-it-works-and-what-it-does-with-your-keys). By default, Linux allows a normal user neither.
+
+**Know this first:** after the change, every program you run, not only Rimkey, can read everything typed on this computer, passwords included, and can press keys itself.
+
+These commands allow both:
+
+```sh
+sudo usermod -aG input $USER
+echo 'KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"' |
+  sudo tee /etc/udev/rules.d/60-rimkey.rules
+```
+
+Then restart the computer.
+
+The second command may not be needed. If `ls -l /dev/uinput` already shows `crw-rw----` and the group `input`, another package has set it up.
+
+### 2. Build and install
+
+You need a current stable [Rust](https://rustup.rs) (1.89 is the oldest its dependencies accept, 1.100 is what it was built with), `git`, `make`, a C compiler, `pkg-config`, and the development files of xkbcommon. Those are in `libxkbcommon-dev` on Debian and Ubuntu, `libxkbcommon-devel` on Fedora and `libxkbcommon` on Arch.
+
+```sh
+git clone https://github.com/silky-x0/rimkey.git
+cd rimkey
+make install
+systemctl --user enable --now rimkey.service
+```
+
+`make install` puts everything under `~/.local` and does not need `sudo`. To type `rimkey` in a terminal, you need `~/.local/bin` in your `PATH`.
+
+Rimkey is not on crates.io. It needs patched copies of two libraries, which are in [`vendor/`](vendor), and an installation from crates.io would leave the patches out.
+
+The service starts together with `graphical-session.target`. It also needs `WAYLAND_DISPLAY` in the environment of your systemd user session. If your compositor does not take care of both, skip the `systemctl` command and let your compositor run `~/.local/bin/rimkey daemon` at login.
+
+### 3. On Hyprland, turn off the fade
+
+Hyprland fades the overlay in, which makes it look slow. With a Lua config, add this to `~/.config/hypr/hyprland.lua`. It was tested on Hyprland 0.57:
+
+```lua
+hl.layer_rule({ match = { namespace = "rimkey" }, no_anim = true })
+```
+
+With the older `hyprland.conf`, use one of these lines. They follow [Hyprland's documentation](https://wiki.hypr.land/0.54.0/Configuring/Window-Rules/) and have not been tested with Rimkey:
+
+```ini
+# Hyprland 0.53 and 0.54
+layerrule = no_anim on, match:namespace rimkey
+
+# Hyprland 0.52 and older
+layerrule = noanim, rimkey
+```
+
+### Update or uninstall
+
+To update, run this in the `rimkey` folder:
+
+```sh
+git pull
+make install
+systemctl --user daemon-reload
+systemctl --user restart rimkey.service
+```
+
+`make uninstall` stops Rimkey and removes what `make install` added. It leaves your settings in `~/.config/rimkey`. To take back the permissions as well:
+
+```sh
+sudo rm /etc/udev/rules.d/60-rimkey.rules
+sudo gpasswd -d $USER input
+```
+
+Leave the `input` group alone if another program needs it.
+
+## Install on Windows
+
+TODO(windows): the oldest Windows version that works, and which touchpads (precision touchpads only?).
+
+1. Download the installer. TODO(windows): file name and link.
+2. Run it. TODO(windows): what SmartScreen shows, what to click, and whether administrator rights are needed.
+3. Start Rimkey. TODO(windows): whether it starts by itself after the installation and at login, and how to change that.
+
+You do not need to install any other tools. TODO(windows): confirm this for every action.
+
+Some names are different on Windows:
+
+| Linux | Windows |
+| --- | --- |
+| Empty workspace | New desktop |
+| Launcher | Start menu |
+| Left Super, Right Super | Left Win, Right Win |
+
+To update, TODO(windows): whether to run the newer installer over the old one.
+
+To uninstall, TODO(windows): where to find Rimkey in the Windows settings, and whether your configuration file stays.
+
+## First use
+
+1. Take your fingers off the touchpad and hold left Alt. After a moment the picture of the touchpad appears near the bottom of the screen.
+2. Keep holding. Put one finger on the right edge of the touchpad and slide up. The volume rises.
+3. Lift your finger, then draw a circle in the middle. The launcher opens.
+4. Release left Alt. The touchpad moves the pointer again.
+
+You do not have to wait for the picture. If you touch the touchpad right after pressing the key, you get a small readout instead. It turns into the whole picture when no finger has touched for a moment.
+
+<p align="center">
+  <img src="docs/images/overlay-compact.png" width="340" alt="The small readout: one line that says Volume 63%.">
+</p>
+
+Your keyboard shortcuts still work. If you press another key while you hold left Alt, as in Alt+Tab, Rimkey steps back until you press left Alt again.
+
+## Customise it
+
+Open **Rimkey** from your application launcher, or run `rimkey settings`.
+
+<p align="center">
+  <img src="docs/images/settings-zones.png" width="760" alt="The Zones page of the settings window. On the left is a picture of the touchpad with the right edge selected, and below it the trigger key and the overlay delay. On the right are the settings of the right edge: on or off, what it does, size, sensitivity and color.">
+</p>
+
+Click an edge in the picture, then set it up on the right:
+
+- Choose what it does: Volume, Brightness, Seek or Buttons. Any edge can do any of these, or be switched off.
+- **Size** is how far the edge reaches into the touchpad.
+- **Sensitivity** 2 needs half the distance for the same change. 0.5 needs twice the distance.
+- **Color** is the color of the edge in the overlay.
+- An edge with buttons can have 1 to 10 of them. Each has a label and an action. You can choose any of the [actions](#actions), or **Custom command**, which runs a shell command you type.
+
+Below the picture you choose the **Trigger key** (left or right Alt, Ctrl or Super, or Menu) and the **Overlay delay**, which is how long you hold the key before the picture appears.
+
+Press **Save** when you are done. If Rimkey is running, it uses the new settings at once, or as soon as you release the trigger key.
+
+## Shapes
+
+A shape is something you draw in the middle of the touchpad with one finger, without lifting it. Rimkey comes with a circle, a tick and a Z.
+
+<p align="center">
+  <img src="docs/images/settings-shapes.png" width="760" alt="The Shapes page of the settings window. It shows the circle, the tick and the Z with the action of each. The circle is selected, with its name, its action and its three samples on the right.">
+</p>
+
+To add your own:
+
+1. Open the **Shapes** page and press **Record a new shape**.
+2. Draw the shape three times. You can use the whole touchpad. It does not move the pointer while you record. Backspace takes back the last drawing, and Esc stops.
+3. Read what Rimkey says about the three drawings. It warns you if they differ a lot or look like another shape. Press **Use these**.
+4. Give the shape a name and an action, then press **Save**.
+
+<p align="center">
+  <img src="docs/images/settings-recording.png" width="760" alt="Recording a shape. Two circles are finished and the third is being drawn. The window says that the touchpad does not move the pointer now, that Esc cancels and Backspace undoes, and that recording stops in 20 seconds without a touch.">
+</p>
+
+**Test shapes** lets you draw as often as you like and shows what each drawing matches, without running anything.
+
+What counts, and what does not:
+
+- Size, place and drawing direction do not matter. You can start a closed shape such as a circle anywhere.
+- Rotation does matter. Up to about 10 degrees is fine.
+- A drawing must be at least 5 mm long. Anything shorter is ignored.
+- If nothing is close enough, the overlay says "No match" and nothing runs.
+- A shape that is switched off is still compared. If your drawing is closest to it, you get "No match". Delete the shape if it gets in the way.
+
+How close is close enough has so far been tuned on simulated strokes, not on drawings by real people. If the shapes that come with Rimkey do not match your hand, select one and press **Record again**.
+
+## Configuration file
+
+The settings window writes this file. You can also edit it yourself. Rimkey notices the change and reads it again.
+
+- Linux: `~/.config/rimkey/config.toml`, or `$XDG_CONFIG_HOME/rimkey/config.toml` if that is set
+- Windows: `%APPDATA%\rimkey\config.toml`
+
+You only need to write what you want to change. Anything you leave out has its default, and the file itself may be missing. A misspelled setting is an error. The settings window writes the whole file again when you save, so comments you added are lost.
+
+This example contains every setting:
+
+```toml
+trigger_key = "right_ctrl"
+overlay_delay_ms = 150
+
+[edges.left]
+enabled = false
+
+[edges.right]
+size_mm = 14.0
+color = "#4da3ff"
+sensitivity = 1.5
+behavior = "volume"
+
+[edges.bottom]
+behavior = { seek = { seconds = 10 } }
+
+[[edges.top.behavior.buttons]]
+label = "Next"
+action = "next_track"
+
+[[edges.top.behavior.buttons]]
+label = "Files"
+action = { command = { command = "xdg-open ~" } }
+
+[[shapes]]
+name = "Corner"
+action = "lock_screen"
+enabled = true
+samples = [
+  [[0.0, 0.0], [0.0, 20.0], [15.0, 20.0]],
+  [[0.0, 0.0], [0.0, 22.0], [16.0, 22.0]],
+  [[0.0, 0.0], [0.0, 18.0], [15.0, 18.0]],
+]
+```
+
+### General
+
+| Setting | Values | Default |
+| --- | --- | --- |
+| `trigger_key` | `"left_alt"`, `"right_alt"`, `"left_ctrl"`, `"right_ctrl"`, `"left_super"`, `"right_super"`, `"menu"` | `"left_alt"` |
+| `overlay_delay_ms` | Whole number from 0 to 5000 | `200` |
+
+### Edges
+
+There are four: `[edges.left]`, `[edges.right]`, `[edges.top]` and `[edges.bottom]`.
+
+| Setting | Values | Default |
+| --- | --- | --- |
+| `enabled` | `true`, `false` | `true` |
+| `size_mm` | 1 to 100 | `12.0` for left and right, `10.0` for top and bottom |
+| `color` | `"#rrggbb"` | left `"#f5b83d"`, right `"#4da3ff"`, top `"#e5738f"`, bottom `"#4fd19c"` |
+| `sensitivity` | 0.1 to 10. It has no effect on buttons | `1.0` |
+| `behavior` | See below | left brightness, right volume, top buttons, bottom seek |
+
+On a touchpad less than 100 mm wide or 50 mm high, the default sizes shrink in proportion. The edges must leave at least 10 mm by 10 mm in the middle.
+
+| `behavior` | Meaning |
+| --- | --- |
+| `"volume"` | Volume slider |
+| `"brightness"` | Brightness slider |
+| `{ seek = { seconds = 5 } }` | Seek. `seconds` is a whole number from 1 to 600, and 5 if you leave it out |
+| `{ buttons = [ ... ] }` | 1 to 10 buttons, each with a `label` and an `action`. The order is left to right, or top to bottom on the left and right edges |
+
+The top edge has these buttons by default: `screenshot`, `play_pause`, `mute`, `mic_mute` and `empty_workspace`. If you write any buttons, they replace all five.
+
+### Shapes
+
+Each `[[shapes]]` is one shape. If you write any, they replace the circle, the tick and the Z. `shapes = []` at the top of the file gives you none.
+
+| Setting | Values | Default |
+| --- | --- | --- |
+| `name` | Any text that is not empty | Required |
+| `action` | See below | Required |
+| `enabled` | `true`, `false` | `true` |
+| `samples` | Exactly three drawings. Each is a list of up to 1000 `[x, y]` points in millimetres, from -1000 to 1000, with y growing downwards, and at least 5 mm long | Required |
+
+It is easier to record the samples in the settings window than to write them.
+
+### Actions
+
+| `action` | Name in the settings window |
+| --- | --- |
+| `"screenshot"` | Screenshot |
+| `"play_pause"` | Play/Pause |
+| `"next_track"` | Next track |
+| `"previous_track"` | Previous track |
+| `"mute"` | Mute |
+| `"mic_mute"` | Mic mute |
+| `"empty_workspace"` | Empty workspace, or New desktop on Windows |
+| `"launcher"` | Launcher, or Start menu on Windows |
+| `"lock_screen"` | Lock screen |
+| `{ command = { command = "..." } }` | Custom command. The word `command` appears twice, and the text must not be empty |
+
+On Linux a custom command runs with `sh -c`. TODO(windows): what runs a custom command on Windows.
+
+## Troubleshooting
+
+On Linux, the log usually says what is wrong:
+
+```sh
+journalctl --user -u rimkey.service -e
+```
+
+### Linux
+
+**"Rimkey may not read the touchpad and keyboard" or "Rimkey may not use /dev/uinput".** Do [step 1 of the installation](#1-allow-rimkey-to-use-the-touchpad), restart the computer, and check that `id -nG` lists `input`.
+
+**"The kernel module uinput is not loaded".** Run the two commands that come with the message.
+
+**The overlay appears slowly.** On Hyprland, [turn off the fade](#3-on-hyprland-turn-off-the-fade). You can also lower the overlay delay.
+
+**The overlay never appears.** Look at the top of the settings window. It says "Running", or tells you how to start Rimkey. If it is running, take all fingers off the touchpad and hold only the trigger key. Rimkey waits while a finger is down, and does nothing if another key was already held.
+
+**Moving windows with Alt and the touchpad no longer works.** The trigger key takes the touchpad from every other program. Choose a trigger key that you do not use together with the touchpad.
+
+**A button or shape shows a message such as "grim is not installed".** Install [the tool it needs](#what-you-need), or use a custom command.
+
+**"Rimkey may not change the brightness".** Run `brightnessctl set 5%-` in a terminal. If that fails too, the problem is in the setup of `brightnessctl`.
+
+**"The screen is locked".** While the screen is locked, only the sliders and the sound and media actions work.
+
+**"Another program is using the touchpad".** Something else has taken it. A Rimkey settings window that is recording a shape does that too.
+
+**The wrong touchpad is used.** Rimkey takes the first one it finds. Start it with `rimkey daemon --touchpad /dev/input/eventN` to choose. The log names the touchpad and keyboards in use.
+
+To see what Rimkey makes of your touches without running any action, stop the service and start a dry run. It prints every step, shows no overlay, and still takes the touchpad while you hold the trigger key. Ctrl+C ends it.
+
+```sh
+systemctl --user stop rimkey.service
+rimkey daemon --dry-run
+```
+
+### Windows
+
+TODO(windows): where to find messages or a log, and the common problems.
+
+### Both
+
+**"No match" for a shape.** Use **Test shapes** in the settings window, then **Record again** for the shape that fails.
+
+**A message that starts with "Config".** The configuration file has a mistake, and the message gives the line if it can. A running Rimkey keeps the old settings until you correct it. Rimkey does not start with a broken file. The settings window shows the full message and can replace the file with the defaults.
+
+## How it works, and what it does with your keys
+
+Rimkey is one program with two parts. `rimkey daemon` runs in the background, handles the touchpad and draws the overlay. `rimkey settings` is the settings window.
+
+To notice the trigger key, the background part has to see every key event. On Linux this is what it does with them:
+
+- It reads key presses and releases from every keyboard. It does not take them away, so your programs get them as usual.
+- It remembers which keys are down at this moment, and forgets each one when you release it.
+- It uses this for three questions only: did the trigger key go down, did it come up, and is any other key pressed or held.
+- It does not write keys to the log or to any file, and it does not pass them to other programs. Rimkey does not use the network.
+
+The keys you type on the lock screen reach Rimkey too, and it treats them the same way.
+
+It takes the touchpad from the pointer only while the trigger key is held, and gives it back when no finger is on it. If Rimkey ends or crashes, the kernel gives the touchpad back.
+
+Rimkey presses one key itself. Each time you hold the trigger key, your first touch makes it tap Muhenkan, a key from Japanese keyboards. Without that, a program could take the press of Alt alone as a command to open its menu.
+
+Recording a shape stores the path of your finger in the configuration file. Other touches are not stored.
+
+TODO(windows): how Rimkey sees keys and touches on Windows, and whether all of the above holds there.
+
+[GLOSSARY.md](GLOSSARY.md) explains the names used in the code, and [docs/adr](docs/adr) records why it is written in Rust with iced.
+
+## Build and test
+
+You need what is listed under [Build and install](#2-build-and-install).
+
+```sh
+cargo build --release --locked
+cargo test --locked
+```
+
+The program is then at `target/release/rimkey`. The tests in `tests/daemon.rs` start the real program with a virtual touchpad and keyboard. They need the permissions from [step 1](#1-allow-rimkey-to-use-the-touchpad). Without write access to `/dev/uinput` they print `SKIPPED` and count as passed.
+
+To look at the overlay without touching anything:
+
+```sh
+cargo run --example overlay -- demo
+```
+
+[`examples/overlay.rs`](examples/overlay.rs) lists the other states it can show.
+
+TODO(windows): how to build the program and the installer on Windows.
+
+## Limits
+
+- Linux: only tried on Hyprland. See [what you need](#what-you-need).
+- Linux: brightness works on built-in screens, not on external monitors.
+- Linux: Empty workspace only works on Hyprland with a Lua config. Elsewhere, use a custom command.
+- Linux: the screenshot depends on `grim`, which does not work on every compositor.
+- Rimkey uses one touchpad at a time. The settings window always uses the first one it finds, also for recording.
+- While you hold the trigger key, the touchpad does not scroll, click or move the pointer.
+- Linux: the trigger key is the physical key. If you swapped keys in your compositor, Rimkey does not know about it.
+- The middle of the touchpad is only for shapes. A shape is one stroke with one finger.
+- Shape matching has so far been tuned on simulated strokes.
+- TODO(windows): the limits on Windows.
