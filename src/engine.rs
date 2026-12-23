@@ -6,10 +6,22 @@ use crate::shapes;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Input {
-    TriggerDown { other_key_held: bool },
+    TriggerDown {
+        other_key_held: bool,
+    },
     TriggerUp,
     OtherKeyDown,
-    Touch { id: i32, phase: Phase, at: Point },
+    Touch {
+        id: i32,
+        phase: Phase,
+        at: Point,
+    },
+    /// Whether any physical button of the touchpad is down.
+    PadButtons {
+        held: bool,
+    },
+    /// Ends Zone Mode, and with it every touch.
+    PadLost,
     Tick,
 }
 
@@ -19,7 +31,7 @@ pub enum Phase {
     Move,
     /// `at` is the last known position.
     Up,
-    /// The finger is gone without a deliberate lift: a palm, or the touchpad was lost.
+    /// The finger is gone without a deliberate lift, such as a palm.
     Cancel,
 }
 
@@ -75,6 +87,7 @@ pub struct Engine {
     trigger_held: bool,
     grabbed: bool,
     fingers: Vec<i32>,
+    pad_button_held: bool,
     zone_mode: Option<ZoneMode>,
 }
 
@@ -106,6 +119,7 @@ impl Engine {
             trigger_held: false,
             grabbed: false,
             fingers: Vec::new(),
+            pad_button_held: false,
             zone_mode: None,
         }
     }
@@ -136,10 +150,23 @@ impl Engine {
                 Phase::Up => self.touch_up(id, at, &mut out),
                 Phase::Cancel => drop(self.touch_cancel(id)),
             },
+            Input::PadButtons { held } => self.pad_button_held = held,
+            Input::PadLost => {
+                self.fingers.clear();
+                self.pad_button_held = false;
+                self.leave_zone_mode(&mut out);
+            }
             Input::Tick => {}
         }
 
-        if self.fingers.is_empty() && self.grabbed != self.zone_mode.is_some() {
+        // Before the Grab, which may still be refused.
+        if self.deadline().is_some_and(|deadline| deadline <= now)
+            && let Some(zone_mode) = &mut self.zone_mode
+        {
+            zone_mode.show_overlay(&mut out);
+        }
+        let pad_is_idle = self.fingers.is_empty() && !self.pad_button_held;
+        if pad_is_idle && self.grabbed != self.zone_mode.is_some() {
             self.grabbed = !self.grabbed;
             out.push(if self.grabbed {
                 Output::Grab
@@ -147,13 +174,14 @@ impl Engine {
                 Output::Release
             });
         }
-        if self.deadline().is_some_and(|deadline| deadline <= now)
-            && let Some(zone_mode) = &mut self.zone_mode
-        {
-            zone_mode.show_overlay(&mut out);
-        }
         self.apply_next_config();
         out
+    }
+
+    /// The last `Grab` or `Release` did not happen, because the touchpad is in use after all. The
+    /// next input asks again.
+    pub fn grab_refused(&mut self) {
+        self.grabbed = !self.grabbed;
     }
 
     /// When to send the next `Tick`.
@@ -219,7 +247,8 @@ impl Engine {
         let Some(zone_mode) = &mut self.zone_mode else {
             return;
         };
-        if !first {
+        // Until the Grab the touch belongs to the pointer.
+        if !first || !self.grabbed {
             return;
         }
         zone_mode.show_overlay(out);
@@ -469,6 +498,47 @@ mod tests {
     }
 
     #[test]
+    fn a_held_pad_button_delays_grab_and_release_like_a_finger() {
+        let mut rig = Rig::new();
+        rig.send(Input::PadButtons { held: true });
+        assert_eq!(rig.trigger(), []);
+        assert_eq!(rig.at_ms(200).send(Input::Tick), []);
+        assert_eq!(rig.down(1, PLAY), [], "the pointer gets this touch");
+        assert_eq!(rig.engine.view(), View::default());
+        assert_eq!(rig.send(Input::PadButtons { held: false }), []);
+        assert_eq!(rig.up(1, PLAY), [Grab]);
+        assert_eq!(rig.send(Input::Tick), [ShowOverlay]);
+
+        assert_eq!(rig.send(Input::PadButtons { held: true }), []);
+        assert_eq!(rig.send(Input::TriggerUp), [HideOverlay]);
+        assert_eq!(rig.send(Input::PadButtons { held: false }), [Release]);
+    }
+
+    #[test]
+    fn a_refused_grab_is_asked_again_and_its_touch_does_nothing() {
+        let mut rig = Rig::new();
+        assert_eq!(rig.trigger(), [Grab]);
+        rig.engine.grab_refused();
+        assert_eq!(rig.engine.deadline(), None);
+        assert_eq!(rig.at_ms(200).down(1, PLAY), []);
+        assert_eq!(rig.up(1, PLAY), [Grab]);
+        assert_eq!(rig.send(Input::Tick), [ShowOverlay]);
+        assert_eq!(rig.send(Input::TriggerUp), [HideOverlay, Release]);
+        rig.engine.grab_refused();
+        assert_eq!(rig.send(Input::Tick), [Release]);
+    }
+
+    #[test]
+    fn losing_the_touchpad_ends_zone_mode() {
+        let mut rig = Rig::in_zone_mode(|_| {});
+        rig.down(1, PLAY);
+        rig.send(Input::PadButtons { held: true });
+        assert_eq!(rig.send(Input::PadLost), [HideOverlay, Release]);
+        rig.send(Input::TriggerUp);
+        assert_eq!(rig.trigger(), [Grab]);
+    }
+
+    #[test]
     fn a_cancelled_touch_runs_nothing_and_no_longer_holds_the_touchpad() {
         let mut rig = Rig::in_zone_mode(|_| {});
         for at in [PLAY, CANVAS] {
@@ -536,7 +606,8 @@ mod tests {
         rig.down(1, CANVAS);
         rig.trigger();
         assert_eq!(rig.at_ms(200).send(Input::Tick), []);
-        assert_eq!(rig.at_ms(300).up(1, CANVAS), [Grab, ShowOverlay]);
+        assert_eq!(rig.at_ms(300).up(1, CANVAS), [Grab]);
+        assert_eq!(rig.send(Input::Tick), [ShowOverlay]);
     }
 
     #[test]
@@ -871,7 +942,8 @@ mod tests {
         };
         rig.engine.set_config(config.clone());
         assert_eq!(rig.engine.config(), &config);
-        assert_eq!(rig.trigger(), [Grab, ShowOverlay]);
+        assert_eq!(rig.trigger(), [Grab]);
+        assert_eq!(rig.send(Input::Tick), [ShowOverlay]);
     }
 
     #[test]

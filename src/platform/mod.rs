@@ -2,7 +2,9 @@
 mod linux;
 
 #[cfg(target_os = "linux")]
-pub use linux::{Devices, Only, Recorder, exit_on_signals, pad, start_actions};
+pub use linux::{
+    Actions, Devices, Only, Recorder, daemon_running, exit_on_signals, lock_instance, pad,
+};
 
 use crate::config::Action;
 use crate::engine::Level;
@@ -16,12 +18,7 @@ pub enum RecordEvent {
     Failed(String),
 }
 
-/// Whether `rimkey daemon` runs in this session.
-pub fn daemon_running() -> bool {
-    false
-}
-
-/// Work for the thread behind `start_actions`.
+/// Work for `Actions`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Job {
     Adjust {

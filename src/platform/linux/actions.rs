@@ -1,15 +1,19 @@
 use std::collections::VecDeque;
-use std::fs;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
-use std::process::{Command, ExitStatus, Stdio};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{Receiver, SendError, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use iced::futures::channel::mpsc::UnboundedSender;
 
+use super::poll;
 use crate::config::Action;
+use crate::daemon::CloseOnPanic;
 use crate::engine::Level;
 use crate::overlay::{Event, Status};
 use crate::platform::Job;
@@ -23,18 +27,59 @@ const LAUNCHERS: [&[&str]; 3] = [
 ];
 /// A command that fails later than this did start, so its exit status says little.
 const START_TIME: Duration = Duration::from_secs(5);
+/// How long a tool that only asks something of another program may take.
+const ANSWER_TIME: Duration = Duration::from_secs(2);
 
 type Events = UnboundedSender<Event>;
 
-/// Runs jobs in order on their own thread until the sender is dropped.
-pub fn start(events: Events) -> Sender<Job> {
-    let (sender, jobs) = channel();
-    thread::spawn(move || work(&jobs, &events));
-    sender
+/// Runs jobs on one thread per tool, so that a stuck tool holds up no other.
+pub struct Actions {
+    volume: Sender<Job>,
+    brightness: Sender<Job>,
+    media: Sender<Job>,
+    others: Sender<Job>,
+}
+
+impl Actions {
+    pub fn start(events: &Events) -> Self {
+        let worker = || {
+            let (sender, jobs) = channel();
+            let events = events.clone();
+            thread::spawn(move || {
+                let _close = CloseOnPanic(events.clone());
+                work(&jobs, &events);
+            });
+            sender
+        };
+        Self {
+            volume: worker(),
+            brightness: worker(),
+            media: worker(),
+            others: worker(),
+        }
+    }
+
+    /// Fails if the thread for this job has died.
+    pub fn run(&self, job: Job) -> Result<(), SendError<Job>> {
+        let worker = match &job {
+            Job::Adjust { level, .. } => match level {
+                Level::Volume => &self.volume,
+                Level::Brightness => &self.brightness,
+            },
+            Job::Seek { .. } => &self.media,
+            Job::Run { action, .. } => match action {
+                Action::Mute | Action::MicMute => &self.volume,
+                Action::PlayPause | Action::NextTrack | Action::PreviousTrack => &self.media,
+                _ => &self.others,
+            },
+        };
+        worker.send(job)
+    }
 }
 
 fn work(jobs: &Receiver<Job>, events: &Events) {
     let mut queue = VecDeque::new();
+    let mut brightness_carry = 0;
     while let Ok(job) = jobs.recv() {
         enqueue(&mut queue, job);
         loop {
@@ -42,7 +87,13 @@ fn work(jobs: &Receiver<Job>, events: &Events) {
             let Some(job) = queue.pop_front() else {
                 break;
             };
-            report(events, perform(job, events));
+            let started = Instant::now();
+            report(events, perform(job, events, &mut brightness_carry));
+            if started.elapsed() >= ANSWER_TIME {
+                // What waited behind a stuck tool would come as a surprise now.
+                queue.clear();
+                jobs.try_iter().for_each(drop);
+            }
         }
     }
 }
@@ -68,22 +119,29 @@ fn report(events: &Events, result: Result<Option<Status>, String>) {
     }
 }
 
-fn perform(job: Job, events: &Events) -> Result<Option<Status>, String> {
+fn perform(
+    job: Job,
+    events: &Events,
+    brightness_carry: &mut i64,
+) -> Result<Option<Status>, String> {
     let status = match job {
         Job::Adjust {
             level: Level::Volume,
             percent,
         } => {
             let step = step(percent, "%");
-            run("wpctl", &["set-volume", "-l", "1.0", SPEAKERS, &step])?;
+            // The limit would also pull a louder volume down to it at once.
+            let limit: &[&str] = if percent > 0 { &["-l", "1.0"] } else { &[] };
+            let args = [&["set-volume"], limit, &[SPEAKERS, &step]].concat();
+            run("wpctl", &args, no_sound_output)?;
             volume()?
         }
         Job::Adjust {
             level: Level::Brightness,
             percent,
-        } => brightness(percent)?,
+        } => brightness(percent, brightness_carry)?,
         Job::Seek { seconds } => {
-            run("playerctl", &["position", &step(seconds, "")])?;
+            media(&["position", &step(seconds, "")])?;
             Status::Seek { seconds }
         }
         Job::Run { name, action } => return act(name, action, events),
@@ -92,56 +150,130 @@ fn perform(job: Job, events: &Events) -> Result<Option<Status>, String> {
 }
 
 fn act(name: String, action: Action, events: &Events) -> Result<Option<Status>, String> {
+    let harmless_when_locked = matches!(
+        action,
+        Action::Mute
+            | Action::MicMute
+            | Action::PlayPause
+            | Action::NextTrack
+            | Action::PreviousTrack
+    );
+    if !harmless_when_locked {
+        match why_not_usable() {
+            Ok(None) => {}
+            Ok(Some(problem)) => return Err(problem.into()),
+            // Better to lock once too often.
+            Err(_) if action == Action::LockScreen => {}
+            Err(problem) => return Err(problem),
+        }
+    }
     match action {
-        Action::PlayPause => run("playerctl", &["play-pause"])?,
-        Action::NextTrack => run("playerctl", &["next"])?,
-        Action::PreviousTrack => run("playerctl", &["previous"])?,
+        Action::PlayPause => media(&["play-pause"])?,
+        Action::NextTrack => media(&["next"])?,
+        Action::PreviousTrack => media(&["previous"])?,
         Action::Mute => {
-            run("wpctl", &["set-mute", SPEAKERS, "toggle"])?;
+            run("wpctl", &["set-mute", SPEAKERS, "toggle"], no_sound_output)?;
             return volume().map(Some);
         }
         Action::MicMute => {
-            run("wpctl", &["set-mute", MICROPHONE, "toggle"])?;
-            let (_, muted) = parse_volume(&run("wpctl", &["get-volume", MICROPHONE])?)?;
-            let state = if muted { "on" } else { "off" };
-            return Ok(Some(Status::Ran(format!("{name}: {state}"))));
+            run("wpctl", &["set-mute", MICROPHONE, "toggle"], no_microphone)?;
+            let answer = run("wpctl", &["get-volume", MICROPHONE], no_microphone)?;
+            let (_, muted) = parse_volume(&answer).ok_or_else(|| no_microphone(&answer))?;
+            let state = if muted {
+                "Microphone muted"
+            } else {
+                "Microphone on"
+            };
+            return Ok(Some(Status::Ran(state.into())));
         }
-        Action::EmptyWorkspace => run(
-            "hyprctl",
-            &["dispatch", r#"hl.dsp.focus({ workspace = "empty" })"#],
-        )?,
+        Action::EmptyWorkspace => {
+            let focus = r#"hl.dsp.focus({ workspace = "empty" })"#;
+            run("hyprctl", &["dispatch", focus], |_| {
+                "Cannot switch the workspace".into()
+            })?;
+        }
         Action::LockScreen => lock_screen()?,
-        Action::Launcher => {
-            open_launcher()?;
-            String::new()
-        }
+        Action::Launcher => open_launcher()?,
         Action::Command { command } => {
             let mut shell = Command::new("sh");
             shell.args(["-c", &command]);
             let events = events.clone();
-            let failed = name.clone();
+            let name = name.clone();
             launch(shell, move |status, ran_for| {
                 if !status.success() && ran_for < START_TIME {
-                    report(&events, Err(format!("{failed} failed ({status})")));
+                    report(&events, Err(command_problem(&name, status)));
                 }
             })
             .map_err(|error| cannot_start("sh", &error))?;
-            String::new()
         }
         Action::Screenshot => {
             let events = events.clone();
             thread::spawn(move || {
+                let _close = CloseOnPanic(events.clone());
                 let taken = screenshot().map(|taken| taken.then_some(Status::Ran(name)));
                 report(&events, taken);
             });
             return Ok(None);
         }
-    };
+    }
     Ok(Some(Status::Ran(name)))
 }
 
+fn command_problem(name: &str, status: ExitStatus) -> String {
+    match status.code() {
+        Some(126) => format!("{name}: the command may not be run"),
+        Some(127) => format!("{name}: command not found"),
+        Some(code) => format!("{name} failed with code {code}"),
+        None => format!("{name} was stopped"),
+    }
+}
+
+/// Why Actions that reach beyond sound and media must not run now. Another user may be at the
+/// touchpad.
+fn why_not_usable() -> Result<Option<&'static str>, String> {
+    let unknown = |_: &str| "Cannot tell whether the screen is locked".to_owned();
+    let properties = ["show-session", "auto", "-p", "Active", "-p", "LockedHint"];
+    let session = run("loginctl", &properties, unknown)?;
+    let says = |property: &str| session.lines().any(|line| line == property);
+    if !says("Active=yes") {
+        return Ok(Some("Another session is on the screen"));
+    }
+    let locked = !says("LockedHint=no")
+        || std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+            && run("hyprctl", &["locked"], unknown)? != "false";
+    Ok(locked.then_some("The screen is locked"))
+}
+
+fn media(args: &[&str]) -> Result<(), String> {
+    run("playerctl", args, |printed| {
+        if printed.contains("No players found") {
+            "Nothing is playing".into()
+        } else {
+            "The media player cannot do this now".into()
+        }
+    })
+    .map(drop)
+}
+
+fn no_sound_output(printed: &str) -> String {
+    no_sound(printed, "No sound output found")
+}
+
+fn no_microphone(printed: &str) -> String {
+    no_sound(printed, "No microphone found")
+}
+
+fn no_sound(printed: &str, missing: &str) -> String {
+    if printed.contains("connect to PipeWire") {
+        "The sound system is not running".into()
+    } else {
+        missing.into()
+    }
+}
+
 fn volume() -> Result<Status, String> {
-    let (percent, muted) = parse_volume(&run("wpctl", &["get-volume", SPEAKERS])?)?;
+    let answer = run("wpctl", &["get-volume", SPEAKERS], no_sound_output)?;
+    let (percent, muted) = parse_volume(&answer).ok_or_else(|| no_sound_output(&answer))?;
     Ok(Status::Level {
         level: Level::Volume,
         percent,
@@ -150,26 +282,28 @@ fn volume() -> Result<Status, String> {
 }
 
 /// `Volume: 0.45 [MUTED]`
-fn parse_volume(text: &str) -> Result<(u32, bool), String> {
+fn parse_volume(text: &str) -> Option<(u32, bool)> {
     let mut words = text.split_whitespace().skip(1);
-    let volume: f32 = words
-        .next()
-        .and_then(|word| word.parse().ok())
-        .ok_or_else(|| format!("wpctl: unexpected answer {text:?}"))?;
+    let volume: f32 = words.next()?.parse().ok()?;
     let muted = words.next() == Some("[MUTED]");
-    Ok(((volume * 100.0).round() as u32, muted))
+    Some(((volume * 100.0).round() as u32, muted))
 }
 
-fn brightness(percent: i32) -> Result<Status, String> {
+fn brightness(percent: i32, carry: &mut i64) -> Result<Status, String> {
     let backlight = |args: &[&str]| {
-        let text = run(
-            "brightnessctl",
-            &[&["-c", "backlight", "-m"], args].concat(),
-        )?;
-        parse_brightness(&text).ok_or_else(|| format!("brightnessctl: unexpected answer {text:?}"))
+        let problem = |printed: &str| {
+            if printed.contains("ermission denied") {
+                "Rimkey may not change the brightness".to_owned()
+            } else {
+                "This screen has no brightness control".to_owned()
+            }
+        };
+        let args = [&["-c", "backlight", "-m"], args].concat();
+        let answer = run("brightnessctl", &args, problem)?;
+        parse_brightness(&answer).ok_or_else(|| problem(&answer))
     };
     let (now, max) = backlight(&["info"])?;
-    let target = target_brightness(now, max, percent);
+    let target = target_brightness(now, max, percent, carry);
     let (now, max) = backlight(&["set", &target.to_string()])?;
     Ok(Status::Level {
         level: Level::Brightness,
@@ -186,12 +320,13 @@ fn parse_brightness(text: &str) -> Option<(i64, i64)> {
     (max > 0).then_some((now, max))
 }
 
-/// Moves at least one hardware step and stops at 1%, where the screen is still visible.
-fn target_brightness(now: i64, max: i64, percent: i32) -> i64 {
-    let percent = i64::from(percent);
-    let step = (percent.abs() * max / 100).max(1) * percent.signum();
+/// Stops at 1%, where the screen is still visible. `carry` keeps what is less than one hardware
+/// step, in hundredths, so that a slow slide gets as far as a fast one.
+fn target_brightness(now: i64, max: i64, percent: i32, carry: &mut i64) -> i64 {
+    let hundredths = i64::from(percent) * max + *carry;
+    *carry = hundredths % 100;
     let lowest = (max + 99) / 100;
-    (now + step).clamp(lowest, max)
+    (now + hundredths / 100).clamp(lowest, max)
 }
 
 /// `5%+` or `5%-`
@@ -201,13 +336,12 @@ fn step(amount: i32, unit: &str) -> String {
 }
 
 /// `loginctl` only asks: without a daemon that listens, nothing would lock.
-fn lock_screen() -> Result<String, String> {
-    if run("pgrep", &["-x", "hypridle|swayidle"]).is_ok() {
-        return run("loginctl", &["lock-session"]);
+fn lock_screen() -> Result<(), String> {
+    let problem = |_: &str| "Cannot lock the screen".to_owned();
+    if run("pgrep", &["-x", "hypridle|swayidle"], problem).is_ok() {
+        return run("loginctl", &["lock-session"], problem).map(drop);
     }
-    launch(Command::new("hyprlock"), |_, _| {})
-        .map(|()| String::new())
-        .map_err(|error| cannot_start("hyprlock", &error))
+    launch(Command::new("hyprlock"), |_, _| {}).map_err(|error| cannot_start("hyprlock", &error))
 }
 
 fn open_launcher() -> Result<(), String> {
@@ -220,56 +354,124 @@ fn open_launcher() -> Result<(), String> {
             Err(error) => return Err(cannot_start(launcher[0], &error)),
         }
     }
-    Err("No launcher found: install rofi, fuzzel or wofi".into())
+    Err("rofi, fuzzel or wofi is not installed".into())
 }
 
 /// `false` if the user cancelled the selection.
 fn screenshot() -> Result<bool, String> {
-    let region = match run("slurp", &[]) {
+    let failed = |_: &str| "Cannot take the screenshot".to_owned();
+    // The user takes as long as they like.
+    let region = match finish(Command::new("slurp"), None, |printed| printed.into()) {
         Ok(region) => region,
         Err(problem) if problem.contains("cancelled") => return Ok(false),
-        Err(problem) => return Err(problem),
+        Err(problem) if problem == not_installed("slurp") => return Err(problem),
+        Err(problem) => return Err(failed(&problem)),
     };
     let folder = dirs::picture_dir()
         .ok_or("No Pictures folder is set")?
         .join("Screenshots");
-    fs::create_dir_all(&folder).map_err(|error| format!("{}: {error}", folder.display()))?;
-    let time = run("date", &["+%Y-%m-%d_%H-%M-%S"])?;
-    let path = folder.join(format!("{time}.png"));
-    run("grim", &["-g", &region, &path.to_string_lossy()])?;
-
-    // wl-copy leaves a child behind that would keep an output pipe open.
-    let image = fs::File::open(&path).map_err(|error| error.to_string())?;
-    let copied = Command::new("wl-copy")
-        .args(["--type", "image/png"])
-        .stdin(image)
-        .stdout(Stdio::null())
-        .process_group(0)
-        .status()
-        .map_err(|error| cannot_start("wl-copy", &error))?;
-    if !copied.success() {
-        return Err("Screenshot saved, but not copied to the clipboard".into());
+    let time = run("date", &["+%Y-%m-%d_%H-%M-%S"], failed)?;
+    let (path, image) =
+        reserve(&folder, &time).map_err(|_| format!("Cannot save to {}", folder.display()))?;
+    if let Err(problem) = run("grim", &["-g", &region, &path.to_string_lossy()], failed) {
+        let _ = std::fs::remove_file(&path);
+        return Err(problem);
     }
+    let mut copy = Command::new("wl-copy");
+    copy.args(["--type", "image/png"]).stdin(image);
+    finish(copy, Some(ANSWER_TIME), |_| {
+        "Screenshot saved, but not copied".into()
+    })?;
     Ok(true)
 }
 
-/// Runs a short command to its end and returns what it printed.
-fn run(program: &str, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| cannot_start(program, &error))?;
-    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
-    if output.status.success() {
-        return Ok(text(&output.stdout));
+/// Creates the first free one of `name.png`, `name_2.png` and so on.
+fn reserve(folder: &Path, name: &str) -> io::Result<(PathBuf, File)> {
+    std::fs::create_dir_all(folder)?;
+    let mut path = folder.join(format!("{name}.png"));
+    let mut number = 1;
+    loop {
+        match File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                number += 1;
+                path = folder.join(format!("{name}_{number}.png"));
+            }
+            Err(error) => return Err(error),
+        }
     }
-    let printed = text(&output.stderr) + "\n" + &text(&output.stdout);
-    let problem = printed.lines().find(|line| !line.trim().is_empty());
-    Err(match problem {
-        Some(problem) => format!("{program}: {problem}"),
-        None => format!("{program} failed ({})", output.status),
+}
+
+/// Runs a tool that answers at once and returns what it printed. `explain` turns what a failed one
+/// printed into plain words.
+fn run(program: &str, args: &[&str], explain: impl Fn(&str) -> String) -> Result<String, String> {
+    let mut command = Command::new(program);
+    command.args(args).stdin(Stdio::null());
+    finish(command, Some(ANSWER_TIME), explain)
+}
+
+/// Waits for the end of `command`, or kills it after `limit`.
+fn finish(
+    mut command: Command,
+    limit: Option<Duration>,
+    explain: impl Fn(&str) -> String,
+) -> Result<String, String> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let deadline = limit.map(|limit| Instant::now() + limit);
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|error| cannot_start(&program, &error))?;
+    let ended = wait_until(&child, deadline);
+    if !matches!(ended, Ok(true)) {
+        // SAFETY: no memory is involved, and the child was not waited for, so its id is still its own.
+        unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    }
+    let status = child.wait();
+    let printed = child.stdout.take().map(read_ready).unwrap_or_default();
+    if matches!(ended, Ok(true)) && status.is_ok_and(|status| status.success()) {
+        return Ok(printed.trim().to_owned());
+    }
+    let problems = child.stderr.take().map(read_ready).unwrap_or_default();
+    eprintln!("{program} failed: {}", (problems.clone() + &printed).trim());
+    Err(match ended {
+        Ok(false) => format!("{program} does not answer"),
+        _ => explain(&(problems + &printed)),
     })
+}
+
+/// `false` if `child` still runs at the deadline.
+fn wait_until(child: &Child, deadline: Option<Instant>) -> io::Result<bool> {
+    // SAFETY: no pointers are passed, and the new descriptor has no other owner.
+    let ended = unsafe {
+        let fd = libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        OwnedFd::from_raw_fd(fd as libc::c_int)
+    };
+    Ok(!poll(&[ended.as_raw_fd()], deadline)?.is_empty())
+}
+
+/// What an ended program left in its pipe. A child it left behind, like that of wl-copy, may keep
+/// the pipe open.
+fn read_ready(mut pipe: impl Read + AsRawFd) -> String {
+    let mut text = Vec::new();
+    let mut buffer = [0; 4096];
+    while poll(&[pipe.as_raw_fd()], Some(Instant::now())).is_ok_and(|ready| !ready.is_empty()) {
+        match pipe.read(&mut buffer) {
+            Ok(read @ 1..) => text.extend(&buffer[..read]),
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&text).into_owned()
 }
 
 /// Starts a program that outlives Rimkey. `ended` gets its exit status and how long it ran.
@@ -293,13 +495,22 @@ fn launch(
 
 fn cannot_start(program: &str, error: &io::Error) -> String {
     match error.kind() {
-        io::ErrorKind::NotFound => format!("{program} is not installed"),
-        _ => format!("{program}: {error}"),
+        io::ErrorKind::NotFound => not_installed(program),
+        _ => format!("{program} cannot be started"),
     }
+}
+
+fn not_installed(program: &str) -> String {
+    format!("{program} is not installed")
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use iced::futures::channel::mpsc::{UnboundedReceiver, unbounded};
+    use iced::futures::{StreamExt, executor::block_on};
+
     use super::*;
 
     fn volume(percent: i32) -> Job {
@@ -357,9 +568,9 @@ mod tests {
 
     #[test]
     fn reads_the_answers_of_wpctl_and_brightnessctl() {
-        assert_eq!(parse_volume("Volume: 0.45"), Ok((45, false)));
-        assert_eq!(parse_volume("Volume: 1.00 [MUTED]"), Ok((100, true)));
-        assert!(parse_volume("").is_err());
+        assert_eq!(parse_volume("Volume: 0.45"), Some((45, false)));
+        assert_eq!(parse_volume("Volume: 1.00 [MUTED]"), Some((100, true)));
+        assert_eq!(parse_volume(""), None);
         assert_eq!(
             parse_brightness("intel_backlight,backlight,500,50%,1000"),
             Some((500, 1000))
@@ -369,14 +580,24 @@ mod tests {
     }
 
     #[test]
-    fn brightness_stays_visible_and_always_moves() {
-        assert_eq!(target_brightness(50, 100, 7), 57);
-        assert_eq!(target_brightness(3, 100, -7), 1);
-        assert_eq!(target_brightness(98, 100, 7), 100);
-        assert_eq!(target_brightness(0, 19200, -1), 192);
-        assert_eq!(target_brightness(7, 15, 1), 8);
-        assert_eq!(target_brightness(7, 15, -1), 6);
-        assert_eq!(target_brightness(1, 15, -1), 1);
+    fn brightness_stays_visible_and_loses_no_distance() {
+        let slide = |mut now, max, steps: &[i32]| {
+            let mut carry = 0;
+            for &percent in steps {
+                now = target_brightness(now, max, percent, &mut carry);
+            }
+            now
+        };
+        assert_eq!(slide(50, 100, &[7]), 57);
+        assert_eq!(slide(3, 100, &[-7]), 1);
+        assert_eq!(slide(98, 100, &[7]), 100);
+        assert_eq!(slide(0, 19200, &[-1]), 192);
+        for max in [7, 15, 255, 937, 19393] {
+            let (low, high) = (max / 5, max / 5 + 60 * max / 100);
+            assert!((slide(low, max, &[1; 60]) - high).abs() <= 1, "{max} up");
+            assert!((slide(high, max, &[-1; 60]) - low).abs() <= 1, "{max} down");
+            assert_eq!(slide(low, max, &[1, -1].repeat(50)), low, "{max} still");
+        }
     }
 
     #[test]
@@ -386,51 +607,379 @@ mod tests {
         assert_eq!(step(-10, ""), "10-");
     }
 
+    /// Runs the rest of the test in a process that finds only these programs. `None` outside it.
+    fn with_programs(test: &str, programs: &[(&str, &str)]) -> Option<PathBuf> {
+        const FOLDER: &str = "RIMKEY_TEST_PROGRAMS";
+        if let Some(folder) = std::env::var_os(FOLDER) {
+            let folder = PathBuf::from(folder);
+            std::fs::write(folder.join("entered"), "").unwrap();
+            return Some(folder);
+        }
+        let folder = std::env::temp_dir().join(format!("rimkey-{test}-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        for (name, script) in programs {
+            let path = folder.join(name);
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\ncd {}\n{script}\n", folder.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("{}::{test}", module_path!().split_once("::").unwrap().1),
+            ])
+            .arg("--nocapture")
+            .env(FOLDER, &folder)
+            .env("PATH", &folder)
+            .env("XDG_CONFIG_HOME", &folder)
+            .env("HYPRLAND_INSTANCE_SIGNATURE", "test")
+            .status()
+            .unwrap();
+        assert!(status.success() && folder.join("entered").exists());
+        std::fs::remove_dir_all(folder).unwrap();
+        None
+    }
+
+    const UNLOCKED: [(&str, &str); 2] = [
+        ("loginctl", "echo Active=yes; echo LockedHint=no"),
+        ("hyprctl", "[ $1 = locked ] && echo false"),
+    ];
+
+    struct Rig {
+        actions: Actions,
+        statuses: UnboundedReceiver<Event>,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let (events, statuses) = unbounded();
+            Self {
+                actions: Actions::start(&events),
+                statuses,
+            }
+        }
+
+        fn send(&self, job: Job) {
+            self.actions.run(job).unwrap();
+        }
+
+        fn run(&self, name: &str, action: Action) {
+            let name = name.into();
+            self.send(Job::Run { name, action });
+        }
+
+        fn status(&mut self) -> Status {
+            match block_on(self.statuses.next()).unwrap() {
+                Event::Status(status) => status,
+                event => panic!("{event:?}"),
+            }
+        }
+
+        /// Every status until the workers and the programs they started have ended.
+        fn rest(self) -> Vec<Status> {
+            drop(self.actions);
+            let events: Vec<_> = block_on(self.statuses.collect());
+            let status = |event| match event {
+                Event::Status(status) => status,
+                event => panic!("{event:?}"),
+            };
+            events.into_iter().map(status).collect()
+        }
+    }
+
+    fn command(command: &str) -> Action {
+        Action::Command {
+            command: command.into(),
+        }
+    }
+
+    fn failed(problem: &str) -> Status {
+        Status::Failed(problem.into())
+    }
+
     #[test]
-    fn problems_become_short_messages() {
-        assert_eq!(
-            run("rimkey-no-such-tool", &[]),
-            Err("rimkey-no-such-tool is not installed".into())
-        );
-        assert_eq!(
-            run(
-                "sh",
-                &["-c", "echo; echo first >&2; echo second >&2; exit 3"]
+    fn a_stuck_tool_is_killed_and_holds_up_no_other() {
+        let programs = [
+            // The child would keep a pipe open and must be killed too.
+            (
+                "playerctl",
+                "echo $$ >> pids; /bin/sleep 60 & echo $! >> pids; wait",
             ),
-            Err("sh: first".into())
-        );
+            ("wpctl", "echo Volume: 0.40"),
+            ("sh", "exec /bin/sh \"$@\""),
+        ];
+        let programs = [&programs[..], &UNLOCKED].concat();
+        let test = "a_stuck_tool_is_killed_and_holds_up_no_other";
+        let Some(folder) = with_programs(test, &programs) else {
+            return;
+        };
+        let mut rig = Rig::new();
+        let start = Instant::now();
+        (0..5).for_each(|_| rig.run("Play", Action::PlayPause));
+        rig.run("Slow", command("/bin/sleep 3; echo done > slow"));
+        assert_eq!(rig.status(), Status::Ran("Slow".into()));
+        rig.send(volume(1));
+        assert!(matches!(rig.status(), Status::Level { percent: 40, .. }));
+        assert_eq!(rig.status(), failed("playerctl does not answer"));
+        assert!(start.elapsed() < ANSWER_TIME + Duration::from_secs(5));
+        assert_eq!(rig.rest(), [], "the other taps must not come late");
+
+        let pids = std::fs::read_to_string(folder.join("pids")).unwrap();
+        assert_eq!(pids.lines().count(), 2);
+        for pid in pids.lines() {
+            // The orphan's new parent may take a moment to reap it.
+            let state = || std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            assert!(state().is_empty() || state().contains(") Z "), "{pid} runs");
+        }
+        assert!(folder.join("slow").exists(), "commands may take their time");
+    }
+
+    #[test]
+    fn a_locked_or_inactive_session_allows_only_sound_and_media() {
+        let programs = [
+            (
+                "loginctl",
+                "read answer < session; echo \"$answer\" | /usr/bin/tr , '\\n'",
+            ),
+            (
+                "hyprctl",
+                "echo \"$@\" >> calls; read answer < hyprland; echo $answer",
+            ),
+            ("sh", "echo sh >> calls"),
+            ("slurp", "echo slurp >> calls; exit 1"),
+            ("rofi", "echo rofi >> calls"),
+            ("pgrep", "exit 0"),
+            ("wpctl", "echo Volume: 0.40"),
+            ("playerctl", ""),
+        ];
+        let test = "a_locked_or_inactive_session_allows_only_sound_and_media";
+        let Some(folder) = with_programs(test, &programs) else {
+            return;
+        };
+        let locked = "The screen is locked";
+        let unlocked = "Active=yes,LockedHint=no";
+        for (session, hyprland, problem) in [
+            ("Active=yes,LockedHint=yes", "false", locked),
+            (unlocked, "true", locked),
+            (
+                "Active=no,LockedHint=no",
+                "false",
+                "Another session is on the screen",
+            ),
+            ("", "false", "Another session is on the screen"),
+        ] {
+            std::fs::write(folder.join("session"), format!("{session}\n")).unwrap();
+            std::fs::write(folder.join("hyprland"), format!("{hyprland}\n")).unwrap();
+            let mut rig = Rig::new();
+            for action in [
+                command("true"),
+                Action::Screenshot,
+                Action::Launcher,
+                Action::EmptyWorkspace,
+                Action::LockScreen,
+            ] {
+                rig.run("Tap", action.clone());
+                assert_eq!(rig.status(), failed(problem), "{action:?} in {session}");
+            }
+            rig.run("Tap", Action::PlayPause);
+            assert_eq!(rig.status(), Status::Ran("Tap".into()));
+            rig.run("Tap", Action::Mute);
+            assert!(matches!(rig.status(), Status::Level { .. }));
+            assert_eq!(rig.rest(), []);
+        }
+        let calls = std::fs::read_to_string(folder.join("calls")).unwrap();
+        assert!(calls.lines().all(|call| call == "locked"), "{calls}");
+
+        std::fs::write(folder.join("session"), format!("{unlocked}\n")).unwrap();
+        let mut rig = Rig::new();
+        rig.run("Tap", command("true"));
+        assert_eq!(rig.status(), Status::Ran("Tap".into()));
+        std::fs::remove_file(folder.join("loginctl")).unwrap();
+        rig.run("Tap", command("true"));
+        assert_eq!(rig.status(), failed("loginctl is not installed"));
+        assert_eq!(rig.rest(), []);
+    }
+
+    #[test]
+    fn only_raising_the_volume_is_limited() {
+        let programs = [("wpctl", "echo \"$@\" >> calls; echo Volume: 1.20")];
+        let Some(folder) = with_programs("only_raising_the_volume_is_limited", &programs) else {
+            return;
+        };
+        let mut rig = Rig::new();
+        for percent in [-2, 3] {
+            rig.send(volume(percent));
+            assert!(matches!(rig.status(), Status::Level { percent: 120, .. }));
+        }
         assert_eq!(
-            run("sh", &["-c", "exit 3"]),
-            Err("sh failed (exit status: 3)".into())
+            std::fs::read_to_string(folder.join("calls")).unwrap(),
+            "set-volume @DEFAULT_AUDIO_SINK@ 2%-\nget-volume @DEFAULT_AUDIO_SINK@\n\
+             set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 3%+\nget-volume @DEFAULT_AUDIO_SINK@\n"
         );
     }
 
     #[test]
-    fn a_command_that_fails_at_once_is_reported() {
-        let (events, mut received) = iced::futures::channel::mpsc::unbounded();
-        let jobs = start(events);
-        let action = Action::Command {
-            command: "exit 7".into(),
+    fn the_microphone_state_is_named_whatever_the_button_is_called() {
+        let programs = [(
+            "wpctl",
+            "[ $1 = set-mute ] && { [ -e on ] && /bin/rm on || : > on; exit 0; }
+             [ -e on ] && echo 'Volume: 0.94 [MUTED]' || echo Volume: 0.94",
+        )];
+        let test = "the_microphone_state_is_named_whatever_the_button_is_called";
+        let Some(_) = with_programs(test, &programs) else {
+            return;
         };
-        let name = "Mine".to_owned();
-        jobs.send(Job::Run { name, action }).unwrap();
-        drop(jobs);
-        let mut statuses = Vec::new();
-        while let Some(event) =
-            iced::futures::executor::block_on(iced::futures::StreamExt::next(&mut received))
-        {
-            let Event::Status(status) = event else {
-                panic!("{event:?}")
-            };
-            statuses.push(status);
+        let mut rig = Rig::new();
+        for state in ["Microphone muted", "Microphone on"] {
+            rig.run("Mic", Action::MicMute);
+            assert_eq!(rig.status(), Status::Ran(state.into()));
         }
-        statuses.sort_by_key(|status| matches!(status, Status::Failed(_)));
-        assert_eq!(
-            statuses,
-            [
-                Status::Ran("Mine".into()),
-                Status::Failed("Mine failed (exit status: 7)".into())
-            ]
+    }
+
+    #[test]
+    fn screenshots_in_the_same_second_are_all_kept() {
+        let programs = [
+            ("slurp", "echo 0,0 10x10"),
+            ("date", "echo now"),
+            ("grim", "echo shot $$ > \"$3\""),
+            (
+                "wl-copy",
+                "/bin/cat >> copied; /bin/sleep 60 & echo $! >> pids",
+            ),
+        ];
+        let programs = [&programs[..], &UNLOCKED].concat();
+        let test = "screenshots_in_the_same_second_are_all_kept";
+        let Some(folder) = with_programs(test, &programs) else {
+            return;
+        };
+        let pictures = format!("XDG_PICTURES_DIR=\"{}\"\n", folder.join("pics").display());
+        std::fs::write(folder.join("user-dirs.dirs"), pictures).unwrap();
+        let rig = Rig::new();
+        (0..3).for_each(|_| rig.run("Shot", Action::Screenshot));
+        let start = Instant::now();
+        assert_eq!(rig.rest(), vec![Status::Ran("Shot".into()); 3]);
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "waited for wl-copy"
         );
+        let mut shots: Vec<_> = ["now.png", "now_2.png", "now_3.png"]
+            .map(|name| {
+                std::fs::read_to_string(folder.join("pics/Screenshots").join(name)).unwrap()
+            })
+            .into();
+        shots.sort();
+        let copied = std::fs::read_to_string(folder.join("copied")).unwrap();
+        let mut copied: Vec<_> = copied.lines().map(|line| format!("{line}\n")).collect();
+        copied.sort();
+        assert_eq!(shots, copied);
+        for pid in std::fs::read_to_string(folder.join("pids"))
+            .unwrap()
+            .lines()
+        {
+            // SAFETY: no memory is involved.
+            unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
+        }
+    }
+
+    #[test]
+    fn problems_become_short_messages() {
+        let programs = [
+            (
+                "wpctl",
+                "echo Usage: >&2; echo '  wpctl [OPTION...] COMMAND'; exit 1",
+            ),
+            (
+                "brightnessctl",
+                "echo \"Failed to read any devices of class 'backlight'.\"; exit 1",
+            ),
+            ("playerctl", "echo No players found >&2; exit 1"),
+            ("sh", "exec /bin/sh \"$@\""),
+            ("slurp", "echo selection cancelled >&2; exit 1"),
+        ];
+        let programs = [&programs[..], &UNLOCKED].concat();
+        let Some(folder) = with_programs("problems_become_short_messages", &programs) else {
+            return;
+        };
+        let mut rig = Rig::new();
+        let tap = |action| Job::Run {
+            name: "Mine".into(),
+            action,
+        };
+        let expect = |rig: &mut Rig, job: &Job, problem: &str| {
+            rig.send(job.clone());
+            loop {
+                match rig.status() {
+                    // A command that starts and then fails reports both, in any order.
+                    Status::Ran(_) => {}
+                    status => break assert_eq!(status, failed(problem), "{job:?}"),
+                }
+            }
+        };
+        for (job, problem) in [
+            (volume(1), "No sound output found"),
+            (tap(Action::Mute), "No sound output found"),
+            (tap(Action::MicMute), "No microphone found"),
+            (brightness(1), "This screen has no brightness control"),
+            (Job::Seek { seconds: 5 }, "Nothing is playing"),
+            (tap(Action::NextTrack), "Nothing is playing"),
+            (tap(Action::EmptyWorkspace), "Cannot switch the workspace"),
+            (
+                tap(Action::Launcher),
+                "rofi, fuzzel or wofi is not installed",
+            ),
+            (tap(Action::LockScreen), "hyprlock is not installed"),
+            (tap(command("no-such-thing")), "Mine: command not found"),
+            (tap(command("exit 7")), "Mine failed with code 7"),
+            (tap(command("kill -9 $$")), "Mine was stopped"),
+        ] {
+            expect(&mut rig, &job, problem);
+        }
+
+        let write = |name: &str, script: &str| {
+            std::fs::write(folder.join(name), format!("#!/bin/sh\n{script}\n")).unwrap();
+        };
+        write("wpctl", "echo Could not connect to PipeWire >&2; exit 2");
+        expect(&mut rig, &volume(1), "The sound system is not running");
+        write(
+            "brightnessctl",
+            "echo \"Can't modify brightness: Permission denied\" >&2; exit 1",
+        );
+        expect(
+            &mut rig,
+            &brightness(1),
+            "Rimkey may not change the brightness",
+        );
+        write("playerctl", "echo Could not execute command: >&2; exit 1");
+        let refused = "The media player cannot do this now";
+        expect(&mut rig, &Job::Seek { seconds: 5 }, refused);
+        for name in ["wpctl", "brightnessctl", "playerctl"] {
+            std::fs::remove_file(folder.join(name)).unwrap();
+        }
+        expect(&mut rig, &volume(1), "wpctl is not installed");
+        expect(&mut rig, &brightness(1), "brightnessctl is not installed");
+        expect(
+            &mut rig,
+            &tap(Action::PlayPause),
+            "playerctl is not installed",
+        );
+
+        rig.run("Shot", Action::Screenshot);
+        assert_eq!(rig.rest(), [], "cancelled by the user");
+        let pictures = format!("XDG_PICTURES_DIR=\"{}\"\n", folder.join("pics").display());
+        std::fs::write(folder.join("user-dirs.dirs"), pictures).unwrap();
+        let mut rig = Rig::new();
+        write("slurp", "echo 0,0 10x10");
+        expect(&mut rig, &tap(Action::Screenshot), "date is not installed");
+        write("slurp", "echo no display >&2; exit 1");
+        expect(
+            &mut rig,
+            &tap(Action::Screenshot),
+            "Cannot take the screenshot",
+        );
+        std::fs::remove_file(folder.join("slurp")).unwrap();
+        expect(&mut rig, &tap(Action::Screenshot), "slurp is not installed");
     }
 }
