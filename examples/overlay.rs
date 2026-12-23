@@ -142,7 +142,8 @@ fn events(state: &str) -> Vec<Event> {
     };
     let slide = |side, at| touch(Zone::Edge(side), &[at], None);
     let status = Event::Status;
-    let error = "grimblast is not installed";
+    let error = std::env::args().nth(3);
+    let error = error.unwrap_or("grimblast is not installed".into());
     match state {
         "volume" => vec![
             slide(Side::Right, [95.0, 30.0]),
@@ -166,9 +167,9 @@ fn events(state: &str) -> Vec<Event> {
             "Move this window to an empty workspace on the other monitor".into(),
         ))],
         "no-match" | "late-miss" => vec![status(Status::ShapeUnknown)],
-        "failure" | "late-failure" => vec![status(Status::Failed(error.into()))],
+        "failure" | "late-failure" => vec![status(Status::Failed(error))],
         "both" => vec![
-            status(Status::Failed(error.into())),
+            status(Status::Failed(error)),
             slide(Side::Right, [95.0, 30.0]),
             level(Level::Volume, 7, false),
         ],
