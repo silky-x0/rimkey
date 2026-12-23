@@ -5,7 +5,10 @@ use windows::Win32::System::Variant::*;
 use windows::Win32::System::Wmi::*;
 use windows::core::{BSTR, HRESULT, PCWSTR, Result, w};
 
-const NO_BACKLIGHT: &str = "Windows cannot change the brightness of this screen";
+use crate::platform::jobs::ANSWER_TIME;
+
+const ANSWER_MS: i32 = ANSWER_TIME.as_millis() as i32;
+const NO_BACKLIGHT: &str = "This screen has no brightness control";
 
 /// The backlight of the built-in screen.
 #[derive(Default)]
@@ -21,8 +24,9 @@ impl Brightness {
         self.try_change(percent)
             .inspect_err(|_| self.screens = None)
             .map_err(|error| match WBEMSTATUS(error.code().0) {
-                WBEM_E_NOT_SUPPORTED | WBEM_E_INVALID_CLASS | WBEM_S_FALSE => NO_BACKLIGHT.into(),
-                _ => format!("Brightness: {}", error.message()),
+                WBEM_E_ACCESS_DENIED => "Rimkey may not change the brightness".into(),
+                WBEM_S_TIMEDOUT => "The screen does not answer".into(),
+                _ => NO_BACKLIGHT.into(),
             })
     }
 
@@ -75,8 +79,9 @@ fn nearest(levels: &[u8], wanted: i32) -> i32 {
 }
 
 fn connect(namespace: PCWSTR) -> Result<IWbemServices> {
-    // SAFETY: COM is set up on this thread, and all pointers outlive the calls.
+    // SAFETY: all pointers outlive the calls.
     unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)?;
         let none = BSTR::new();
         let services = locator.ConnectServer(
@@ -84,7 +89,7 @@ fn connect(namespace: PCWSTR) -> Result<IWbemServices> {
             &none,
             &none,
             &none,
-            0,
+            WBEM_FLAG_CONNECT_USE_MAX_WAIT.0,
             &none,
             None,
         )?;
@@ -107,15 +112,13 @@ fn first(services: &IWbemServices, query: &str) -> Result<IWbemClassObject> {
     let mut found = [None];
     let mut count = 0;
     // SAFETY: `found` has room for the one object asked for.
-    unsafe {
+    let status = unsafe {
         services
             .ExecQuery(&BSTR::from("WQL"), &BSTR::from(query), flags, None)?
-            .Next(WBEM_INFINITE, &mut found, &mut count)
-            .ok()?;
-    }
-    found[0]
-        .take()
-        .ok_or_else(|| HRESULT(WBEM_S_FALSE.0).into())
+            .Next(ANSWER_MS, &mut found, &mut count)
+    };
+    // Both an empty answer and a late one are successes to `HRESULT::ok`.
+    found[0].take().ok_or_else(|| status.into())
 }
 
 fn get(object: &IWbemClassObject, name: PCWSTR) -> Result<VARIANT> {
@@ -168,15 +171,18 @@ fn call(
         for (name, value) in arguments {
             inputs.Put(*name, 0, value, 0)?;
         }
+        let mut answer = None;
         services.ExecMethod(
             &path,
             &BSTR::from_wide(method.as_wide()),
-            WBEM_GENERIC_FLAG_TYPE::default(),
+            WBEM_FLAG_RETURN_IMMEDIATELY,
             None,
             &inputs,
             None,
-            None,
-        )
+            Some(&mut answer),
+        )?;
+        let answer = answer.ok_or_else(missing)?;
+        HRESULT(answer.GetCallStatus(ANSWER_MS)?).ok()
     }
 }
 
@@ -195,8 +201,6 @@ mod tests {
     /// The backlight needs a laptop. Another class shows that methods get their arguments.
     #[test]
     fn a_method_receives_its_arguments() {
-        // SAFETY: takes no pointers.
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let services = connect(w!("ROOT\\CIMV2")).unwrap();
         let me = std::process::id();
         let query = format!("SELECT * FROM Win32_Process WHERE ProcessId = {me}");

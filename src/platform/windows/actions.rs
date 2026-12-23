@@ -1,6 +1,6 @@
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::channel;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,12 +26,16 @@ use super::input::{MASK_KEY, key, send_input};
 use super::keys::is_down;
 use crate::config::Action;
 use crate::engine::Level;
-use crate::overlay::{Event, Status};
+use crate::overlay::Status;
 use crate::platform::Job;
-use crate::platform::jobs::{self, Done, Events, report};
+use crate::platform::jobs::{ANSWER_TIME, Done, Events, check_session, report};
 
 /// A command that fails later than this did start, so its exit status says little.
 const START_TIME: Duration = Duration::from_secs(5);
+const NO_SPEAKERS: &str = "No sound output found";
+const NO_SOUND_ANSWER: &str = "The sound system does not answer";
+const NO_PLAYER_ANSWER: &str = "The media player does not answer";
+const PLAYER_REFUSED: &str = "The media player cannot do this now";
 const TICKS_PER_SECOND: i64 = 10_000_000;
 /// Seconds from 1601, where Windows starts to count, to 1970.
 const UNIX_EPOCH_SECONDS: i64 = 11_644_473_600;
@@ -46,76 +50,86 @@ const MODIFIERS: [VIRTUAL_KEY; 8] = [
     VK_RWIN,
 ];
 
-/// Runs jobs in order on their own thread until the sender is dropped.
-pub fn start(events: iced::futures::channel::mpsc::UnboundedSender<Event>) -> Sender<Job> {
-    jobs::start(events, || {
-        // SAFETY: takes no pointers. A failure shows up in the first call that needs COM.
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let mut brightness = Brightness::default();
-        move |job, events: &Events| perform(job, events, &mut brightness)
-    })
+/// What one thread keeps between its jobs.
+#[derive(Default)]
+pub struct Worker {
+    brightness: Brightness,
 }
 
-fn perform(job: Job, events: &Events, brightness: &mut Brightness) -> Done {
-    let status = match job {
-        Job::Adjust {
-            level: Level::Volume,
-            percent,
-        } => change_volume(percent).map_err(audio_error)?,
-        Job::Adjust {
-            level: Level::Brightness,
-            percent,
-        } => Status::Level {
-            level: Level::Brightness,
-            percent: brightness.change(percent)?,
-            muted: false,
-        },
-        Job::Seek { seconds } => {
-            seek(seconds)?;
-            Status::Seek { seconds }
-        }
-        Job::Run { name, action } => return act(name, action, events),
-    };
-    Ok(Some(status))
+impl Worker {
+    pub fn perform(&mut self, job: Job, events: &Events) -> Done {
+        let status = match job {
+            Job::Adjust {
+                level: Level::Volume,
+                percent,
+            } => limited(NO_SOUND_ANSWER, move || change_volume(percent))?,
+            Job::Adjust {
+                level: Level::Brightness,
+                percent,
+            } => Status::Level {
+                level: Level::Brightness,
+                percent: self.brightness.change(percent)?,
+                muted: false,
+            },
+            Job::Seek { seconds } => {
+                limited(NO_PLAYER_ANSWER, move || seek(seconds))?;
+                Status::Seek { seconds }
+            }
+            Job::Run { name, action } => return act(name, action, events),
+        };
+        Ok(Some(status))
+    }
 }
 
 fn act(name: String, action: Action, events: &Events) -> Done {
-    if !works_while_locked(&action) && is_locked() {
-        return Err("Not while the screen is locked".into());
-    }
+    check_session(&action, why_not_usable)?;
     match action {
         Action::PlayPause => ask_player(Session::TryTogglePlayPauseAsync)?,
         Action::NextTrack => ask_player(Session::TrySkipNextAsync)?,
         Action::PreviousTrack => ask_player(Session::TrySkipPreviousAsync)?,
-        Action::Mute => return toggle_mute().map(Some).map_err(audio_error),
+        Action::Mute => return limited(NO_SOUND_ANSWER, toggle_mute).map(Some),
         Action::MicMute => {
-            let state = if toggle_mic_mute()? { "on" } else { "off" };
-            return Ok(Some(Status::Ran(format!("{name}: {state}"))));
+            let state = if limited(NO_SOUND_ANSWER, toggle_mic_mute)? {
+                "Microphone muted"
+            } else {
+                "Microphone on"
+            };
+            return Ok(Some(Status::Ran(state.into())));
         }
         Action::EmptyWorkspace => press(&[VK_LCONTROL, VK_LWIN, VK_D])?,
         Action::Launcher => press(&[VK_LWIN])?,
         Action::LockScreen => {
             // SAFETY: takes no pointers.
-            unsafe { LockWorkStation() }.map_err(|error| error.message())?;
+            unsafe { LockWorkStation() }.map_err(|_| "Cannot lock the screen")?;
         }
-        Action::Screenshot => open_snipping_overlay()?,
+        Action::Screenshot => limited("Cannot take the screenshot", open_snipping_overlay)?,
         Action::Command { command } => run_command(name.clone(), &command, events.clone())?,
     }
     Ok(Some(Status::Ran(name)))
 }
 
-fn works_while_locked(action: &Action) -> bool {
-    matches!(
-        action,
-        Action::PlayPause | Action::NextTrack | Action::PreviousTrack | Action::Mute
-    )
+/// Windows has no time limit for these calls, so one that hangs keeps a thread of its own.
+fn limited<T: Send + 'static>(
+    no_answer: &str,
+    call: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (done, answer) = channel();
+    thread::spawn(move || {
+        // SAFETY: takes no pointers. A failure shows up in the first call that needs COM.
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let _ = done.send(call());
+    });
+    answer
+        .recv_timeout(ANSWER_TIME)
+        .unwrap_or_else(|_| Err(no_answer.into()))
 }
 
-fn is_locked() -> bool {
+/// Why Actions that reach beyond sound and media must not run now.
+fn why_not_usable() -> Result<Option<&'static str>, String> {
     let mut buffer = PWSTR::null();
     let mut size = 0;
     // SAFETY: for this question Windows returns a `WTSINFOEXW`, freed once it is read.
-    unsafe {
+    let session = unsafe {
         let asked = WTSQuerySessionInformationW(
             None,
             WTS_CURRENT_SESSION,
@@ -123,12 +137,23 @@ fn is_locked() -> bool {
             &mut buffer,
             &mut size,
         );
-        if asked.is_err() || (size as usize) < size_of::<WTSINFOEXW>() {
-            return false;
+        let known = asked.is_ok() && size as usize >= size_of::<WTSINFOEXW>();
+        let info = known.then(|| buffer.0.cast::<WTSINFOEXW>().read_unaligned());
+        if !buffer.is_null() {
+            WTSFreeMemory(buffer.0.cast());
         }
-        let info = buffer.0.cast::<WTSINFOEXW>().read_unaligned();
-        WTSFreeMemory(buffer.0.cast());
-        info.Level == 1 && info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32
+        info.filter(|info| info.Level == 1)
+            .map(|info| info.Data.WTSInfoExLevel1)
+    };
+    let unknown = || "Cannot tell whether the screen is locked".to_owned();
+    let session = session.ok_or_else(unknown)?;
+    if session.SessionState != WTSActive {
+        return Ok(Some("Another session is on the screen"));
+    }
+    match session.SessionFlags as u32 {
+        WTS_SESSIONSTATE_UNLOCK => Ok(None),
+        WTS_SESSIONSTATE_LOCK => Ok(Some("The screen is locked")),
+        _ => Err(unknown()),
     }
 }
 
@@ -142,21 +167,27 @@ fn endpoint(flow: EDataFlow) -> windows::core::Result<IAudioEndpointVolume> {
     }
 }
 
-fn change_volume(percent: i32) -> windows::core::Result<Status> {
-    let speakers = endpoint(eRender)?;
-    // SAFETY: the event context may be null.
-    unsafe {
-        let volume = speakers.GetMasterVolumeLevelScalar()? + percent as f32 / 100.0;
-        speakers.SetMasterVolumeLevelScalar(volume.clamp(0.0, 1.0), std::ptr::null())?;
-    }
-    volume(&speakers)
+fn change_volume(percent: i32) -> Result<Status, String> {
+    let change = || {
+        let speakers = endpoint(eRender)?;
+        // SAFETY: the event context may be null.
+        unsafe {
+            let volume = speakers.GetMasterVolumeLevelScalar()? + percent as f32 / 100.0;
+            speakers.SetMasterVolumeLevelScalar(volume.clamp(0.0, 1.0), std::ptr::null())?;
+        }
+        volume(&speakers)
+    };
+    change().map_err(|_| NO_SPEAKERS.into())
 }
 
-fn toggle_mute() -> windows::core::Result<Status> {
-    let speakers = endpoint(eRender)?;
-    // SAFETY: the event context may be null.
-    unsafe { speakers.SetMute(!speakers.GetMute()?.as_bool(), std::ptr::null())? };
-    volume(&speakers)
+fn toggle_mute() -> Result<Status, String> {
+    let toggle = || {
+        let speakers = endpoint(eRender)?;
+        // SAFETY: the event context may be null.
+        unsafe { speakers.SetMute(!speakers.GetMute()?.as_bool(), std::ptr::null())? };
+        volume(&speakers)
+    };
+    toggle().map_err(|_| NO_SPEAKERS.into())
 }
 
 fn volume(speakers: &IAudioEndpointVolume) -> windows::core::Result<Status> {
@@ -180,21 +211,7 @@ fn toggle_mic_mute() -> Result<bool, String> {
             Ok(muted)
         }
     };
-    toggle().map_err(|error: windows::core::Error| match error.code() {
-        ERROR_NO_DEVICE => "No microphone found".into(),
-        _ => format!("Microphone: {}", error.message()),
-    })
-}
-
-/// What Windows answers when there is no default device.
-const ERROR_NO_DEVICE: windows::core::HRESULT =
-    windows::Win32::Foundation::ERROR_NOT_FOUND.to_hresult();
-
-fn audio_error(error: windows::core::Error) -> String {
-    match error.code() {
-        ERROR_NO_DEVICE => "No speakers found".into(),
-        _ => format!("Volume: {}", error.message()),
-    }
+    toggle().map_err(|_: windows::core::Error| "No microphone found".into())
 }
 
 /// The player Windows shows in its own media controls.
@@ -202,20 +219,19 @@ fn player() -> Result<Session, String> {
     SessionManager::RequestAsync()
         .and_then(|request| request.join())
         .and_then(|manager| manager.GetCurrentSession())
-        .map_err(|_| "No player found".into())
+        .map_err(|_| "Nothing is playing".into())
 }
 
 fn ask_player(
     ask: fn(&Session) -> windows::core::Result<IAsyncOperation<bool>>,
 ) -> Result<(), String> {
-    answered(ask(&player()?))
+    limited(NO_PLAYER_ANSWER, move || answered(ask(&player()?)))
 }
 
 fn answered(asked: windows::core::Result<IAsyncOperation<bool>>) -> Result<(), String> {
     match asked.and_then(|answer| answer.join()) {
         Ok(true) => Ok(()),
-        Ok(false) => Err("The player cannot do that".into()),
-        Err(error) => Err(format!("The player failed: {}", error.message())),
+        _ => Err(PLAYER_REFUSED.into()),
     }
 }
 
@@ -245,7 +261,7 @@ fn seek(seconds: i32) -> Result<(), String> {
             ),
         ))
     };
-    let target = target().map_err(|error| format!("The player failed: {}", error.message()))?;
+    let target = target().map_err(|_| PLAYER_REFUSED)?;
     answered(player.TryChangePlaybackPositionAsync(target))
 }
 
@@ -322,7 +338,11 @@ fn run_command(name: String, command: &str, events: Events) -> Result<(), String
             && !status.success()
             && started.elapsed() < START_TIME
         {
-            report(&events, Err(format!("{name} failed ({status})")));
+            let problem = match status.code() {
+                Some(code) => format!("{name} failed with code {code}"),
+                None => format!("{name} was stopped"),
+            };
+            report(&events, Err(problem));
         }
     });
     Ok(())
@@ -331,18 +351,21 @@ fn run_command(name: String, command: &str, events: Events) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::overlay::Event;
+    use crate::platform::Actions;
     use iced::futures::StreamExt;
     use iced::futures::executor::block_on;
 
     fn statuses(command: &str) -> Vec<Status> {
         let (events, received) = iced::futures::channel::mpsc::unbounded();
-        let jobs = start(events);
+        let actions = Actions::start(&events);
+        drop(events);
         let action = Action::Command {
             command: command.into(),
         };
         let name = "Mine".to_owned();
-        jobs.send(Job::Run { name, action }).unwrap();
-        drop(jobs);
+        actions.run(Job::Run { name, action }).unwrap();
+        drop(actions);
         block_on(
             received
                 .map(|event| match event {
@@ -361,7 +384,7 @@ mod tests {
             statuses,
             [
                 Status::Ran("Mine".into()),
-                Status::Failed("Mine failed (exit code: 7)".into())
+                Status::Failed("Mine failed with code 7".into())
             ]
         );
     }

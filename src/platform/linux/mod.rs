@@ -1,4 +1,5 @@
 mod actions;
+mod instance;
 mod keys;
 mod touchpad;
 
@@ -16,7 +17,8 @@ use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, EventType, InputEvent, KeyCode, SynchronizationCode};
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
-pub use actions::start as start_actions;
+pub use actions::Worker;
+pub use instance::{daemon_running, lock_instance};
 
 use super::RecordEvent;
 use crate::config::TriggerKey;
@@ -26,6 +28,8 @@ use keys::Keys;
 use touchpad::Touchpad;
 
 const INPUT_FOLDER: &str = "/dev/input";
+/// Codes below this are keys, not buttons.
+const BUTTONS_START: u16 = 0x100;
 /// Does nothing outside Japanese input methods. A key without a symbol does not work: GTK hides it
 /// from programs, which would then still see a bare tap of the Trigger Key. Function keys do not
 /// either: kitty types an escape sequence for them.
@@ -51,7 +55,6 @@ pub struct Only {
 pub struct Devices {
     only: Only,
     touchpad: Option<Touchpad>,
-    grab_wanted: bool,
     keyboards: Vec<Keyboard>,
     keys: Keys,
     mask: Option<VirtualDevice>,
@@ -98,7 +101,6 @@ impl Devices {
         let mut devices = Self {
             only,
             touchpad: None,
-            grab_wanted: false,
             keyboards: Vec::new(),
             keys: Keys::default(),
             mask: mask.then(mask_device).transpose()?,
@@ -133,11 +135,12 @@ impl Devices {
         self.keys.trigger = key_code(trigger_key);
     }
 
-    pub fn set_grab(&mut self, wanted: bool) -> io::Result<()> {
-        self.grab_wanted = wanted;
-        self.touchpad
-            .as_mut()
-            .map_or(Ok(()), |touchpad| touchpad.want_grab(wanted))
+    /// `false` if the touchpad is in use, so nothing changed.
+    pub fn set_grab(&mut self, wanted: bool) -> io::Result<bool> {
+        match &mut self.touchpad {
+            Some(touchpad) => touchpad.set_grab(wanted),
+            None => Ok(!wanted),
+        }
     }
 
     pub fn press_mask_key(&mut self) -> io::Result<()> {
@@ -158,7 +161,7 @@ impl Devices {
                 continue;
             }
             if let Ok(device) = open(&path)
-                && is_keyboard(&device)
+                && is_keyboard(&device, self.only.keyboard.is_some())
                 && let Ok(held) = retry(|| device.get_key_state())
             {
                 inputs.extend(self.keys.resync(device.as_raw_fd(), &held));
@@ -170,9 +173,6 @@ impl Devices {
             && let Ok((path, mut touchpad)) = find_touchpad(self.only.touchpad.as_deref())
             && let Ok(touches) = touchpad.resync()
         {
-            if let Err(error) = touchpad.want_grab(self.grab_wanted) {
-                eprintln!("cannot take the touchpad: {error}");
-            }
             inputs.extend(touches);
             log_device("touchpad", &path, &touchpad.device);
             self.touchpad = Some(touchpad);
@@ -215,19 +215,14 @@ impl Devices {
             .touchpad
             .take_if(|touchpad| is_ready(touchpad.device.as_raw_fd()))
         {
-            let read = touchpad.read().and_then(|touches| {
-                timed.extend(touches);
-                touchpad.settle_grab()
-            });
-            match read {
-                Ok(()) => self.touchpad = Some(touchpad),
-                Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
-                    eprintln!("cannot take the touchpad: {error}");
+            match touchpad.read() {
+                Ok(read) => {
+                    timed.extend(read);
                     self.touchpad = Some(touchpad);
                 }
                 Err(error) => {
                     eprintln!("lost the touchpad: {error}");
-                    timed.extend(lost(touchpad.cancel_all()));
+                    timed.extend(lost(vec![Input::PadLost]));
                 }
             }
         }
@@ -235,7 +230,10 @@ impl Devices {
         timed.sort_by_key(|&(time, _)| time);
         let mut inputs: Vec<_> = timed.into_iter().map(|(_, input)| input).collect();
 
-        if is_ready(self.input_folders.inotify.as_raw_fd()) {
+        // Another touchpad may differ in size, so its touches must not come with the loss of the old
+        // one. The next wait returns at once.
+        let pad_lost = inputs.contains(&Input::PadLost);
+        if !pad_lost && is_ready(self.input_folders.inotify.as_raw_fd()) {
             self.input_folders.clear();
             self.watch_input_folders();
             inputs.extend(self.connect());
@@ -262,17 +260,53 @@ impl Devices {
         }
     }
 
-    /// The folder above is watched because Rimkey's own may not exist yet, and the target of a
-    /// linked file because editing it does not touch the link.
     fn watch_config_folders(&self) {
-        let target = self.config_path.canonicalize().ok();
-        self.config_path
-            .ancestors()
-            .skip(1)
-            .take(2)
-            .chain(target.iter().filter_map(|target| target.parent()))
-            .for_each(|folder| self.config.add(folder));
+        for path in link_chain(&self.config_path) {
+            loop {
+                let nearest = || path.ancestors().skip(1).find(|folder| folder.is_dir());
+                let Some(folder) = nearest() else { break };
+                self.config.add(folder);
+                if path.parent() == Some(folder) {
+                    // It may be replaced as a whole.
+                    folder.parent().inspect(|above| self.config.add(above));
+                }
+                // One that was missing may have been created before its parent was watched.
+                if nearest() == Some(folder) {
+                    break;
+                }
+            }
+        }
     }
+}
+
+/// Every link on the way to `path`, then the real path. Editing a linked file does not touch the
+/// link, and the target may be missing for a while.
+fn link_chain(path: &Path) -> Vec<PathBuf> {
+    // The kernel gives up after as many links.
+    const MAX_LINKS: usize = 40;
+    let mut chain = vec![path.to_path_buf()];
+    while chain.len() <= MAX_LINKS {
+        let path = &chain[chain.len() - 1];
+        let ancestors: Vec<_> = path.ancestors().collect();
+        let link = ancestors
+            .into_iter()
+            .rev()
+            .find_map(|link| Some((link, link.read_link().ok()?)));
+        let Some((link, target)) = link else { break };
+        let Ok(rest) = path.strip_prefix(link) else {
+            break;
+        };
+        let folder = link.parent().unwrap_or(link);
+        let mut next = folder.join(target);
+        if !rest.as_os_str().is_empty() {
+            next.push(rest);
+        }
+        let link = link.to_path_buf();
+        let last = chain.len() - 1;
+        chain[last] = link;
+        chain.push(next);
+    }
+    chain
 }
 
 impl Watch {
@@ -314,13 +348,13 @@ impl Recorder {
     fn start_on(mut touchpad: Touchpad) -> Result<(Self, UnboundedReceiver<RecordEvent>), String> {
         touchpad
             .resync()
-            .and_then(|_| touchpad.want_grab(true))
-            .map_err(recorder_error)?;
+            .and_then(|_| touchpad.set_grab(true))
+            .map_err(|error| recorder_error(&error))?;
         let (stopped, stop) = io::pipe().map_err(|e| e.to_string())?;
         let (events, receiver) = unbounded();
         let thread = thread::spawn(move || {
             if let Err(error) = record(touchpad, stopped.as_raw_fd(), &events) {
-                let _ = events.unbounded_send(RecordEvent::Failed(recorder_error(error)));
+                let _ = events.unbounded_send(RecordEvent::Failed(recorder_error(&error)));
             }
         });
         let recorder = Self {
@@ -370,14 +404,14 @@ fn record(
             };
             let _ = events.unbounded_send(event);
         }
-        touchpad.settle_grab()?;
+        touchpad.set_grab(true)?;
     }
 }
 
-fn recorder_error(error: io::Error) -> String {
+fn recorder_error(error: &io::Error) -> String {
     match error.raw_os_error() {
-        Some(libc::EBUSY) => "Another program is using the touchpad.".into(),
-        _ => format!("The touchpad stopped working: {error}"),
+        Some(libc::EBUSY) => "Another program is using the touchpad".into(),
+        _ => "The touchpad was disconnected".into(),
     }
 }
 
@@ -424,7 +458,7 @@ fn why_missing(what: &str, only: Option<&Path>) -> String {
         (Some(error), _) if error.kind() == io::ErrorKind::PermissionDenied => {
             NO_INPUT_PERMISSION.into()
         }
-        (Some(error), Some(path)) => format!("{}: {error}", path.display()),
+        (Some(error), Some(path)) => format!("Cannot open {}: {}", path.display(), error.kind()),
         (_, Some(path)) => format!("{} is not a {what}.", path.display()),
         (_, None) => format!(
             "No {what} found. Check that it is connected and switched on, then start Rimkey again."
@@ -469,11 +503,12 @@ fn retry<T>(mut request: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     }
 }
 
-/// Rimkey's own device has no letters, so it is never taken for a keyboard.
-fn is_keyboard(device: &RawDevice) -> bool {
-    device
-        .supported_keys()
-        .is_some_and(|keys| keys.contains(KeyCode::KEY_A))
+/// Rimkey's own device has no letters, so it is never taken for a keyboard. A device that was named
+/// needs only some key.
+fn is_keyboard(device: &RawDevice, named: bool) -> bool {
+    device.supported_keys().is_some_and(|keys| {
+        keys.contains(KeyCode::KEY_A) || named && keys.iter().any(|key| key.0 < BUTTONS_START)
+    })
 }
 
 fn log_device(what: &str, path: &Path, device: &RawDevice) {
@@ -534,20 +569,18 @@ fn poll(fds: &[RawFd], deadline: Option<Instant>) -> io::Result<Vec<RawFd>> {
             revents: 0,
         })
         .collect();
-    let timeout_ms = deadline.map_or(-1, |deadline| {
-        let left = deadline.saturating_duration_since(Instant::now());
-        // Rounded up, so the deadline has passed when the wait ends.
-        (left + Duration::from_nanos(999_999)).as_millis() as libc::c_int
-    });
-    // SAFETY: the pointer and length describe `polled`.
-    let result = unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as _, timeout_ms) };
-    if result < 0 {
-        let error = io::Error::last_os_error();
-        return match error.kind() {
-            io::ErrorKind::Interrupted => Ok(Vec::new()),
-            _ => Err(error),
-        };
-    }
+    retry(|| {
+        let timeout_ms = deadline.map_or(-1, |deadline| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            // Rounded up, so the deadline has passed when the wait ends.
+            (left + Duration::from_nanos(999_999)).as_millis() as libc::c_int
+        });
+        // SAFETY: the pointer and length describe `polled`.
+        match unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as _, timeout_ms) } {
+            0.. => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    })?;
     polled.retain(|poll| poll.revents != 0);
     Ok(polled.into_iter().map(|poll| poll.fd).collect())
 }
@@ -596,7 +629,10 @@ mod tests {
         VirtualDevice::builder()?
             .name("Rimkey test touchpad")
             .with_properties(&AttributeSet::from_iter([PropType::POINTER]))?
-            .with_keys(&AttributeSet::from_iter([KeyCode::BTN_TOOL_FINGER]))?
+            .with_keys(&AttributeSet::from_iter([
+                KeyCode::BTN_TOOL_FINGER,
+                KeyCode::BTN_LEFT,
+            ]))?
             .with_absolute_axis(&axis(Abs::ABS_X, 1000, 10))?
             .with_absolute_axis(&axis(Abs::ABS_MT_SLOT, 1, 0))?
             .with_absolute_axis(&axis(Abs::ABS_MT_TRACKING_ID, 65535, 0))?
@@ -612,23 +648,83 @@ mod tests {
         free
     }
 
-    #[test]
-    fn recorder_waits_for_a_lift_and_gives_the_touchpad_back() {
+    /// The device and its path, or `None` to skip the test.
+    fn plug_pad() -> Option<(VirtualDevice, PathBuf)> {
         if let Err(error) = File::options().write(true).open("/dev/uinput") {
             let _ = writeln!(
                 io::stderr(),
                 "SKIPPED: this test needs write access to /dev/uinput: {error}"
             );
-            return;
+            return None;
         }
         let mut pad = retry(virtual_pad).unwrap();
         let mut nodes = pad.enumerate_dev_nodes_blocking().unwrap();
         let path = nodes.next().unwrap().unwrap();
         let start = Instant::now();
         while open(&path).is_err() {
-            assert!(start.elapsed() < Duration::from_secs(5));
+            assert!(start.elapsed() < Duration::from_secs(60));
             thread::sleep(Duration::from_millis(5));
         }
+        Some((pad, path))
+    }
+
+    #[test]
+    fn a_grab_is_refused_when_something_was_pressed_since_the_last_read() {
+        let Some((mut pad, path)) = plug_pad() else {
+            return;
+        };
+        let mut touchpad = Touchpad::new(open(&path).unwrap()).unwrap().unwrap();
+        assert_eq!(touchpad.resync().unwrap(), []);
+        let button = |value| InputEvent::new(EventType::KEY.0, KeyCode::BTN_LEFT.0, value);
+        let finger = |id| InputEvent::new(EventType::ABSOLUTE.0, Abs::ABS_MT_TRACKING_ID.0, id);
+        for (down, up) in [(button(1), button(0)), (finger(5), finger(-1))] {
+            pad.emit(&[down]).unwrap();
+            assert!(!touchpad.set_grab(true).unwrap());
+            assert!(is_free(&path));
+            touchpad.read().unwrap();
+            assert!(!touchpad.set_grab(true).unwrap());
+            pad.emit(&[up]).unwrap();
+            touchpad.read().unwrap();
+            assert!(touchpad.set_grab(true).unwrap());
+            assert!(!is_free(&path));
+
+            pad.emit(&[down]).unwrap();
+            touchpad.read().unwrap();
+            assert!(!touchpad.set_grab(false).unwrap());
+            pad.emit(&[up]).unwrap();
+            touchpad.read().unwrap();
+            assert!(touchpad.set_grab(false).unwrap());
+        }
+    }
+
+    #[test]
+    fn every_link_on_the_way_is_watched() {
+        let folder = std::env::temp_dir().join(format!("rimkey-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("config")).unwrap();
+        let folder = folder.canonicalize().unwrap();
+        let link = std::os::unix::fs::symlink::<&str, PathBuf>;
+        link("../dots/rimkey", folder.join("config/rimkey")).unwrap();
+        assert_eq!(
+            link_chain(&folder.join("config/rimkey/config.toml")),
+            [
+                folder.join("config/rimkey"),
+                folder.join("config/../dots/rimkey/config.toml")
+            ]
+        );
+        link("loop", folder.join("loop")).unwrap();
+        assert_eq!(link_chain(&folder.join("loop")).len(), 41);
+        let plain = folder.join("config/other.toml");
+        assert_eq!(link_chain(&plain), [plain]);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn recorder_waits_for_a_lift_and_gives_the_touchpad_back() {
+        let Some((mut pad, path)) = plug_pad() else {
+            return;
+        };
+        let start = Instant::now();
         let mut touch = |id, x, y| {
             let event = |axis: Abs, value| InputEvent::new(EventType::ABSOLUTE.0, axis.0, value);
             pad.emit(&[
@@ -646,14 +742,19 @@ mod tests {
         assert!(is_free(&path), "the finger that clicked is still down");
         touch(1, 110, 100);
         touch(-1, 110, 100);
-        // Probing in a loop could hold the touchpad just when the Recorder takes it.
-        thread::sleep(Duration::from_millis(200));
-        assert!(!is_free(&path));
 
-        touch(2, 200, 300);
-        touch(2, 210, 300);
-        touch(-1, 210, 300);
-        let received: Vec<_> = (0..3).map(|_| block_on(events.next()).unwrap()).collect();
+        // Strokes from before the Recorder has the touchpad are not reported.
+        let mut received = Vec::new();
+        while received.is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            touch(2, 200, 300);
+            touch(2, 210, 300);
+            touch(-1, 210, 300);
+            thread::sleep(Duration::from_millis(20));
+            received.extend(events.try_recv());
+        }
+        assert!(!is_free(&path));
+        received.extend((0..2).map(|_| block_on(events.next()).unwrap()));
         assert_eq!(
             received,
             [

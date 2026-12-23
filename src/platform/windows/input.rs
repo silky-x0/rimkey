@@ -26,6 +26,9 @@ const SET_GRAB: u32 = WM_APP;
 const SET_TRIGGER: u32 = WM_APP + 1;
 const PRESS_MASK_KEY: u32 = WM_APP + 2;
 
+/// An answer to `SET_GRAB`. The others are 0 and Windows' error codes.
+const IN_USE: isize = -1;
+
 const CHECK_TRIGGER: usize = 1;
 const CHECK_TRIGGER_MS: u32 = 250;
 const END_GRAB: usize = 2;
@@ -108,10 +111,12 @@ impl Reader {
         })
     }
 
-    /// Takes the touchpad from the pointer, or gives it back.
-    pub fn set_grab(&self, wanted: bool) -> io::Result<()> {
+    /// Takes the touchpad from the pointer, or gives it back. `false` if the touchpad is in use, so
+    /// nothing changed.
+    pub fn set_grab(&self, wanted: bool) -> io::Result<bool> {
         match self.send(SET_GRAB, wanted.into()) {
-            0 => Ok(()),
+            0 => Ok(true),
+            IN_USE => Ok(false),
             error => Err(io::Error::from_raw_os_error(error as i32)),
         }
     }
@@ -234,11 +239,14 @@ unsafe extern "system" fn on_message(
             return LRESULT(0);
         }
         SET_GRAB => {
-            let result = with_state(|state| state.set_grab(value.0 != 0));
-            let error = result.and_then(Result::err).map_or(0, |error| {
-                WIN32_ERROR::from_error(&error).map_or(1, |code| code.0)
-            });
-            return LRESULT(error as isize);
+            let answer = match with_state(|state| state.set_grab(value.0 != 0)) {
+                Some(Ok(true)) => 0,
+                Some(Ok(false)) | None => IN_USE,
+                Some(Err(error)) => {
+                    WIN32_ERROR::from_error(&error).map_or(1, |code| code.0 as isize)
+                }
+            };
+            return LRESULT(answer);
         }
         SET_TRIGGER => {
             with_state(|state| state.set_trigger(value.0 as u16));
@@ -463,7 +471,10 @@ impl State {
         down || hidden
     }
 
-    fn set_grab(&mut self, wanted: bool) -> windows::core::Result<()> {
+    fn set_grab(&mut self, wanted: bool) -> windows::core::Result<bool> {
+        if !self.touchpad.as_ref().is_none_or(Touchpad::is_idle) {
+            return Ok(false);
+        }
         if wanted {
             if self.mouse_hook.is_none() {
                 self.hidden_buttons = 0;
@@ -477,7 +488,7 @@ impl State {
             self.set_timer(END_GRAB, END_GRAB_MS);
         }
         self.grabbed = wanted;
-        Ok(())
+        Ok(true)
     }
 
     fn remove_mouse_hook(&mut self) {
@@ -531,10 +542,8 @@ impl State {
     fn device_change(&mut self, change: u32, device: HANDLE) {
         let ours = self.touchpad.as_ref().map(|pad| pad.device);
         let lost = change == GIDC_REMOVAL && ours == Some(device);
-        if let Some(mut touchpad) = self.touchpad.take_if(|_| lost) {
-            for touch in touchpad.cancel_all() {
-                (self.sink)(Message::Input(touch));
-            }
+        if lost {
+            (self.sink)(Message::Input(Input::PadLost));
         }
         if lost || (change == GIDC_ARRIVAL && ours.is_none()) {
             self.touchpad = Touchpad::find();

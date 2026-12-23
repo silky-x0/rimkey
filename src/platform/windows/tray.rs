@@ -12,6 +12,8 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
+use super::daemon_running;
+
 const CLASS: PCWSTR = w!("RimkeyTray");
 const SETTINGS_TITLE: PCWSTR = w!("Rimkey settings");
 /// Its number in `build.rs`.
@@ -216,11 +218,6 @@ pub fn open_from_shell() -> Result<(), String> {
     }
     open_settings();
     Ok(())
-}
-
-pub fn daemon_running() -> bool {
-    // SAFETY: the name is static.
-    unsafe { FindWindowW(CLASS, None) }.is_ok()
 }
 
 fn starts_at_login() -> bool {

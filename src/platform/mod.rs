@@ -1,16 +1,20 @@
-#[cfg(windows)]
 mod jobs;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(windows)]
 mod windows;
 
+pub use jobs::Actions;
 #[cfg(target_os = "linux")]
-pub use linux::{Devices, Only, Recorder, exit_on_signals, pad, start_actions};
+use linux::Worker;
+#[cfg(target_os = "linux")]
+pub use linux::{Devices, Only, Recorder, daemon_running, exit_on_signals, lock_instance, pad};
+#[cfg(windows)]
+use windows::Worker;
 #[cfg(windows)]
 pub use windows::{
-    Devices, Only, Recorder, Tray, attach_console, daemon_running, exit_on_signals,
-    open_from_shell, pad, show_problem, start_actions,
+    Devices, Only, Recorder, Tray, attach_console, daemon_running, exit_on_signals, lock_instance,
+    open_from_shell, pad, show_problem,
 };
 
 use crate::config::Action;
@@ -25,7 +29,7 @@ pub enum RecordEvent {
     Failed(String),
 }
 
-/// Work for the thread behind `start_actions`.
+/// Work for `Actions`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Job {
     Adjust {

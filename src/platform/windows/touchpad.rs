@@ -23,6 +23,7 @@ pub struct Touchpad {
     fingers: Vec<u16>,
     has_confidence: bool,
     contacts: Contacts,
+    button_held: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -126,6 +127,7 @@ impl Touchpad {
             preparsed,
             fingers,
             contacts: Contacts::default(),
+            button_held: false,
         })
     }
 
@@ -151,16 +153,22 @@ impl Touchpad {
         let read = fingers
             .filter_map(|&finger| self.finger(finger, report))
             .collect();
-        self.contacts.end_report(read)
-    }
-
-    /// The touches to report when the touchpad can no longer be followed.
-    pub fn cancel_all(&mut self) -> Vec<Input> {
-        std::mem::take(&mut self.contacts).cancel_all()
+        let mut inputs = self.contacts.end_report(read);
+        let held = self
+            .pressed(0, HID_USAGE_PAGE_BUTTON, report)
+            .is_some_and(|buttons| !buttons.is_empty());
+        if std::mem::replace(&mut self.button_held, held) != held {
+            inputs.push(Input::PadButtons { held });
+        }
+        inputs
     }
 
     pub fn any_finger(&self) -> bool {
         !self.contacts.down.is_empty()
+    }
+
+    pub fn is_idle(&self) -> bool {
+        !self.any_finger() && !self.button_held
     }
 
     fn finger(&self, collection: u16, report: &mut [u8]) -> Option<Finger> {
@@ -168,13 +176,24 @@ impl Touchpad {
         let id = raw(HID_USAGE_PAGE_DIGITIZER, HID_USAGE_DIGITIZER_CONTACT_ID)?;
         let x = raw(HID_USAGE_PAGE_GENERIC, HID_USAGE_GENERIC_X)?;
         let y = raw(HID_USAGE_PAGE_GENERIC, HID_USAGE_GENERIC_Y)?;
-        let mut pressed = [0; 16];
+        let pressed = self.pressed(collection, HID_USAGE_PAGE_DIGITIZER, report)?;
+        Some(Finger {
+            id,
+            at: [self.axes[0].mm(x as f32), self.axes[1].mm(y as f32)],
+            touching: pressed.contains(&HID_USAGE_DIGITIZER_TIP_SWITCH),
+            palm: self.has_confidence && !pressed.contains(&HID_USAGE_DIGITIZER_CONFIDENCE),
+        })
+    }
+
+    /// `None` if this kind of report does not have buttons of this page.
+    fn pressed(&self, collection: u16, page: u16, report: &mut [u8]) -> Option<Vec<u16>> {
+        let mut pressed = vec![0; 32];
         let mut count = pressed.len() as u32;
         // SAFETY: `count` limits what is written to `pressed`.
         let status = unsafe {
             HidP_GetUsages(
                 HidP_Input,
-                HID_USAGE_PAGE_DIGITIZER,
+                page,
                 Some(collection),
                 pressed.as_mut_ptr(),
                 &mut count,
@@ -182,16 +201,8 @@ impl Touchpad {
                 report,
             )
         };
-        if status != HIDP_STATUS_SUCCESS {
-            return None;
-        }
-        let pressed = &pressed[..count as usize];
-        Some(Finger {
-            id,
-            at: [self.axes[0].mm(x as f32), self.axes[1].mm(y as f32)],
-            touching: pressed.contains(&HID_USAGE_DIGITIZER_TIP_SWITCH),
-            palm: self.has_confidence && !pressed.contains(&HID_USAGE_DIGITIZER_CONFIDENCE),
-        })
+        pressed.truncate(count as usize);
+        (status == HIDP_STATUS_SUCCESS).then_some(pressed)
     }
 
     /// `None` if this kind of report does not have the value.
@@ -302,18 +313,6 @@ impl Contacts {
             }
         }
         touches
-    }
-
-    fn cancel_all(self) -> Vec<Input> {
-        self.down
-            .into_iter()
-            .filter(|finger| !finger.palm)
-            .map(|finger| Input::Touch {
-                id: finger.id,
-                phase: Phase::Cancel,
-                at: finger.at,
-            })
-            .collect()
     }
 }
 
@@ -497,14 +496,6 @@ mod tests {
         assert_eq!(report(&mut contacts, 1, &[finger(1, 4.0)]), []);
         assert_eq!(report(&mut contacts, 1, &[lifted(1, 4.0)]), []);
         assert_eq!(report(&mut contacts, 1, &[palm(2, 1.0)]), []);
-        assert_eq!(contacts.cancel_all(), []);
-    }
-
-    #[test]
-    fn losing_the_touchpad_cancels_its_fingers() {
-        let mut contacts = Contacts::default();
-        report(&mut contacts, 2, &[finger(1, 1.0), palm(2, 2.0)]);
-        assert_eq!(contacts.cancel_all(), [touch(1, Phase::Cancel, 1.0)]);
     }
 
     #[test]

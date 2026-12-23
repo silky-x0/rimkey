@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use iced::futures::channel::mpsc::{UnboundedReceiver, unbounded};
-use windows::Win32::Foundation::{CloseHandle, ERROR_BUSY, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_BUSY, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE,
@@ -22,8 +22,8 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
 use windows::core::{HSTRING, PCWSTR, w};
 
-pub use actions::start as start_actions;
-pub use tray::{Tray, daemon_running, open_from_shell};
+pub use actions::Worker;
+pub use tray::{Tray, open_from_shell};
 
 use super::RecordEvent;
 use crate::config::TriggerKey;
@@ -35,6 +35,8 @@ use touchpad::Touchpad;
 const NO_TOUCHPAD: &str = "Rimkey needs a precision touchpad and Windows reports none. If this \
      computer has a touchpad, its driver shows it to Windows as a mouse. Look for a precision \
      touchpad driver from the maker of the computer, or check that the touchpad is switched on.";
+/// Exists while the daemon runs.
+const DAEMON: PCWSTR = w!("Local\\RimkeyDaemon");
 /// Exists while a `Recorder` has the touchpad.
 const RECORDING: PCWSTR = w!("Local\\RimkeyRecording");
 /// Frames of a finger that was already down come sooner than this.
@@ -47,6 +49,8 @@ pub struct Only {
     pub keyboard: Option<PathBuf>,
 }
 
+const WATCH_AGAIN: Duration = Duration::from_secs(1);
+
 enum Event {
     Read(Message),
     ConfigTouched,
@@ -56,11 +60,11 @@ enum Event {
 pub struct Devices {
     reader: Reader,
     events: Receiver<Event>,
+    /// An event that must not come with the inputs before it.
+    next: Option<Event>,
     pad: Option<Pad>,
     trigger_key: Option<TriggerKey>,
     mask: bool,
-    /// Another program had the touchpad when it was wanted.
-    busy: bool,
 }
 
 pub struct Wake {
@@ -104,10 +108,10 @@ impl Devices {
         let mut devices = Self {
             reader,
             events,
+            next: None,
             pad: None,
             trigger_key: None,
             mask,
-            busy: false,
         };
         let inputs = devices
             .wait(Some(Instant::now()))
@@ -130,9 +134,12 @@ impl Devices {
         }
     }
 
-    pub fn set_grab(&mut self, wanted: bool) -> io::Result<()> {
-        self.busy = wanted && is_recording();
-        if self.busy {
+    /// `false` if the touchpad is in use, so nothing changed.
+    pub fn set_grab(&mut self, wanted: bool) -> io::Result<bool> {
+        if self.pad.is_none() {
+            return Ok(!wanted);
+        }
+        if wanted && exists(RECORDING) {
             return Err(io::Error::from_raw_os_error(ERROR_BUSY.0 as i32));
         }
         self.reader.set_grab(wanted)
@@ -147,33 +154,30 @@ impl Devices {
 
     /// Waits for input, for a change near the config file, or until `deadline`.
     pub fn wait(&mut self, deadline: Option<Instant>) -> io::Result<Wake> {
-        let first = match deadline {
-            None => self.events.recv().map_err(io::Error::other)?,
-            Some(deadline) => {
-                let left = deadline.saturating_duration_since(Instant::now());
-                match self.events.recv_timeout(left) {
-                    Ok(event) => event,
-                    Err(RecvTimeoutError::Timeout) => {
-                        return Ok(Wake {
-                            inputs: Vec::new(),
-                            config_touched: false,
-                        });
-                    }
-                    Err(error) => return Err(io::Error::other(error)),
-                }
-            }
-        };
         let mut wake = Wake {
             inputs: Vec::new(),
             config_touched: false,
         };
+        let first = match (self.next.take(), deadline) {
+            (Some(next), _) => next,
+            (None, None) => self.events.recv().map_err(io::Error::other)?,
+            (None, Some(deadline)) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match self.events.recv_timeout(left) {
+                    Ok(event) => event,
+                    Err(RecvTimeoutError::Timeout) => return Ok(wake),
+                    Err(error) => return Err(io::Error::other(error)),
+                }
+            }
+        };
         for event in std::iter::once(first).chain(self.events.try_iter()) {
             match event {
-                Event::Read(Message::Input(Input::Touch {
-                    phase: Phase::Down | Phase::Move,
-                    ..
-                })) if self.busy => {}
                 Event::Read(Message::Input(input)) => wake.inputs.push(input),
+                // Another touchpad may differ in size, so its touches must not come with older ones.
+                Event::Read(Message::Pad(_)) if !wake.inputs.is_empty() => {
+                    self.next = Some(event);
+                    break;
+                }
                 Event::Read(Message::Pad(pad)) => self.pad = pad,
                 Event::ConfigTouched => wake.config_touched = true,
             }
@@ -185,37 +189,39 @@ impl Devices {
 /// Reports changes in the folder of the config file until the receiver is gone.
 fn watch_config(config_path: PathBuf, sender: Sender<Event>) -> Result<(), String> {
     let folder = config_path.parent().ok_or("The config has no folder.")?;
-    // A folder must exist to be watched.
-    fs::create_dir_all(folder).map_err(|error| format!("{}: {error}", folder.display()))?;
-    let name = HSTRING::from(folder);
+    let folder = folder.to_path_buf();
     thread::spawn(move || {
-        let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE;
-        // SAFETY: `name` outlives the call, and the handle is used only here.
-        unsafe {
-            let changes = match FindFirstChangeNotificationW(&name, false, filter) {
-                Ok(changes) => changes,
-                Err(error) => {
-                    eprintln!("config changes are not noticed: {error}");
-                    return;
-                }
-            };
-            while WaitForSingleObject(changes, INFINITE).0 == 0
-                && sender.send(Event::ConfigTouched).is_ok()
-                && FindNextChangeNotification(changes).is_ok()
-            {}
-            let _ = FindCloseChangeNotification(changes);
+        while sender.send(Event::ConfigTouched).is_ok() {
+            // A folder must exist to be watched. If it is deleted, this starts over.
+            let watched = fs::create_dir_all(&folder)
+                .map_err(windows::core::Error::from)
+                .and_then(|()| report_changes(&HSTRING::from(folder.as_path()), &sender));
+            if let Err(error) = watched {
+                eprintln!("cannot watch {}: {error}", folder.display());
+            }
+            thread::sleep(WATCH_AGAIN);
         }
     });
     Ok(())
 }
 
+fn report_changes(folder: &HSTRING, sender: &Sender<Event>) -> windows::core::Result<()> {
+    let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE;
+    // SAFETY: `folder` outlives the call, and the handle is closed once.
+    unsafe {
+        let changes = FindFirstChangeNotificationW(folder, false, filter)?;
+        while WaitForSingleObject(changes, INFINITE) == WAIT_OBJECT_0
+            && sender.send(Event::ConfigTouched).is_ok()
+            && FindNextChangeNotification(changes).is_ok()
+        {}
+        FindCloseChangeNotification(changes)
+    }
+}
+
 impl Recorder {
     /// Records strokes that start once every finger has lifted.
     pub fn start() -> Result<(Self, UnboundedReceiver<RecordEvent>), String> {
-        // SAFETY: the name is static, and the handle is closed by `Handle`.
-        let recording = unsafe { CreateMutexW(None, false, RECORDING) }
-            .map(Handle)
-            .map_err(|error| error.to_string())?;
+        let recording = mark(RECORDING)?;
         if Touchpad::find().is_none() {
             return Err(NO_TOUCHPAD.into());
         }
@@ -224,12 +230,14 @@ impl Recorder {
         let mut finger = None;
         let mut stale = Vec::new();
         let reader = Reader::start(false, move |message| {
-            let Message::Input(Input::Touch { id, phase, at }) = message else {
-                if message == Message::Pad(None) {
-                    let gone = "The touchpad was unplugged.".into();
+            let (id, phase, at) = match message {
+                Message::Input(Input::Touch { id, phase, at }) => (id, phase, at),
+                Message::Input(Input::PadLost) => {
+                    let gone = "The touchpad was disconnected".into();
                     let _ = events.unbounded_send(RecordEvent::Failed(gone));
+                    return;
                 }
-                return;
+                _ => return,
             };
             if phase == Phase::Down {
                 if started.elapsed() < LANDED_BEFORE {
@@ -262,9 +270,29 @@ impl Recorder {
     }
 }
 
-fn is_recording() -> bool {
+/// Makes this the only daemon until the result is dropped.
+pub fn lock_instance() -> Result<impl Sized, String> {
+    if daemon_running() {
+        return Err("Rimkey is already running.".into());
+    }
+    mark(DAEMON)
+}
+
+pub fn daemon_running() -> bool {
+    exists(DAEMON)
+}
+
+/// Windows removes the mark when the process ends.
+fn mark(name: PCWSTR) -> Result<Handle, String> {
     // SAFETY: the name is static, and the handle is closed by `Handle`.
-    unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, RECORDING) }
+    unsafe { CreateMutexW(None, false, name) }
+        .map(Handle)
+        .map_err(|error| error.message())
+}
+
+fn exists(name: PCWSTR) -> bool {
+    // SAFETY: the name is static, and the handle is closed by `Handle`.
+    unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, name) }
         .map(Handle)
         .is_ok()
 }

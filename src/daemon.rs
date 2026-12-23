@@ -1,16 +1,15 @@
-use std::fs::{File, TryLockError};
 use std::path::PathBuf;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::channel;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use iced::futures::channel::mpsc::{UnboundedSender, unbounded};
+use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
 use crate::config::{Action, Behavior, Config};
-use crate::engine::{Engine, Input, Output, View};
+use crate::engine::{Engine, Input, Output, Phase, View};
 use crate::geometry::Zone;
 use crate::overlay::{self, Event, Status};
-use crate::platform::{self, Devices, Job, Only};
+use crate::platform::{self, Actions, Devices, Job, Only};
 
 /// Editors write a file in several steps. Wait this long after the last one.
 const RELOAD_DELAY: Duration = Duration::from_millis(100);
@@ -27,7 +26,7 @@ struct Daemon {
     engine: Engine,
     events: UnboundedSender<Event>,
     /// `None` in a dry run.
-    jobs: Option<Sender<Job>>,
+    actions: Option<Actions>,
     view: View,
     /// Waits until the Overlay is hidden and the pointer works again.
     screenshot: Option<Job>,
@@ -37,19 +36,21 @@ struct Daemon {
     reload_at: Option<Instant>,
 }
 
-/// Closes the Overlay when the input thread ends, even by a panic.
-struct CloseOnDrop(UnboundedSender<Event>);
+/// Ends the Overlay, and with it Rimkey, when a thread that must not die panics.
+pub struct CloseOnPanic(pub UnboundedSender<Event>);
 
-impl Drop for CloseOnDrop {
+impl Drop for CloseOnPanic {
     fn drop(&mut self) {
-        self.0.close_channel();
+        if thread::panicking() {
+            self.0.close_channel();
+        }
     }
 }
 
-/// Runs until a signal or an error. The Overlay needs the main thread.
+/// Runs until a signal or an error.
 pub fn run(options: Options) -> Result<(), String> {
     platform::exit_on_signals();
-    let _lock = lock()?;
+    let _lock = platform::lock_instance()?;
     let dry_run = options.dry_run;
     let (events, receiver) = unbounded();
     let (daemon, touches) = Daemon::new(options, events.clone())?;
@@ -57,28 +58,27 @@ pub fn run(options: Options) -> Result<(), String> {
     if dry_run {
         return daemon.run(touches);
     }
-    let input = thread::spawn(move || {
-        let _close = CloseOnDrop(events);
-        daemon.run(touches)
-    });
-    overlay::run(receiver)?;
-    input
-        .join()
-        .unwrap_or_else(|_| Err("Rimkey stopped reading input after an internal error".into()))
+    run_beside_overlay(events, receiver, move || daemon.run(touches), overlay::run)
 }
 
-/// Held until the process ends.
-fn lock() -> Result<File, String> {
-    let path = dirs::runtime_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("rimkey.lock");
-    let problem = |error| format!("{}: {error}", path.display());
-    let file = File::create(&path).map_err(problem)?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err("Rimkey is already running.".into()),
-        Err(TryLockError::Error(error)) => Err(problem(error)),
-    }
+/// `overlay` needs the main thread. This returns as soon as either part ends, and the caller must
+/// then end the process, because the other part may still hold the touchpad.
+fn run_beside_overlay(
+    events: UnboundedSender<Event>,
+    receiver: UnboundedReceiver<Event>,
+    input: impl FnOnce() -> Result<(), String> + Send + 'static,
+    overlay: impl FnOnce(UnboundedReceiver<Event>) -> Result<(), String>,
+) -> Result<(), String> {
+    let (ended, input_result) = channel();
+    thread::spawn(move || {
+        let _close = CloseOnPanic(events.clone());
+        let _ = ended.send(input());
+        events.close_channel();
+    });
+    overlay(receiver)?;
+    input_result
+        .try_recv()
+        .unwrap_or_else(|_| Err("Rimkey stopped after an internal error.".into()))
 }
 
 impl Daemon {
@@ -92,7 +92,7 @@ impl Daemon {
         let daemon = Self {
             devices,
             engine: Engine::new(config.clone(), pad),
-            jobs: (!options.dry_run).then(|| platform::start_actions(events.clone())),
+            actions: (!options.dry_run).then(|| Actions::start(&events)),
             events,
             view: View::default(),
             screenshot: None,
@@ -113,14 +113,13 @@ impl Daemon {
                 .devices
                 .wait(deadline.min())
                 .map_err(|error| format!("Waiting for input failed: {error}"))?;
+            self.follow_pad()?;
             for input in wake.inputs {
                 self.handle(input);
             }
-            self.follow_pad()?;
+            // Shows a due Overlay, and asks again for a refused Grab.
+            self.handle(Input::Tick);
             let now = Instant::now();
-            if self.engine.deadline().is_some_and(|at| at <= now) {
-                self.handle(Input::Tick);
-            }
             if wake.config_touched {
                 self.reload_at = Some(now + RELOAD_DELAY);
             }
@@ -133,18 +132,14 @@ impl Daemon {
     fn handle(&mut self, input: Input) {
         let mut name = self.pressed_label();
         for output in self.engine.handle(input, Instant::now()) {
-            let printed = self.jobs.is_none().then(|| format!("{output:?}"));
+            let printed = self.actions.is_none().then(|| format!("{output:?}"));
             match output {
                 Output::Grab => self.set_grab(true),
-                Output::Release => {
-                    self.set_grab(false);
-                    if let Some(job) = self.screenshot.take() {
-                        self.send_job(job);
-                    }
-                }
+                Output::Release => self.set_grab(false),
                 Output::ShowOverlay => self.send(Event::Show {
                     config: self.engine.config().clone(),
                     layout: self.engine.layout().clone(),
+                    compact: is_landing(input),
                 }),
                 Output::HideOverlay => self.send(Event::Hide),
                 Output::MaskKey => {
@@ -196,13 +191,26 @@ impl Daemon {
     }
 
     fn set_grab(&mut self, wanted: bool) {
-        if let Err(error) = self.devices.set_grab(wanted) {
-            eprintln!("cannot take or release the touchpad: {error}");
-            self.fail("Another program is using the touchpad".into());
+        match self.devices.set_grab(wanted) {
+            Ok(true) => {
+                if !wanted && let Some(job) = self.screenshot.take() {
+                    self.send_job(job);
+                }
+            }
+            Ok(false) => self.engine.grab_refused(),
+            Err(error) => {
+                eprintln!("cannot take or release the touchpad: {error}");
+                self.engine.grab_refused();
+                if wanted {
+                    self.fail("Another program is using the touchpad".into());
+                    // Trying again for as long as the Trigger Key is held would repeat the message.
+                    self.handle(Input::OtherKeyDown);
+                }
+            }
         }
     }
 
-    /// A touchpad of another size needs a new `Layout`.
+    /// A touchpad of another size needs a new `Layout`. The loss of the old one left the Engine idle.
     fn follow_pad(&mut self) -> Result<(), String> {
         let Some(pad) = self
             .devices
@@ -211,17 +219,25 @@ impl Daemon {
         else {
             return Ok(());
         };
-        self.handle(Input::TriggerUp);
-        self.set_grab(false);
-        let config = Config::load(&self.config_path, pad).map_err(|error| error.to_string())?;
-        self.engine = Engine::new(config.clone(), pad);
-        self.loaded = Ok(config);
+        self.loaded = Config::load(&self.config_path, pad).map_err(|error| error.problem);
+        let config = match &self.loaded {
+            Ok(config) => config.clone(),
+            Err(problem) => {
+                self.report_config(problem);
+                let current = self.engine.config();
+                match current.validate(pad) {
+                    Ok(()) => current.clone(),
+                    Err(_) => Config::defaults_for(pad)?,
+                }
+            }
+        };
+        self.engine = Engine::new(config, pad);
         Ok(())
     }
 
     fn reload(&mut self) {
         let loaded = Config::load(&self.config_path, self.engine.layout().pad)
-            .map_err(|error| error.to_string());
+            .map_err(|error| error.problem);
         if loaded == self.loaded {
             return;
         }
@@ -233,11 +249,16 @@ impl Daemon {
                 self.devices
                     .set_trigger_key(self.engine.config().trigger_key);
             }
-            Err(problem) => {
-                eprintln!("config not loaded, the old one stays: {problem}");
-                self.fail(problem.clone());
-            }
+            Err(problem) => self.report_config(problem),
         }
+    }
+
+    fn report_config(&self, problem: &str) {
+        eprintln!(
+            "config not loaded, the old one stays: {}: {problem}",
+            self.config_path.display()
+        );
+        self.fail(short_config_problem(problem));
     }
 
     fn fail(&self, problem: String) {
@@ -249,8 +270,186 @@ impl Daemon {
     }
 
     fn send_job(&self, job: Job) {
-        if let Some(jobs) = &self.jobs {
-            let _ = jobs.send(job);
+        // A dead thread has closed the Overlay already, which ends Rimkey.
+        if let Some(actions) = &self.actions
+            && let Err(error) = actions.run(job)
+        {
+            eprintln!("cannot run: {error}");
         }
+    }
+}
+
+/// The Overlay that this causes was not waited for.
+fn is_landing(input: Input) -> bool {
+    matches!(
+        input,
+        Input::Touch {
+            phase: Phase::Down,
+            ..
+        }
+    )
+}
+
+/// One short line for the Overlay. The parser says where on its first line and what on its last.
+fn short_config_problem(problem: &str) -> String {
+    let what = problem.lines().last().unwrap_or_default();
+    let what = what.split(" (os error").next().unwrap_or_default();
+    let quoted = || what.split('`').nth(1).unwrap_or_default();
+    let what = if let Some((_, expected)) = what
+        .split_once(", expected ")
+        .filter(|_| what.starts_with("invalid "))
+    {
+        let expected = match expected {
+            "f32" | "f64" => "a number",
+            "u8" | "u16" | "u32" | "u64" | "usize" => "a whole number of 0 or more",
+            "a boolean" => "true or false",
+            "a string" => "text in quotes",
+            other => other,
+        };
+        format!("expected {expected}")
+    } else if what.starts_with("unknown field") {
+        format!("unknown setting {}", quoted())
+    } else if what.starts_with("unknown variant") {
+        format!("unknown value {}", quoted())
+    } else {
+        what.trim_end_matches('.').to_owned()
+    };
+    let line = problem
+        .split_once("at line ")
+        .map(|(_, rest)| rest.chars().take_while(char::is_ascii_digit).collect())
+        .filter(|line: &String| !line.is_empty() && problem.contains('\n'));
+    match line {
+        Some(line) => format!("Config line {line}: {what}"),
+        None => format!("Config: {what}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::Pad;
+    use iced::futures::{StreamExt, executor::block_on};
+
+    #[test]
+    fn only_a_landing_before_the_delay_ends_is_compact() {
+        let pad = Pad {
+            width_mm: 101.0,
+            height_mm: 52.0,
+        };
+        let landing = Input::Touch {
+            id: 1,
+            phase: Phase::Down,
+            at: [50.0, 25.0],
+        };
+        for (later, input, compact) in [(20, landing, true), (150, Input::Tick, false)] {
+            let mut engine = Engine::new(Config::default(), pad);
+            let start = Instant::now();
+            let trigger = Input::TriggerDown {
+                other_key_held: false,
+            };
+            engine.handle(trigger, start);
+            let outputs = engine.handle(input, start + Duration::from_millis(later));
+            assert!(outputs.contains(&Output::ShowOverlay));
+            assert_eq!(is_landing(input), compact);
+        }
+    }
+
+    #[test]
+    fn config_problems_fit_on_the_overlay() {
+        let path = std::env::temp_dir().join(format!("rimkey-config-{}", std::process::id()));
+        let pad = Pad {
+            width_mm: 101.0,
+            height_mm: 52.0,
+        };
+        for (text, expected) in [
+            (
+                "\n\n[edges.left]\n\nsize_mm = 'x'",
+                "Config line 5: expected a number",
+            ),
+            (
+                "overlay_delay_ms = true",
+                "Config line 1: expected a whole number of 0 or more",
+            ),
+            (
+                "overlay_delay_ms = -1",
+                "Config line 1: expected a whole number of 0 or more",
+            ),
+            (
+                "[edges.left]\nenabled = 1",
+                "Config line 2: expected true or false",
+            ),
+            ("colour = 1", "Config line 1: unknown setting colour"),
+            (
+                "trigger_key = 'space'",
+                "Config line 1: unknown value space",
+            ),
+            (
+                "[edges.top]\ncolor = 'red'",
+                "Config line 2: color \"red\" is not #rrggbb",
+            ),
+            (
+                "edges.left.size_mm = 200",
+                "Config: edges.left.size_mm is 200, must be from 1 to 100",
+            ),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let problem = Config::load(&path, pad).unwrap_err().problem;
+            assert_eq!(short_config_problem(&problem), expected, "{problem}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let problem = Config::load(&path, pad).unwrap_err().problem;
+        assert_eq!(short_config_problem(&problem), "Config: Is a directory");
+        std::fs::remove_dir(&path).unwrap();
+    }
+
+    fn until_closed(mut events: UnboundedReceiver<Event>) -> Result<(), String> {
+        while block_on(events.next()).is_some() {}
+        Ok(())
+    }
+
+    #[test]
+    fn an_overlay_that_ends_early_ends_rimkey() {
+        let (events, receiver) = unbounded();
+        let (_running, never) = channel::<()>();
+        let input = move || {
+            let _ = never.recv();
+            Ok(())
+        };
+        let result = run_beside_overlay(events, receiver, input, |_| Ok(()));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn the_result_of_the_input_thread_is_kept() {
+        for expected in [Ok(()), Err("no touchpad".to_owned())] {
+            let (events, receiver) = unbounded();
+            let result = expected.clone();
+            assert_eq!(
+                run_beside_overlay(events, receiver, move || result, until_closed),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn a_panic_in_any_guarded_thread_ends_rimkey() {
+        let (events, receiver) = unbounded();
+        let input = || panic!("on purpose");
+        assert!(run_beside_overlay(events, receiver, input, until_closed).is_err());
+
+        let (events, receiver) = unbounded();
+        let worker_events = events.clone();
+        let (_running, never) = channel::<()>();
+        let input = move || {
+            let worker = thread::spawn(move || {
+                let _close = CloseOnPanic(worker_events);
+                panic!("on purpose");
+            });
+            let _ = worker.join();
+            let _ = never.recv();
+            Ok(())
+        };
+        assert!(run_beside_overlay(events, receiver, input, until_closed).is_err());
     }
 }
