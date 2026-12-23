@@ -26,7 +26,12 @@ const DISTANCE_FROM_SCREEN_EDGE: i32 = 40;
 
 #[derive(Debug, Clone)]
 pub enum Event {
-    Show { config: Config, layout: Layout },
+    Show {
+        config: Config,
+        layout: Layout,
+        /// A finger landed before the delay ended.
+        compact: bool,
+    },
     View(View),
     Status(Status),
     Hide,
@@ -117,7 +122,7 @@ pub fn run(events: UnboundedReceiver<Event>) -> Result<(), String> {
 impl State {
     fn handle(&mut self, event: Event) {
         match event {
-            Event::Show { config, layout } => {
+            Event::Show { config, layout, .. } => {
                 self.pad = Some((config, layout));
                 self.view = View::default();
                 self.status = None;
@@ -278,7 +283,11 @@ mod tests {
     fn show() -> Event {
         let config = Config::default();
         let layout = Layout::new(&config.edges, PAD);
-        Event::Show { config, layout }
+        Event::Show {
+            config,
+            layout,
+            compact: false,
+        }
     }
 
     fn view(touch: Option<[f32; 2]>) -> Event {

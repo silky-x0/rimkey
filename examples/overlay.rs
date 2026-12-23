@@ -31,7 +31,11 @@ fn main() -> Result<(), String> {
         } else if state != "idle" {
             let config = config(&state);
             let layout = Layout::new(&config.edges, PAD);
-            send(Event::Show { config, layout });
+            send(Event::Show {
+                config,
+                layout,
+                compact: false,
+            });
         }
         match state.as_str() {
             "idle" => {}

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
 use crate::config::{Action, Behavior, Config};
-use crate::engine::{Engine, Input, Output, View};
+use crate::engine::{Engine, Input, Output, Phase, View};
 use crate::geometry::Zone;
 use crate::overlay::{self, Event, Status};
 use crate::platform::{self, Actions, Devices, Job, Only};
@@ -139,6 +139,7 @@ impl Daemon {
                 Output::ShowOverlay => self.send(Event::Show {
                     config: self.engine.config().clone(),
                     layout: self.engine.layout().clone(),
+                    compact: is_landing(input),
                 }),
                 Output::HideOverlay => self.send(Event::Hide),
                 Output::MaskKey => {
@@ -278,6 +279,17 @@ impl Daemon {
     }
 }
 
+/// The Overlay that this causes was not waited for.
+fn is_landing(input: Input) -> bool {
+    matches!(
+        input,
+        Input::Touch {
+            phase: Phase::Down,
+            ..
+        }
+    )
+}
+
 /// One short line for the Overlay. The parser says where on its first line and what on its last.
 fn short_config_problem(problem: &str) -> String {
     let what = problem.lines().last().unwrap_or_default();
@@ -317,6 +329,30 @@ mod tests {
     use super::*;
     use crate::geometry::Pad;
     use iced::futures::{StreamExt, executor::block_on};
+
+    #[test]
+    fn only_a_landing_before_the_delay_ends_is_compact() {
+        let pad = Pad {
+            width_mm: 101.0,
+            height_mm: 52.0,
+        };
+        let landing = Input::Touch {
+            id: 1,
+            phase: Phase::Down,
+            at: [50.0, 25.0],
+        };
+        for (later, input, compact) in [(20, landing, true), (150, Input::Tick, false)] {
+            let mut engine = Engine::new(Config::default(), pad);
+            let start = Instant::now();
+            let trigger = Input::TriggerDown {
+                other_key_held: false,
+            };
+            engine.handle(trigger, start);
+            let outputs = engine.handle(input, start + Duration::from_millis(later));
+            assert!(outputs.contains(&Output::ShowOverlay));
+            assert_eq!(is_landing(input), compact);
+        }
+    }
 
     #[test]
     fn config_problems_fit_on_the_overlay() {
