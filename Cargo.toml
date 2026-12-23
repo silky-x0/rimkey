@@ -4,6 +4,18 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+iced = { version = "0.14", default-features = false, features = ["canvas", "tiny-skia", "wayland", "thread-pool"] }
 dirs = "7.0.0"
 serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev = "0.13"
+iced_layershell = { version = "=0.19.1", default-features = false }
+libc = "0.2"
+# iced_exdevtools 0.19 does not compile against later betas.
+winit-core = "=0.31.0-beta.2"
+
+# softbuffer 0.4.8 commits opaque Wayland buffers. This copy uses Argb8888 so the Overlay can be transparent.
+[patch.crates-io]
+softbuffer = { path = "vendor/softbuffer" }
