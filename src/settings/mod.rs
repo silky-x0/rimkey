@@ -42,6 +42,7 @@ pub fn run() -> Result<(), String> {
             size: Size::new(1000.0, 700.0),
             min_size: Some(Size::new(900.0, 640.0)),
             exit_on_close_request: false,
+            #[cfg(target_os = "linux")]
             platform_specific: window::settings::PlatformSpecific {
                 application_id: "rimkey".into(),
                 ..Default::default()
