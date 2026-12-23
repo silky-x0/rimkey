@@ -140,12 +140,8 @@ impl Layout {
         self.areas[self.areas.len() - 1].rect
     }
 
-    /// A point outside the pad counts as the nearest point on it.
     pub fn zone_at(&self, p: Point) -> Zone {
-        let p = [
-            p[0].clamp(0.0, self.pad.width_mm),
-            p[1].clamp(0.0, self.pad.height_mm),
-        ];
+        let p = self.nearest_on_pad(p);
         self.areas
             .iter()
             .find(|area| area.rect.contains(p))
@@ -154,8 +150,16 @@ impl Layout {
 
     /// Index of the Button under `p`, if `p` is inside `zone` and it is a Button Row.
     pub fn button_at(&self, zone: Zone, p: Point) -> Option<usize> {
+        let p = self.nearest_on_pad(p);
         let buttons = &self.area(zone)?.buttons;
         buttons.iter().position(|button| button.contains(p))
+    }
+
+    fn nearest_on_pad(&self, p: Point) -> Point {
+        [
+            p[0].clamp(0.0, self.pad.width_mm),
+            p[1].clamp(0.0, self.pad.height_mm),
+        ]
     }
 }
 
@@ -263,5 +267,22 @@ mod tests {
         let layout = Layout::new(&edges(10.0, 12.0, 8.0, 6.0), PAD);
         assert_eq!(layout.button_at(Zone::Canvas, [50.0, 25.0]), None);
         assert_eq!(layout.button_at(Zone::Edge(Side::Left), [5.0, 25.0]), None);
+    }
+
+    #[test]
+    fn zone_and_button_agree_just_outside_the_pad() {
+        let mut edges = Config::default().edges;
+        edges.bottom.behavior = edges.top.behavior.clone();
+        let layout = Layout::new(&edges, PAD);
+        for (p, side, button) in [
+            ([30.0, -0.03], Side::Top, 1),
+            ([-0.03, 5.0], Side::Top, 0),
+            ([100.03, 5.0], Side::Top, 4),
+            ([30.0, 50.03], Side::Bottom, 1),
+        ] {
+            let zone = layout.zone_at(p);
+            assert_eq!(zone, Zone::Edge(side), "{p:?}");
+            assert_eq!(layout.button_at(zone, p), Some(button), "{p:?}");
+        }
     }
 }
