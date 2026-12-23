@@ -873,4 +873,20 @@ mod tests {
         assert_eq!(rig.engine.config(), &config);
         assert_eq!(rig.trigger(), [Grab, ShowOverlay]);
     }
+
+    #[test]
+    fn the_position_in_up_counts() {
+        let mut rig = Rig::in_zone_mode(|_| {});
+        rig.down(1, PLAY);
+        assert_eq!(rig.up(1, CANVAS), []);
+        rig.down(1, RIGHT);
+        assert_eq!(rig.up(1, [95.0, 29.0]), [volume(2)]);
+    }
+
+    #[test]
+    fn a_button_is_not_run_from_the_same_place_in_another_button_row() {
+        let mut rig = Rig::in_zone_mode(|c| c.edges.bottom.behavior = c.edges.top.behavior.clone());
+        assert_eq!(rig.stroke(&[PLAY, [30.0, 45.0]]), []);
+        assert_eq!(rig.stroke(&[[30.0, 45.0]]), [Run(Action::PlayPause)]);
+    }
 }

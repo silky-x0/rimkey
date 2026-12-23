@@ -40,12 +40,11 @@ pub fn length(stroke: &[Point]) -> f32 {
     path_length(&without_jitter(stroke))
 }
 
-/// The enabled Shape closest to `stroke`, or `None` if nothing is close enough.
+/// The Shape closest to `stroke`, or `None` if nothing is close enough or the closest is disabled.
 pub fn recognise<'a>(stroke: &[Point], shapes: &'a [Shape]) -> Option<&'a Shape> {
     let stroke = Outline::new(stroke)?;
     shapes
         .iter()
-        .filter(|shape| shape.enabled)
         .filter_map(|shape| {
             shape
                 .samples
@@ -60,6 +59,7 @@ pub fn recognise<'a>(stroke: &[Point], shapes: &'a [Shape]) -> Option<&'a Shape>
         })
         .min_by(|(a, _), (b, _)| a.total_cmp(b))
         .map(|(_, shape)| shape)
+        .filter(|shape| shape.enabled)
 }
 
 const JITTER_MM: f32 = 0.5;
@@ -550,5 +550,72 @@ mod tests {
             .collect();
         assert_eq!(length(&rest), 0.0);
         assert_eq!(length(&[[0.0, 0.0], [3.0, 4.0], [3.0, 6.0]]), 7.0);
+    }
+
+    fn exact(name: &str, path: Vec<Point>) -> Shape {
+        Shape {
+            name: name.into(),
+            action: Action::Mute,
+            enabled: true,
+            samples: [(); 3].map(|()| path.clone()),
+        }
+    }
+
+    fn exact_square() -> Shape {
+        let corners = [
+            [0.0, 0.0],
+            [20.0, 0.0],
+            [20.0, 20.0],
+            [0.0, 20.0],
+            [0.0, 0.0],
+        ];
+        exact("Square", corners.to_vec())
+    }
+
+    #[test]
+    fn the_closest_shape_wins_whatever_the_order() {
+        let circle = arc(0.3, 1.0);
+        assert!(recognise(&circle, &[exact_square()]).is_some());
+        let mut shapes = Config::default().shapes;
+        shapes.insert(0, exact_square());
+        assert_eq!(recognise(&circle, &shapes).unwrap().name, "Circle");
+    }
+
+    #[test]
+    fn a_disabled_shape_still_keeps_its_strokes_from_others() {
+        let mut shapes = Config::default().shapes;
+        shapes.push(exact_square());
+        shapes[0].enabled = false;
+        assert!(recognise(&arc(0.3, 1.0), &shapes).is_none());
+        let square = &shapes[3].samples[0];
+        assert_eq!(recognise(square, &shapes).unwrap().name, "Square");
+    }
+
+    #[test]
+    fn rough_strokes_match_at_the_full_tilt() {
+        for (name, path) in [("Tick", tick as Draw), ("Z", z)] {
+            for degrees in [-20.0, 20.0] {
+                let mut noise = Noise(5);
+                let hits = (0..RUNS)
+                    .filter(|_| {
+                        let path = turned(&path(&mut noise), degrees);
+                        name_of(&draw(&path, 0.0, &mut noise)).as_deref() == Some(name)
+                    })
+                    .count();
+                assert!(hits * 1000 >= RUNS * 995, "{name} {degrees}: {hits}/{RUNS}");
+            }
+        }
+    }
+
+    #[test]
+    fn corners_may_come_early_or_late() {
+        let tick = |short: f32| [[0.0, 20.0 - short], [short, 20.0], [22.0, 0.0]];
+        for short in [3.0, 12.0] {
+            assert_eq!(name_of(&tick(short)).as_deref(), Some("Tick"), "{short}");
+        }
+        assert_eq!(name_of(&tick(16.0)), None);
+        let z = |bar: f32| [[0.0, 0.0], [bar, 0.0], [0.0, 20.0], [20.0, 20.0]];
+        assert_eq!(name_of(&z(16.0)).as_deref(), Some("Z"));
+        assert_eq!(name_of(&z(10.0)), None);
     }
 }
