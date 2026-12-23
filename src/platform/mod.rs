@@ -16,6 +16,11 @@ pub enum RecordEvent {
     Failed(String),
 }
 
+/// Whether `rimkey daemon` runs in this session.
+pub fn daemon_running() -> bool {
+    false
+}
+
 /// Work for the thread behind `start_actions`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Job {

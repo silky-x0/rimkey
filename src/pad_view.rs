@@ -28,8 +28,11 @@ pub const ACCENT: Color = Color::from_rgb8(0xff, 0x8a, 0x3d);
 pub const ERROR: Color = Color::from_rgb8(0xf2, 0x84, 0x82);
 
 pub const PLATE: Color = Color::from_rgba8(0x0f, 0x0f, 0x10, 0.94);
+/// The rim of every plate. It shows on black, where the plate itself does not.
+pub const BORDER: Color = Color::from_rgb8(0x5f, 0x5f, 0x64);
 /// A Zone at rest, and the other Buttons of a touched Button Row.
 const REST: Color = Color::from_rgb8(0x2a, 0x2a, 0x2d);
+const GHOST: Color = Color::from_rgb8(0x19, 0x19, 0x1b);
 const RAISED: Color = Color::from_rgb8(0x3a, 0x3a, 0x3e);
 const TRACK: Color = Color::from_rgb8(0x45, 0x45, 0x4a);
 
@@ -39,7 +42,12 @@ const LINE_HEIGHT: f32 = 1.3;
 /// How far below the baseline a line of `LINE_HEIGHT` ends, in font sizes.
 const DESCENT: f32 = 0.275;
 const TICK: f32 = 8.0;
+const CENTER_TICK: Size = Size::new(2.0, 11.0);
 const CUE: Size = Size::new(24.0, 3.0);
+const BAR: f32 = 4.0;
+/// Shows how far along the rim the finger is. No deeper than a tick, to leave the label free.
+const THUMB: Size = Size::new(16.0, TICK);
+const COMPACT_CORNER: f32 = 12.0;
 /// Room for two lines.
 const FAILURE_HEIGHT: f32 = 2.0 * 13.0 * LINE_HEIGHT;
 
@@ -52,6 +60,18 @@ pub struct PadView<'a, Message> {
     /// Shown on the Canvas while nothing else is.
     pub hint: &'a str,
     pub on_zone: Option<fn(Zone) -> Message>,
+    /// Only outlines the edges, to show how much room a Shape has.
+    pub ghost: bool,
+}
+
+/// For a finger that lands before the map is up: the Zone it is in, and what it does there.
+pub struct Compact<'a> {
+    pub config: &'a Config,
+    pub layout: &'a Layout,
+    /// The current touch, or the last one.
+    pub view: &'a View,
+    pub status: Option<&'a Status>,
+    pub failure: Option<&'a str>,
 }
 
 /// The largest rectangle inside `available` with the shape of `pad`.
@@ -63,15 +83,6 @@ pub fn pad_size(pad: Pad, available: Size) -> Size {
 pub fn mix(from: Color, to: Color, amount: f32) -> Color {
     let part = |a: f32, b: f32| a + (b - a) * amount;
     Color::from_rgb(part(from.r, to.r), part(from.g, to.g), part(from.b, to.b))
-}
-
-/// Black or white, whichever is easier to read on `background`.
-pub fn ink_on(background: Color) -> Color {
-    if background.relative_contrast(Color::WHITE) >= background.relative_contrast(Color::BLACK) {
-        Color::WHITE
-    } else {
-        Color::BLACK
-    }
 }
 
 /// `color`, lightened until a thin line of it shows on `background`.
@@ -167,66 +178,83 @@ impl<Message> canvas::Program<Message> for PadView<'_, Message> {
             min: [0.0, 0.0],
             max: [self.layout.pad.width_mm, self.layout.pad.height_mm],
         });
-        fill_cell(&mut frame, plate, plate, to_px.scale, PLATE);
-        let corner = Radius::from(CORNER_MM * to_px.scale);
-        let rim = plate.shrink(0.5);
-        frame.stroke(
-            &Path::rounded_rectangle(rim.position(), rim.size(), corner),
-            Stroke::default().with_width(1.0).with_color(HAIRLINE),
-        );
+        fill_cell(&mut frame, plate, plate, CORNER_MM * to_px.scale, PLATE);
+        let corner = CORNER_MM * to_px.scale;
 
         for area in &self.layout.areas {
             let Zone::Edge(side) = area.zone else {
                 continue;
             };
+            let cell = to_px.rect(&area.rect);
+            if self.ghost {
+                fill_cell(&mut frame, plate, cell, corner, REST);
+                fill_cell(&mut frame, plate, cell.shrink(1.0), corner, GHOST);
+                continue;
+            }
             let edge = self.config.edges.get(side);
-            let color = rgb(edge.color);
+            let color = line_on(REST, rgb(edge.color));
+            let lit = mix(REST, rgb(edge.color), 0.25);
             let active = self.view.zone == Some(area.zone);
-            let touched = active && self.view.touch.is_some();
-            let under_finger = |cell: Rectangle| {
-                self.view
-                    .touch
-                    .is_some_and(|touch| cell.contains(to_px.point(touch)))
-            };
+            let touch = self.view.touch.filter(|_| active);
             if let Behavior::Buttons(buttons) = &edge.behavior {
                 let cells: Vec<_> = area.buttons.iter().map(|rect| to_px.rect(rect)).collect();
                 let rooms = cells.iter().map(|&cell| beside_cue(side, cell).size());
                 let size = shared_size(buttons.iter().map(|b| b.label.as_str()).zip(rooms));
                 for (i, (button, &cell)) in buttons.iter().zip(&cells).enumerate() {
-                    let fill = match (active, touched, self.view.pressed_button == Some(i)) {
-                        (true, true, true) | (true, false, _) => color,
-                        (true, true, false) => RAISED,
-                        (false, ..) => REST,
+                    let is_lit = active && (touch.is_none() || self.view.pressed_button == Some(i));
+                    let fill = match (is_lit, active) {
+                        (true, _) => lit,
+                        (false, true) => RAISED,
+                        (false, false) => REST,
                     };
-                    fill_cell(&mut frame, plate, cell, to_px.scale, fill);
-                    draw_cue(&mut frame, side, cell, fill, color);
-                    if !under_finger(cell) {
-                        draw_label(
-                            &mut frame,
-                            &button.label,
-                            beside_cue(side, cell),
-                            false,
-                            fill,
-                            &[size],
-                        );
+                    fill_cell(&mut frame, plate, cell, corner, fill);
+                    if is_lit {
+                        draw_bar(&mut frame, side, plate, cell, corner, color);
+                    } else {
+                        draw_cue(&mut frame, side, cell, color);
                     }
+                    draw_label(
+                        &mut frame,
+                        &button.label,
+                        beside_cue(side, cell),
+                        false,
+                        &[size],
+                    );
                 }
             } else {
-                let fill = if active { color } else { REST };
-                let cell = to_px.rect(&area.rect);
-                fill_cell(&mut frame, plate, cell, to_px.scale, fill);
-                draw_ruler(&mut frame, side, cell, to_px.scale, fill, color);
-                if !touched && !under_finger(cell) {
-                    let upright = cell.height > 1.5 * cell.width;
-                    let label = match edge.behavior {
-                        Behavior::Seek { seconds } => format!("Seek {seconds} s"),
-                        _ => behavior_name(&edge.behavior).into(),
-                    };
-                    let room = beside_ruler(side, cell);
-                    draw_label(&mut frame, &label, room, upright, fill, &LABEL_SIZES);
+                let is_seek = matches!(edge.behavior, Behavior::Seek { .. });
+                fill_cell(
+                    &mut frame,
+                    plate,
+                    cell,
+                    corner,
+                    if active { lit } else { REST },
+                );
+                if active {
+                    draw_bar(&mut frame, side, plate, cell, corner, color);
+                }
+                draw_ruler(&mut frame, side, cell, to_px.scale, color, is_seek);
+                let upright = cell.height > 1.5 * cell.width;
+                let label = match edge.behavior {
+                    Behavior::Seek { seconds } => format!("Seek {seconds} s"),
+                    _ => behavior_name(&edge.behavior).into(),
+                };
+                let room = beside_ruler(side, cell);
+                draw_label(&mut frame, &label, room, upright, &LABEL_SIZES);
+                if let Some(touch) = touch {
+                    draw_thumb(
+                        &mut frame,
+                        side,
+                        plate,
+                        cell,
+                        corner,
+                        to_px.point(touch),
+                        lit,
+                    );
                 }
             }
         }
+        draw_border(&mut frame, plate, corner);
 
         let canvas = to_px.rect(&self.layout.canvas()).shrink(8.0);
         if self.view.stroke.is_empty() {
@@ -236,20 +264,8 @@ impl<Message> canvas::Program<Message> for PadView<'_, Message> {
             draw_stroke(&mut frame, &points, 4.0, ACCENT);
             draw_failure(&mut frame, canvas, Vertical::Bottom, self.failure);
         }
-        if let Some(touch) = self.view.touch {
-            let at = to_px.point(touch);
-            if self.view.stroke.is_empty() {
-                let below = match self.view.zone {
-                    Some(Zone::Edge(side)) if self.layout.zone_at(touch) == Zone::Edge(side) => {
-                        rgb(self.config.edges.get(side).color)
-                    }
-                    _ => REST,
-                };
-                let ring = Stroke::default().with_width(3.0).with_color(ink_on(below));
-                frame.stroke(&Path::circle(at, 11.0), ring);
-            } else {
-                frame.fill(&Path::circle(at, 9.0), ACCENT);
-            }
+        if let Some(&tip) = self.view.stroke.last() {
+            frame.fill(&Path::circle(to_px.point(tip), 9.0), ACCENT);
         }
         vec![frame.into_geometry()]
     }
@@ -272,68 +288,101 @@ impl<Message> PadView<'_, Message> {
             ..area
         };
         match self.status {
-            Some(&Status::Level {
-                level,
-                percent,
-                muted,
-            }) => {
-                let name = match level {
-                    Level::Volume => "Volume",
-                    Level::Brightness => "Brightness",
-                };
-                let readout = Readout {
-                    label: if muted {
-                        format!("{name}, muted")
-                    } else {
-                        name.into()
-                    },
-                    figure: percent.to_string(),
-                    unit: "%",
-                    from: 0.0,
-                    to: percent.min(100) as f32 / 100.0,
-                    dim: muted,
-                };
-                readout.draw(frame, area_for_status);
-            }
-            Some(&Status::Seek { seconds }) => {
-                let end = seek_scale_end(seconds);
-                let readout = Readout {
-                    label: "Seek".into(),
-                    figure: format!("{seconds:+}"),
-                    unit: "s",
-                    from: 0.5,
-                    to: 0.5 + seconds as f32 / end as f32 / 2.0,
-                    dim: false,
-                };
+            Some(status) if let Some(readout) = Readout::of(status) => {
                 readout.draw(frame, area_for_status);
             }
             Some(Status::Ran(name)) => draw_title(frame, area_for_status, name),
-            Some(Status::ShapeUnknown) => draw_title(frame, area_for_status, "No match"),
-            Some(Status::Failed(_)) | None => match self.touched_name() {
-                Some(name) => draw_title(frame, area_for_status, name),
-                None if self.failure.is_none() && self.view.touch.is_none() => {
+            Some(Status::ShapeUnknown) => draw_title(frame, area_for_status, NO_MATCH),
+            _ => match touched_name(self.config, &self.view) {
+                Some(name) if self.view.touch.is_some() => {
+                    draw_title(frame, area_for_status, name);
+                }
+                _ if self.failure.is_none() && self.view.touch.is_none() => {
                     let hint = shorten(self.hint, 13.0, SANS, area.width);
                     frame.fill_text(label(hint, area.center(), 13.0, SECONDARY, SANS));
                 }
-                None => return draw_failure(frame, area, Vertical::Center, self.failure),
+                _ => return draw_failure(frame, area, Vertical::Center, self.failure),
             },
         }
         draw_failure(frame, area, Vertical::Bottom, self.failure);
     }
+}
 
-    /// The Slider or Button under the finger, whose own label the finger covers.
-    fn touched_name(&self) -> Option<&str> {
-        self.view.touch?;
-        let Zone::Edge(side) = self.view.zone? else {
-            return None;
-        };
-        match &self.config.edges.get(side).behavior {
-            Behavior::Buttons(buttons) => {
-                let button = buttons.get(self.view.pressed_button?)?;
-                Some(&button.label)
-            }
-            behavior => Some(behavior_name(behavior)),
+impl<Message> canvas::Program<Message> for Compact<'_> {
+    type State = ();
+
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &Renderer,
+        _: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let plate = Rectangle::with_size(bounds.size());
+        fill_cell(&mut frame, plate, plate, COMPACT_CORNER, PLATE);
+        if let Some(Zone::Edge(side)) = self.view.zone {
+            let color = line_on(REST, rgb(self.config.edges.get(side).color));
+            draw_bar(&mut frame, Side::Left, plate, plate, COMPACT_CORNER, color);
         }
+        draw_border(&mut frame, plate, COMPACT_CORNER);
+
+        let area = plate.shrink([8.0, 20.0]);
+        let mut name = |name: &str| {
+            let at = Point::new(area.x, area.center_y());
+            if let Some((lines, size)) = fit(name, area.size(), &[16.0, 13.0]) {
+                frame.fill_text(Text {
+                    align_x: text::Alignment::Left,
+                    ..label(lines, at, size, INK, SANS)
+                });
+            }
+        };
+        match self.status {
+            _ if self.failure.is_some() => {
+                draw_failure(&mut frame, area, Vertical::Center, self.failure);
+            }
+            Some(status) if let Some(readout) = Readout::of(status) => {
+                name(&readout.label);
+                let from = Point::new(area.x + area.width, area.center_y() + 28.0 * 0.65);
+                readout.draw_figure(&mut frame, from, 1.0, 28.0);
+            }
+            Some(Status::Ran(done)) => name(done),
+            Some(Status::ShapeUnknown) => name(NO_MATCH),
+            _ if !self.view.stroke.is_empty() => {
+                let canvas = self.layout.canvas();
+                let room = plate.shrink(8.0);
+                let scale = (room.width / canvas.width()).min(room.height / canvas.height());
+                let to_px = Projection {
+                    origin: room.center()
+                        - Vector::new(
+                            canvas.min[0] + canvas.width() / 2.0,
+                            canvas.min[1] + canvas.height() / 2.0,
+                        ) * scale,
+                    scale,
+                };
+                let points: Vec<_> = self.view.stroke.iter().map(|&p| to_px.point(p)).collect();
+                draw_stroke(&mut frame, &points, 3.0, ACCENT);
+                if let Some(&tip) = points.last() {
+                    frame.fill(&Path::circle(tip, 5.0), ACCENT);
+                }
+            }
+            _ => name(touched_name(self.config, self.view).unwrap_or_default()),
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+pub const NO_MATCH: &str = "No match";
+
+/// The Slider, Seek Strip or Button that `view` touches.
+fn touched_name<'a>(config: &'a Config, view: &View) -> Option<&'a str> {
+    let Zone::Edge(side) = view.zone? else {
+        return None;
+    };
+    match &config.edges.get(side).behavior {
+        Behavior::Buttons(buttons) => Some(&buttons.get(view.pressed_button?)?.label),
+        behavior => Some(behavior_name(behavior)),
     }
 }
 
@@ -372,43 +421,79 @@ struct Readout {
 }
 
 impl Readout {
-    fn draw(self, frame: &mut Frame, area: Rectangle) {
+    fn of(status: &Status) -> Option<Self> {
+        match *status {
+            Status::Level {
+                level,
+                percent,
+                muted,
+            } => {
+                let name = match level {
+                    Level::Volume => "Volume",
+                    Level::Brightness => "Brightness",
+                };
+                Some(Self {
+                    label: if muted {
+                        format!("{name}, muted")
+                    } else {
+                        name.into()
+                    },
+                    figure: percent.to_string(),
+                    unit: "%",
+                    from: 0.0,
+                    to: percent.min(100) as f32 / 100.0,
+                    dim: muted,
+                })
+            }
+            Status::Seek { seconds } => Some(Self {
+                label: "Seek".into(),
+                figure: format!("{seconds:+}"),
+                unit: "s",
+                from: 0.5,
+                to: 0.5 + seconds as f32 / seek_scale_end(seconds) as f32 / 2.0,
+                dim: false,
+            }),
+            Status::Ran(_) | Status::ShapeUnknown | Status::Failed(_) => None,
+        }
+    }
+
+    fn draw(&self, frame: &mut Frame, area: Rectangle) {
         let big = (area.height * 0.27).clamp(13.0, 44.0);
-        let unit = (big * 0.45).max(11.0);
         let has_scale = area.height > 110.0;
         let (top, scale) = (13.0 * LINE_HEIGHT, if has_scale { 28.0 } else { 0.0 });
         let y = area.center_y() - (top + big * LINE_HEIGHT + scale) / 2.0;
-        let color = if self.dim { SECONDARY } else { INK };
 
         let above = Point::new(area.center_x(), y + top / 2.0);
-        frame.fill_text(label(self.label, above, 13.0, SECONDARY, SANS));
-
-        let figure_width = text_width(&self.figure, big, MONO);
-        let gap = 2.0;
-        let width = figure_width + gap + text_width(self.unit, unit, SANS);
-        let start = Point::new(area.center_x() - width / 2.0, y + top + big * LINE_HEIGHT);
-        let mut piece = |content: String, x, size: f32, color, font| {
-            let below_baseline = DESCENT * (big - size);
-            frame.fill_text(Text {
-                align_x: text::Alignment::Left,
-                align_y: Vertical::Bottom,
-                ..label(
-                    content,
-                    start + Vector::new(x, -below_baseline),
-                    size,
-                    color,
-                    font,
-                )
-            });
-        };
-        piece(self.figure, 0.0, big, color, MONO);
-        piece(self.unit.into(), figure_width + gap, unit, SECONDARY, SANS);
+        frame.fill_text(label(self.label.clone(), above, 13.0, SECONDARY, SANS));
+        let below = y + top + big * LINE_HEIGHT;
+        self.draw_figure(frame, Point::new(area.center_x(), below), 0.5, big);
 
         if has_scale {
             let width = (area.width * 0.62).min(260.0);
-            let start = Point::new(area.center_x() - width / 2.0, start.y + 10.0);
+            let start = Point::new(area.center_x() - width / 2.0, below + 10.0);
             draw_scale(frame, start, width, [self.from, self.to], self.dim);
         }
+    }
+
+    /// The figure and its unit above `at`, of whose width `before` lies to the left of it.
+    fn draw_figure(&self, frame: &mut Frame, at: Point, before: f32, big: f32) {
+        let unit = (big * 0.45).max(11.0);
+        let gap = 2.0;
+        let figure_width = text_width(&self.figure, big, MONO);
+        let width = figure_width + gap + text_width(self.unit, unit, SANS);
+        let start = at - Vector::new(width * before, 0.0);
+        let mut piece = |content: &str, x, size: f32, color, font| {
+            let below_baseline = DESCENT * (big - size);
+            let at = start + Vector::new(x, -below_baseline);
+            frame.fill_text(Text {
+                align_x: text::Alignment::Left,
+                align_y: Vertical::Bottom,
+                ..label(content.into(), at, size, color, font)
+            });
+        };
+        let color = if self.dim { SECONDARY } else { INK };
+        piece(&self.figure, 0.0, big, color, MONO);
+        piece(self.unit, figure_width + gap, unit, SECONDARY, SANS);
     }
 }
 
@@ -451,15 +536,18 @@ fn draw_scale(frame: &mut Frame, start: Point, width: f32, [from, to]: [f32; 2],
     frame.fill(&needle, if dim { SECONDARY } else { ACCENT });
 }
 
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1.1
+}
+
 /// Fills a Zone or Button. Only the corners of the pad itself are round.
-fn fill_cell(frame: &mut Frame, plate: Rectangle, cell: Rectangle, scale: f32, color: Color) {
-    let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+fn fill_cell(frame: &mut Frame, plate: Rectangle, cell: Rectangle, corner: f32, color: Color) {
     let left = near(cell.x, plate.x);
     let right = near(cell.x + cell.width, plate.x + plate.width);
     let top = near(cell.y, plate.y);
     let bottom = near(cell.y + cell.height, plate.y + plate.height);
     let radius = |outer| {
-        let radius = if outer { CORNER_MM * scale } else { 2.0 };
+        let radius = if outer { corner } else { 2.0 };
         radius.min(cell.width / 2.0).min(cell.height / 2.0)
     };
     let gap = |outer| if outer { 0.0 } else { 1.0 };
@@ -475,6 +563,96 @@ fn fill_cell(frame: &mut Frame, plate: Rectangle, cell: Rectangle, scale: f32, c
         bottom_left: radius(left && bottom),
     };
     frame.fill(&Path::rounded_rectangle(min, size, radius), color);
+}
+
+fn draw_border(frame: &mut Frame, plate: Rectangle, corner: f32) {
+    let rim = plate.shrink(0.5);
+    let corner = corner.min(rim.width / 2.0).min(rim.height / 2.0);
+    frame.stroke(
+        &Path::rounded_rectangle(rim.position(), rim.size(), Radius::from(corner)),
+        Stroke::default().with_width(1.0).with_color(BORDER),
+    );
+}
+
+/// The solid rim of a lit cell. Its ends follow the round corners of the plate.
+fn draw_bar(
+    frame: &mut Frame,
+    side: Side,
+    plate: Rectangle,
+    cell: Rectangle,
+    corner: f32,
+    color: Color,
+) {
+    const STEPS: i32 = 8;
+    let (_, long) = from_rim(side, cell);
+    let corner = corner.min(cell.width / 2.0).min(cell.height / 2.0);
+    let ends = outer_ends(side, plate, cell);
+    let inset = |outer, depth: f32| {
+        if outer {
+            let up = (corner - depth).max(0.0);
+            corner - (corner * corner - up * up).sqrt()
+        } else {
+            1.0
+        }
+    };
+    // Closer together at the rim, where the corner bends most.
+    let depths = (0..=STEPS).map(|i| BAR * (i as f32 / STEPS as f32).powi(2));
+    let at = |along, depth| {
+        let mark = rim_mark(side, cell, along, 0.0, depth);
+        match side {
+            Side::Left => Point::new(mark.x + mark.width, mark.y),
+            Side::Top => Point::new(mark.x, mark.y + mark.height),
+            Side::Right | Side::Bottom => mark.position(),
+        }
+    };
+    let path = Path::new(|path| {
+        path.move_to(at(inset(ends[0], BAR), BAR));
+        for depth in depths.clone().rev() {
+            path.line_to(at(inset(ends[0], depth), depth));
+        }
+        for depth in depths {
+            path.line_to(at(long - inset(ends[1], depth), depth));
+        }
+        path.close();
+    });
+    frame.fill(&path, color);
+}
+
+/// Whether each end of the rim of `cell` is a corner of the plate.
+fn outer_ends(side: Side, plate: Rectangle, cell: Rectangle) -> [bool; 2] {
+    let (plate, cell) = match side.long_axis() {
+        0 => ((plate.x, plate.width), (cell.x, cell.width)),
+        _ => ((plate.y, plate.height), (cell.y, cell.height)),
+    };
+    [
+        near(cell.0, plate.0),
+        near(cell.0 + cell.1, plate.0 + plate.1),
+    ]
+}
+
+fn draw_thumb(
+    frame: &mut Frame,
+    side: Side,
+    plate: Rectangle,
+    cell: Rectangle,
+    corner: f32,
+    finger: Point,
+    below: Color,
+) {
+    const GAP: f32 = 2.0;
+    let (_, long) = from_rim(side, cell);
+    let along = match side.long_axis() {
+        0 => finger.x - cell.x,
+        _ => finger.y - cell.y,
+    };
+    let [start, end] = outer_ends(side, plate, cell)
+        .map(|outer| if outer { corner } else { GAP } + THUMB.width / 2.0);
+    let along = along.min(long - end).max(start) - THUMB.width / 2.0;
+    let gap = rim_mark(side, cell, along - GAP, THUMB.width + 2.0 * GAP, BAR);
+    frame.fill_rectangle(gap.position(), gap.size(), below);
+    let thumb = rim_mark(side, cell, along, THUMB.width, THUMB.height);
+    let thumb = Path::rounded_rectangle(thumb.position(), thumb.size(), Radius::from(2.0));
+    frame.fill(&thumb, INK);
 }
 
 /// How deep and how long a cell is, seen from the rim.
@@ -499,47 +677,38 @@ fn rim_mark(side: Side, cell: Rectangle, along: f32, length: f32, depth: f32) ->
     Rectangle::new(cell.position() + offset, size)
 }
 
-fn mark_color(fill: Color, color: Color) -> Color {
-    if fill == color {
-        Color {
-            a: 0.6,
-            ..ink_on(fill)
-        }
-    } else {
-        line_on(fill, color)
-    }
-}
-
-/// Millimetre marks along the rim. They say "slide here" and carry the color of a Zone at rest.
+/// Millimetre marks along the rim. They say "slide here" and carry the color of the Zone. A Seek
+/// Strip has a middle, which a Slider has not.
 fn draw_ruler(
     frame: &mut Frame,
     side: Side,
     cell: Rectangle,
     scale: f32,
-    fill: Color,
     color: Color,
+    has_center: bool,
 ) {
     let (deep, long) = from_rim(side, cell);
     let tick = TICK.min(deep / 2.0);
     let step = 2.0 * scale;
     let reach = ((long / 2.0 - CORNER_MM * scale) / step) as i32;
     for i in -reach..=reach {
-        let along = long / 2.0 + i as f32 * step - 0.5;
-        let depth = if i % 5 == 0 { tick } else { tick / 2.0 };
-        let mark = rim_mark(side, cell, along, 1.0, depth);
-        frame.fill_rectangle(mark.position(), mark.size(), mark_color(fill, color));
+        let (thick, depth) = match i {
+            0 if has_center => (CENTER_TICK.width, CENTER_TICK.height.min(deep / 2.0)),
+            _ if i % 5 == 0 => (1.0, tick),
+            _ => (1.0, tick / 2.0),
+        };
+        let along = long / 2.0 + i as f32 * step - thick / 2.0;
+        let mark = rim_mark(side, cell, along, thick, depth);
+        frame.fill_rectangle(mark.position(), mark.size(), color);
     }
 }
 
 /// The color of a Button at rest: a short line on the rim, which measures nothing.
-fn draw_cue(frame: &mut Frame, side: Side, cell: Rectangle, fill: Color, color: Color) {
-    if fill == color {
-        return;
-    }
+fn draw_cue(frame: &mut Frame, side: Side, cell: Rectangle, color: Color) {
     let (_, long) = from_rim(side, cell);
     let length = CUE.width.min(long / 2.0);
     let mark = rim_mark(side, cell, (long - length) / 2.0, length, CUE.height);
-    frame.fill_rectangle(mark.position(), mark.size(), mark_color(fill, color));
+    frame.fill_rectangle(mark.position(), mark.size(), color);
 }
 
 fn beside_cue(side: Side, cell: Rectangle) -> Rectangle {
@@ -599,14 +768,7 @@ fn label(content: String, position: Point, size: f32, color: Color, font: Font) 
 }
 
 /// Centred in `area`. `upright` turns it to read from bottom to top.
-fn draw_label(
-    frame: &mut Frame,
-    content: &str,
-    area: Rectangle,
-    upright: bool,
-    fill: Color,
-    sizes: &[f32],
-) {
+fn draw_label(frame: &mut Frame, content: &str, area: Rectangle, upright: bool, sizes: &[f32]) {
     let mut room = area.size();
     if upright {
         room = Size::new(room.height, room.width);
@@ -614,15 +776,14 @@ fn draw_label(
     let Some((content, size)) = fit(content, room, sizes) else {
         return;
     };
-    let color = ink_on(fill);
     if upright {
         frame.with_save(|frame| {
             frame.translate(area.center() - Point::ORIGIN);
             frame.rotate(-std::f32::consts::FRAC_PI_2);
-            frame.fill_text(label(content, Point::ORIGIN, size, color, SANS));
+            frame.fill_text(label(content, Point::ORIGIN, size, INK, SANS));
         });
     } else {
-        frame.fill_text(label(content, area.center(), size, color, SANS));
+        frame.fill_text(label(content, area.center(), size, INK, SANS));
     }
 }
 
@@ -656,7 +817,7 @@ fn shared_size<'a>(labels: impl Iterator<Item = (&'a str, Size)> + Clone) -> f32
 }
 
 /// Breaks `content` between words at the largest size that fits `room`, or cuts it at the
-/// smallest. `None` if not even that fits.
+/// smallest, down to one letter and an ellipsis. `None` without `content`.
 fn fit(content: &str, room: Size, sizes: &[f32]) -> Option<(String, f32)> {
     let width = |line: &str, size| text_width(line, size, SANS);
     let wrap = |size: f32| {
@@ -684,14 +845,17 @@ fn fit(content: &str, room: Size, sizes: &[f32]) -> Option<(String, f32)> {
 
     let size = *sizes.last()?;
     let mut lines = wrap(size);
-    let last = max_lines(size).min(lines.len()).checked_sub(1)?;
+    let last = max_lines(size).max(1).min(lines.len()).checked_sub(1)?;
     let rest = lines.split_off(last).join(" ");
     lines.push(rest);
     for line in &mut lines {
-        *line = shorten(line, size, SANS, room.width);
+        let cut = shorten(line, size, SANS, room.width);
+        *line = match line.chars().next() {
+            Some(first) if cut.is_empty() => format!("{first}…"),
+            _ => cut,
+        };
     }
-    let shortest = lines.iter().map(|line| line.chars().count()).min()?;
-    (shortest > 2).then(|| (lines.join("\n"), size))
+    Some((lines.join("\n"), size))
 }
 
 /// One line, cut with an ellipsis if it is wider than `width`. Empty if nothing fits.
@@ -743,18 +907,20 @@ mod tests {
             for g in steps {
                 for b in steps {
                     let color = Color::from_rgb8(r, g, b);
-                    let contrast = color.relative_contrast(ink_on(color));
+                    let lit = mix(REST, color, 0.25);
+                    let contrast = lit.relative_contrast(INK);
                     assert!(contrast >= 4.5, "{r} {g} {b}: {contrast}");
-                    for fill in [REST, RAISED] {
-                        let contrast = fill.relative_contrast(line_on(fill, color));
-                        assert!(contrast >= 3.0, "{r} {g} {b} line: {contrast}");
-                    }
+                    let contrast = REST.relative_contrast(line_on(REST, color));
+                    assert!(contrast >= 3.0, "{r} {g} {b} line: {contrast}");
                 }
             }
         }
         for fill in [REST, RAISED] {
-            assert!(fill.relative_contrast(ink_on(fill)) >= 4.5);
+            assert!(fill.relative_contrast(INK) >= 4.5);
         }
+        let black = Color::BLACK;
+        assert!(BORDER.relative_contrast(black) >= 3.0);
+        assert!(BORDER.relative_contrast(over(PLATE, black)) >= 3.0);
         for wallpaper in [Color::BLACK, Color::WHITE] {
             for ink in [INK, SECONDARY, ERROR, ACCENT] {
                 let contrast = over(PLATE, wallpaper).relative_contrast(ink);
@@ -803,8 +969,13 @@ mod tests {
             "{cut}"
         );
         assert_eq!(shorten("Volume", 13.0, SANS, 0.0), "");
-        assert_eq!(fits("Volume", 60.0, 5.0), None);
-        assert_eq!(fits("Volume", 5.0, 60.0), None);
+        assert_eq!(fits("Volume", 60.0, 5.0), Some(("Volume".into(), 11.0)));
+        for name in ["Volume", "暗い画面"] {
+            let (cut, _) = fits(name, 5.0, 40.0).unwrap();
+            let first = name.chars().next().unwrap();
+            assert_eq!(cut, format!("{first}…"));
+        }
+        assert_eq!(fits(" ", 60.0, 40.0), Some((String::new(), 13.0)));
     }
 
     #[test]

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::geometry::{Layout, Pad, Point, Side};
 use crate::shapes;
+use crate::words;
 
 pub const PAD_WIDTH_MM: RangeInclusive<f32> = 30.0..=1000.0;
 pub const PAD_HEIGHT_MM: RangeInclusive<f32> = 20.0..=1000.0;
@@ -171,7 +172,7 @@ impl Default for Config {
         };
         Self {
             trigger_key: TriggerKey::LeftAlt,
-            overlay_delay_ms: 150,
+            overlay_delay_ms: 200,
             edges: Edges::default(),
             shapes: vec![
                 shape("Circle", Action::Launcher, shapes::circle_samples()),
@@ -206,7 +207,7 @@ impl Default for Edges {
                     button("Play/Pause", Action::PlayPause),
                     button("Mute", Action::Mute),
                     button("Mic mute", Action::MicMute),
-                    button("Empty workspace", Action::EmptyWorkspace),
+                    button(words::EMPTY_WORKSPACE, Action::EmptyWorkspace),
                 ]),
             ),
             bottom: edge(
@@ -542,7 +543,7 @@ mod tests {
         let config = Config::default();
         config.validate(PAD).unwrap();
         assert_eq!(config.trigger_key, TriggerKey::LeftAlt);
-        assert_eq!(config.overlay_delay_ms, 150);
+        assert_eq!(config.overlay_delay_ms, 200);
         assert_eq!(config.edges.left.behavior, Behavior::Brightness);
         assert_eq!(config.edges.right.behavior, Behavior::Volume);
         assert_eq!(config.edges.bottom.behavior, Behavior::Seek { seconds: 5 });

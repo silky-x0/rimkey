@@ -145,6 +145,7 @@ impl Daemon {
                 Output::ShowOverlay => self.send(Event::Show {
                     config: self.engine.config().clone(),
                     layout: self.engine.layout().clone(),
+                    compact: false,
                 }),
                 Output::HideOverlay => self.send(Event::Hide),
                 Output::MaskKey => {

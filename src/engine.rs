@@ -457,12 +457,12 @@ mod tests {
         let mut rig = Rig::new();
         assert_eq!(rig.engine.deadline(), None);
         rig.trigger();
-        let deadline = rig.start + Duration::from_millis(150);
+        let deadline = rig.start + Duration::from_millis(200);
         assert_eq!(rig.engine.deadline(), Some(deadline));
-        assert_eq!(rig.at_ms(149).send(Input::Tick), []);
-        assert_eq!(rig.at_ms(150).send(Input::Tick), [ShowOverlay]);
+        assert_eq!(rig.at_ms(199).send(Input::Tick), []);
+        assert_eq!(rig.at_ms(200).send(Input::Tick), [ShowOverlay]);
         assert_eq!(rig.engine.deadline(), None);
-        assert_eq!(rig.at_ms(151).send(Input::Tick), []);
+        assert_eq!(rig.at_ms(201).send(Input::Tick), []);
         assert_eq!(rig.down(1, CANVAS), [MaskKey]);
         assert_eq!(rig.up(1, CANVAS), []);
         assert_eq!(rig.send(Input::TriggerUp), [HideOverlay, Release]);
@@ -501,9 +501,9 @@ mod tests {
         assert_eq!(rig.at_ms(100).trigger(), []);
         assert_eq!(
             rig.engine.deadline(),
-            Some(rig.start + Duration::from_millis(150))
+            Some(rig.start + Duration::from_millis(200))
         );
-        rig.at_ms(150).send(Input::Tick);
+        rig.at_ms(200).send(Input::Tick);
         rig.down(1, RIGHT);
         assert_eq!(rig.trigger(), []);
         assert_eq!(rig.slide(1, [95.0, 25.0]), [volume(10)]);
@@ -587,7 +587,7 @@ mod tests {
         rig.send(Input::TriggerUp);
         assert_eq!(rig.at_ms(1000).trigger(), []);
         assert_eq!(rig.slide(1, [95.0, 20.0]), []);
-        assert_eq!(rig.at_ms(1150).send(Input::Tick), [ShowOverlay]);
+        assert_eq!(rig.at_ms(1200).send(Input::Tick), [ShowOverlay]);
         assert_eq!(rig.up(1, [95.0, 20.0]), []);
         assert_eq!(rig.down(2, RIGHT), [MaskKey]);
         assert_eq!(rig.slide(2, [95.0, 29.0]), [volume(2)]);

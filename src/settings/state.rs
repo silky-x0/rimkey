@@ -7,17 +7,22 @@ use crate::config::{
     MIN_CANVAS_MM, Shape, TriggerKey,
 };
 use crate::geometry::{Layout, Pad, Point, Side, Zone};
+use crate::overlay::Status;
 use crate::platform::RecordEvent;
 use crate::shapes;
 
 pub const SAMPLES: usize = 3;
-pub const IDLE_LIMIT_SECONDS: u8 = 10;
+pub const IDLE_LIMIT_SECONDS: u8 = 20;
 
 pub struct Settings {
     pub path: PathBuf,
     pub pad: Pad,
     /// Why the touchpad could not be found. Recording needs it.
     pub pad_problem: Option<String>,
+    /// Whether `rimkey daemon` runs.
+    pub running: bool,
+    /// There was no config file yet.
+    pub first_run: bool,
     /// Why the config file could not be read. Nothing is saved while this is set.
     pub broken: Option<String>,
     pub saved: Config,
@@ -28,7 +33,6 @@ pub struct Settings {
     pub zone: Zone,
     pub shape: usize,
     pub recording: Option<Recording>,
-    pub tried: Option<Tried>,
     pub question: Option<Question>,
     pub notice: Option<Notice>,
     pub closing: bool,
@@ -77,7 +81,7 @@ pub enum Take {
     NewShape,
     /// Replaces the Samples of this Shape.
     Again(usize),
-    /// One stroke, to see which Shape it matches.
+    /// Any number of strokes, to see which Shape each one matches.
     Try,
 }
 
@@ -88,12 +92,29 @@ pub struct Recording {
     pub stroke: Vec<Point>,
     pub idle_seconds: u8,
     pub too_short: bool,
+    /// What the Overlay would say to each stroke of a test.
+    pub results: Vec<Status>,
+    /// What speaks against the finished Samples.
+    pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Tried {
-    pub stroke: Vec<Point>,
-    pub matched: Option<String>,
+impl Recording {
+    fn new(take: Take) -> Self {
+        Self {
+            take,
+            strokes: Vec::new(),
+            stroke: Vec::new(),
+            idle_seconds: 0,
+            too_short: false,
+            results: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    /// All Samples are drawn and wait for an answer. The touchpad is free again.
+    pub fn is_complete(&self) -> bool {
+        self.take != Take::Try && self.strokes.len() == SAMPLES
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +162,17 @@ pub enum Message {
     Recorder(RecordEvent),
     Second,
     StopRecording,
+    /// Takes back the last stroke.
+    Undo,
+    /// Starts the same recording again.
+    Redo,
+    Accept,
+    Unfocused,
+    Focused,
+    Running(bool),
+    CopyCommand,
+    CheckTouchpad,
+    Pad(Result<Pad, String>),
     Escape,
     Save,
     Revert,
@@ -205,6 +237,8 @@ impl Settings {
         };
         let config = Config::default();
         let mut settings = Self {
+            first_run: !path.exists(),
+            running: false,
             path,
             pad,
             pad_problem,
@@ -217,7 +251,6 @@ impl Settings {
             zone: Zone::Edge(Side::Right),
             shape: 0,
             recording: None,
-            tried: None,
             question: None,
             notice: None,
             closing: false,
@@ -241,11 +274,47 @@ impl Settings {
         self.delay_text = config.overlay_delay_ms.to_string();
         self.edge_texts = Side::ALL.map(|side| config.edges.get(side).text());
         self.shape = self.shape.min(config.shapes.len().saturating_sub(1));
-        self.tried = None;
         self.draft = config;
     }
 
+    fn pad_checked(&mut self, pad: Result<Pad, String>) {
+        match pad {
+            Ok(pad) => {
+                let reload = pad != self.pad && (self.broken.is_some() || !self.changed());
+                let on_disk = Config::load(&self.path, self.pad);
+                let saved_is_on_disk = on_disk.is_ok_and(|config| config == self.saved);
+                self.pad = pad;
+                self.pad_problem = None;
+                self.notice = Some(Notice::Done("Touchpad found".into()));
+                if reload {
+                    self.load();
+                } else if saved_is_on_disk && let Ok(config) = Config::load(&self.path, pad) {
+                    // The defaults of missing settings depend on the size.
+                    self.saved = config;
+                }
+            }
+            Err(problem) => {
+                self.pad_problem = Some(without_code(&problem).into());
+                self.notice = Some(Notice::Done(
+                    "Checked, the touchpad is still missing".into(),
+                ));
+            }
+        }
+    }
+
+    /// The shell commands in the touchpad problem, which are its indented lines.
+    pub fn commands(&self) -> Option<String> {
+        let lines = self.pad_problem.as_deref()?.lines();
+        let commands: Vec<_> = lines.filter_map(|line| line.strip_prefix("  ")).collect();
+        (!commands.is_empty()).then(|| commands.join("\n"))
+    }
+
     pub fn update(&mut self, message: Message) {
+        match message {
+            Message::Running(running) => return self.running = running,
+            Message::Pad(pad) => return self.pad_checked(pad),
+            _ => {}
+        }
         // While the file is broken there is no draft to change, only the choice to replace it.
         if self.broken.is_some() {
             match message {
@@ -272,10 +341,40 @@ impl Settings {
             Message::Recorder(event) => return self.recorded(event),
             Message::Second => return self.second_passed(),
             Message::StopRecording => {
-                if self.recording.take().is_some() {
-                    self.notice = Some(Notice::Done("Recording stopped, nothing changed".into()));
+                if let Some(recording) = self.recording.take() {
+                    let text = match recording.take {
+                        Take::Try => "Test ended",
+                        _ => "Recording stopped, nothing changed",
+                    };
+                    self.notice = Some(Notice::Done(text.into()));
                 }
                 return;
+            }
+            // Without the focus Esc no longer reaches this window.
+            Message::Unfocused => {
+                if self.is_capturing() {
+                    self.update(Message::StopRecording);
+                }
+                return;
+            }
+            Message::Undo => {
+                if let Some(recording) = &mut self.recording {
+                    recording.strokes.pop();
+                    recording.results.pop();
+                    recording.too_short = false;
+                    recording.idle_seconds = 0;
+                }
+                return;
+            }
+            Message::Redo => {
+                if let Some(recording) = &mut self.recording {
+                    *recording = Recording::new(recording.take);
+                }
+                return;
+            }
+            Message::Accept => return self.accept(),
+            Message::CopyCommand => {
+                return self.notice = Some(Notice::Done("Command copied".into()));
             }
             Message::Escape if self.recording.is_some() => {
                 return self.update(Message::StopRecording);
@@ -285,7 +384,11 @@ impl Settings {
                 return self.closing = true;
             }
             Message::CloseRequested => return self.question = Some(Question::Close),
-            Message::FocusNext | Message::FocusPrevious | Message::ScrollToFocus(_) => return,
+            Message::FocusNext
+            | Message::FocusPrevious
+            | Message::ScrollToFocus(_)
+            | Message::Focused
+            | Message::CheckTouchpad => return,
             _ => {}
         }
         if self.recording.is_some() {
@@ -311,19 +414,11 @@ impl Settings {
                 if self.shape < self.draft.shapes.len() {
                     self.draft.shapes.remove(self.shape);
                     self.shape = self.shape.min(self.draft.shapes.len().saturating_sub(1));
-                    self.tried = None;
                 }
             }
             Message::Record(take) => {
                 self.page = Page::Shapes;
-                self.tried = None;
-                self.recording = Some(Recording {
-                    take,
-                    strokes: Vec::new(),
-                    stroke: Vec::new(),
-                    idle_seconds: 0,
-                    too_short: false,
-                });
+                self.recording = Some(Recording::new(take));
             }
             Message::Save => self.save(),
             Message::Revert => self.set_draft(self.saved.clone()),
@@ -407,9 +502,14 @@ impl Settings {
         }
     }
 
+    /// Whether the touchpad belongs to a recording.
+    pub fn is_capturing(&self) -> bool {
+        self.recording.as_ref().is_some_and(|r| !r.is_complete())
+    }
+
     fn recorded(&mut self, event: RecordEvent) {
         // The last events of a recording can arrive after it ended.
-        let Some(recording) = &mut self.recording else {
+        let Some(recording) = self.recording.as_mut().filter(|r| !r.is_complete()) else {
             return;
         };
         recording.idle_seconds = 0;
@@ -432,53 +532,48 @@ impl Settings {
                     return;
                 }
                 recording.strokes.push(thinned(stroke));
-                self.finish_recording();
+                let (stroke, shapes) = (recording.strokes.last(), &self.draft.shapes);
+                if recording.take == Take::Try {
+                    let matched = stroke.and_then(|stroke| shapes::recognise(stroke, shapes));
+                    recording.results.push(match matched {
+                        Some(shape) => Status::Ran(shape.name.clone()),
+                        None => Status::ShapeUnknown,
+                    });
+                } else if recording.is_complete() {
+                    recording.warnings = warnings(recording, shapes);
+                }
             }
         }
     }
 
-    fn finish_recording(&mut self) {
-        let Some(recording) = &self.recording else {
+    fn accept(&mut self) {
+        let Some(recording) = self.recording.take_if(|r| r.is_complete()) else {
             return;
         };
-        if recording.take == Take::Try {
-            let stroke = recording.strokes[0].clone();
-            let matched = shapes::recognise(&stroke, &self.draft.shapes);
-            self.tried = Some(Tried {
-                matched: matched.map(|shape| shape.name.clone()),
-                stroke,
-            });
-            self.recording = None;
-            return;
-        }
-        let Ok(samples) = <[Vec<Point>; SAMPLES]>::try_from(recording.strokes.clone()) else {
+        let Ok(samples) = <[Vec<Point>; SAMPLES]>::try_from(recording.strokes) else {
             return;
         };
         let shapes = &mut self.draft.shapes;
-        match recording.take {
-            Take::Again(index) => {
-                if let Some(shape) = shapes.get_mut(index) {
-                    shape.samples = samples;
-                }
+        if let Take::Again(index) = recording.take {
+            if let Some(shape) = shapes.get_mut(index) {
+                shape.samples = samples;
             }
-            _ => {
-                let name = (1..)
-                    .map(|n| format!("Shape {n}"))
-                    .find(|name| shapes.iter().all(|shape| shape.name != *name));
-                shapes.push(Shape {
-                    name: name.unwrap_or_default(),
-                    action: Action::Screenshot,
-                    enabled: true,
-                    samples,
-                });
-                self.shape = shapes.len() - 1;
-            }
+            return;
         }
-        self.recording = None;
+        let name = (1..)
+            .map(|n| format!("Shape {n}"))
+            .find(|name| shapes.iter().all(|shape| shape.name != *name));
+        shapes.push(Shape {
+            name: name.unwrap_or_default(),
+            action: Action::Screenshot,
+            enabled: true,
+            samples,
+        });
+        self.shape = shapes.len() - 1;
     }
 
     fn second_passed(&mut self) {
-        let Some(recording) = &mut self.recording else {
+        let Some(recording) = self.recording.as_mut().filter(|r| !r.is_complete()) else {
             return;
         };
         if recording.stroke.is_empty() {
@@ -486,9 +581,7 @@ impl Settings {
         }
         if recording.idle_seconds >= IDLE_LIMIT_SECONDS {
             self.recording = None;
-            let text = format!(
-                "Recording stopped after {IDLE_LIMIT_SECONDS} seconds without a touch, nothing changed"
-            );
+            let text = format!("Stopped after {IDLE_LIMIT_SECONDS} seconds without a touch");
             self.notice = Some(Notice::Done(text));
         }
     }
@@ -512,6 +605,7 @@ impl Settings {
             Ok(()) => {
                 self.broken = None;
                 self.saved = self.draft.clone();
+                self.first_run = false;
                 self.notice = Some(Notice::Done("Saved".into()));
             }
             Err(error) => {
@@ -600,6 +694,26 @@ impl Settings {
             }
         }
     }
+}
+
+fn warnings(recording: &Recording, shapes: &[Shape]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if shapes::differ(&recording.strokes) {
+        let text = "These three strokes differ a lot, so the shape may be hard to match";
+        warnings.push(text.into());
+    }
+    let mut others = shapes.to_vec();
+    if let Take::Again(index) = recording.take {
+        others.remove(index);
+    }
+    let mut strokes = recording.strokes.iter();
+    if let Some(shape) = strokes.find_map(|stroke| shapes::closest(stroke, &others)) {
+        let name = &shape.name;
+        warnings.push(format!(
+            "This looks like {name}, so the two may be mixed up"
+        ));
+    }
+    warnings
 }
 
 fn edit_buttons(buttons: &mut Vec<Button>, message: Message) {
@@ -908,29 +1022,64 @@ mod tests {
         // Nothing but the end of the recording can change the draft meanwhile.
         assert!(!rig.send([Message::DeleteShape, Message::Save]).changed());
         rig.draw(&cup());
-        assert!(rig.settings.recording.is_some());
+        // Too early to accept.
+        assert!(!rig.send([Message::Accept]).changed());
         let settings = rig.draw(&cup());
+        assert!(!settings.is_capturing() && !settings.changed());
+        assert!(settings.recording.as_ref().unwrap().warnings.is_empty());
+        let settings = rig.send([Message::Accept]);
         assert_eq!(settings.recording, None);
         assert_eq!((settings.draft.shapes.len(), settings.shape), (4, 3));
         settings.update(Message::ShapeName("Cup".into()));
 
         rig.send([Message::Record(Take::Try)]);
-        let matched = |settings: &Settings| settings.tried.clone().map(|tried| tried.matched);
-        assert_eq!(matched(rig.draw(&cup())), Some(Some("Cup".into())));
-        assert_eq!(rig.settings.recording, None);
-        rig.send([Message::Record(Take::Try)]);
-        let line = [[0.0, 0.0], [30.0, 0.0]];
-        assert_eq!(matched(rig.draw(&line)), Some(None));
+        rig.draw(&cup());
+        rig.draw(&[[0.0, 0.0], [30.0, 0.0]]);
+        let settings = rig.draw(&tick());
+        assert!(settings.is_capturing());
+        let expected = [
+            Status::Ran("Cup".into()),
+            Status::ShapeUnknown,
+            Status::Ran("Tick".into()),
+        ];
+        assert_eq!(settings.recording.as_ref().unwrap().results, expected);
+        assert_eq!(rig.send([Message::Escape]).recording, None);
 
+        rig.send([Message::Save]);
         rig.send([Message::Record(Take::Again(3))]);
         for _ in 0..3 {
             rig.draw(&tick());
         }
-        let settings = rig.send([Message::Save]);
+        let warnings = &rig.settings.recording.as_ref().unwrap().warnings;
+        assert!(warnings.len() == 1 && warnings[0].contains("Tick"));
+        // The old Samples stay until the new ones are accepted.
+        assert!(!rig.send([Message::Unfocused]).changed());
+        let settings = rig.send([Message::Accept]);
         assert_eq!(settings.draft.shapes.len(), 4);
         assert_eq!(settings.draft.shapes[3].samples[2], tick());
-        assert!(!settings.changed());
+        settings.update(Message::Save);
         assert_eq!(rig.on_disk().shapes.len(), 4);
+    }
+
+    #[test]
+    fn strokes_can_be_taken_back_and_unlike_ones_are_questioned() {
+        let mut rig = Rig::new("undo");
+        let strokes = |settings: &Settings| settings.recording.as_ref().unwrap().strokes.len();
+        rig.send([Message::Undo, Message::Record(Take::NewShape)]);
+        rig.draw(&cup());
+        rig.draw(&tick());
+        let settings = rig.draw(&cup());
+        assert!(!settings.is_capturing());
+        let warnings = settings.recording.as_ref().unwrap().warnings.clone();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        let settings = rig.send([Message::Undo, Message::Undo]);
+        assert!(settings.is_capturing());
+        assert_eq!(strokes(settings), 1);
+        assert_eq!(strokes(rig.send([Message::Redo])), 0);
+        for _ in 0..3 {
+            rig.draw(&cup());
+        }
+        assert_eq!(rig.send([Message::Accept]).draft.shapes.len(), 4);
     }
 
     #[test]
@@ -944,15 +1093,15 @@ mod tests {
         rig.draw(&cup());
 
         rig.send([start()]);
-        rig.send((0..9).map(|_| Message::Second));
+        rig.send((0..19).map(|_| Message::Second));
         rig.draw(&cup());
-        rig.send((0..9).map(|_| Message::Second));
+        rig.send((0..19).map(|_| Message::Second));
         assert!(rig.settings.recording.is_some());
         rig.send([Message::Recorder(RecordEvent::Point([1.0, 1.0]))]);
         rig.send((0..30).map(|_| Message::Second));
         assert!(rig.settings.recording.is_some(), "a finger is on the pad");
         rig.send([Message::Recorder(RecordEvent::Lift)]);
-        assert_eq!(rig.send((0..10).map(|_| Message::Second)).recording, None);
+        assert_eq!(rig.send((0..20).map(|_| Message::Second)).recording, None);
 
         let failed = Message::Recorder(RecordEvent::Failed("unplugged".into()));
         let settings = rig.send([start(), failed]);
@@ -1036,5 +1185,33 @@ mod tests {
             (100.0, 52.0)
         );
         assert!(settings.pad_problem.is_some() && settings.broken.is_none());
+        assert_eq!(settings.commands(), None);
+    }
+
+    #[test]
+    fn a_touchpad_found_later_is_used() {
+        let problem = "Not allowed. Run\n  sudo one\n  sudo two\nthen log in again.";
+        let mut rig = Rig::new("later");
+        let path = rig.settings.path.clone();
+        rig.settings = Settings::new(path, Err(problem.into()));
+        assert!(rig.settings.first_run);
+        assert_eq!(
+            rig.settings.commands().as_deref(),
+            Some("sudo one\nsudo two")
+        );
+        let settings = rig.send([Message::Pad(Err("gone".into()))]);
+        assert_eq!(settings.pad_problem.as_deref(), Some("gone"));
+        let settings = rig.send([Message::Pad(Ok(PAD))]);
+        assert_eq!((settings.pad, &settings.pad_problem), (PAD, &None));
+        // Unsaved changes survive another touchpad.
+        rig.send([Message::Delay("300".into())]);
+        let small = Pad {
+            width_mm: 80.0,
+            ..PAD
+        };
+        let settings = rig.send([Message::Pad(Ok(small))]);
+        assert_eq!(settings.draft.overlay_delay_ms, 300);
+        settings.update(Message::Save);
+        assert!(!rig.settings.first_run);
     }
 }

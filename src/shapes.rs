@@ -5,14 +5,14 @@ use crate::geometry::Point;
 pub const MIN_LENGTH_MM: f32 = 5.0;
 
 pub fn circle_samples() -> [Vec<Point>; 3] {
-    let tenth = |mm: f32| (mm * 10.0).round() / 10.0;
+    let hundredth = |mm: f32| (mm * 100.0).round() / 100.0;
     [[1.0, 1.0], [1.25, 1.0], [1.0, 1.25]].map(|[rx, ry]: [f32; 2]| {
-        (0..=32)
+        (0..=72)
             .map(|i| {
-                let angle = i as f32 * std::f32::consts::TAU / 32.0;
+                let angle = i as f32 * std::f32::consts::TAU / 72.0;
                 [
-                    tenth(12.5 + 10.0 * rx * angle.sin()),
-                    tenth(12.5 - 10.0 * ry * angle.cos()),
+                    hundredth(12.5 + 10.0 * rx * angle.sin()),
+                    hundredth(12.5 - 10.0 * ry * angle.cos()),
                 ]
             })
             .collect()
@@ -42,6 +42,20 @@ pub fn length(stroke: &[Point]) -> f32 {
 
 /// The Shape closest to `stroke`, or `None` if nothing is close enough or the closest is disabled.
 pub fn recognise<'a>(stroke: &[Point], shapes: &'a [Shape]) -> Option<&'a Shape> {
+    closest(stroke, shapes).filter(|shape| shape.enabled)
+}
+
+/// Whether any two Samples hardly look like one Shape.
+pub fn differ(samples: &[Vec<Point>]) -> bool {
+    let outlines: Vec<_> = samples.iter().filter_map(|s| Outline::new(s)).collect();
+    outlines
+        .iter()
+        .enumerate()
+        .any(|(i, a)| outlines[..i].iter().any(|b| a.mismatch(b) > UNLIKE))
+}
+
+/// Like `recognise`, but also finds a disabled Shape.
+pub fn closest<'a>(stroke: &[Point], shapes: &'a [Shape]) -> Option<&'a Shape> {
     let stroke = Outline::new(stroke)?;
     shapes
         .iter()
@@ -59,7 +73,6 @@ pub fn recognise<'a>(stroke: &[Point], shapes: &'a [Shape]) -> Option<&'a Shape>
         })
         .min_by(|(a, _), (b, _)| a.total_cmp(b))
         .map(|(_, shape)| shape)
-        .filter(|shape| shape.enabled)
 }
 
 const JITTER_MM: f32 = 0.5;
@@ -69,6 +82,8 @@ const FREE_TILT_DEGREES: f32 = 10.0;
 const CLOSED_GAP: f32 = 0.2;
 const SMOOTH_ALLOWANCE: f32 = 0.03;
 const MAX_ALLOWANCE: f32 = 0.11;
+/// Two honest drawings of one Shape differ more than this about once in a hundred.
+const UNLIKE: f32 = 0.2;
 const CORNER_SLIP: usize = 3;
 
 /// The unit direction of travel at equal distances along a stroke. Position and size are gone.
@@ -391,6 +406,21 @@ mod tests {
         ("triangle", triangle),
         ("square", square),
     ];
+
+    #[test]
+    fn samples_of_one_shape_are_alike_and_others_differ() {
+        for shape in Config::default().shapes {
+            assert!(!differ(&shape.samples), "{}", shape.name);
+        }
+        let [circle, ..] = circle_samples();
+        let [tick, other_tick, _] = tick_samples();
+        assert!(differ(&[tick.clone(), other_tick, circle.clone()]));
+        assert!(!differ(&[tick]));
+        let mut shapes = Config::default().shapes;
+        shapes[0].enabled = false;
+        assert_eq!(recognise(&circle, &shapes), None);
+        assert_eq!(closest(&circle, &shapes), Some(&shapes[0]));
+    }
 
     /// `cargo test --release report -- --ignored --nocapture`
     #[test]
