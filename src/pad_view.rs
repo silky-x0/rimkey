@@ -239,7 +239,7 @@ impl<Message> canvas::Program<Message> for PadView<'_, Message> {
                     Behavior::Seek { seconds } => format!("Seek {seconds} s"),
                     _ => behavior_name(&edge.behavior).into(),
                 };
-                let room = beside_ruler(side, cell);
+                let room = beside_ruler(side, cell, is_seek);
                 draw_label(&mut frame, &label, room, upright, &LABEL_SIZES);
                 if let Some(touch) = touch {
                     draw_thumb(
@@ -299,7 +299,7 @@ impl<Message> PadView<'_, Message> {
                 }
                 _ if self.failure.is_none() && self.view.touch.is_none() => {
                     let hint = shorten(self.hint, 13.0, SANS, area.width);
-                    frame.fill_text(label(hint, area.center(), 13.0, SECONDARY, SANS));
+                    draw_text(frame, label(hint, area.center(), 13.0, SECONDARY, SANS));
                 }
                 _ => return draw_failure(frame, area, Vertical::Center, self.failure),
             },
@@ -332,10 +332,13 @@ impl<Message> canvas::Program<Message> for Compact<'_> {
         let mut name = |name: &str| {
             let at = Point::new(area.x, area.center_y());
             if let Some((lines, size)) = fit(name, area.size(), &[16.0, 13.0]) {
-                frame.fill_text(Text {
-                    align_x: text::Alignment::Left,
-                    ..label(lines, at, size, INK, SANS)
-                });
+                draw_text(
+                    &mut frame,
+                    Text {
+                        align_x: text::Alignment::Left,
+                        ..label(lines, at, size, INK, SANS)
+                    },
+                );
             }
         };
         match self.status {
@@ -397,7 +400,7 @@ fn behavior_name(behavior: &Behavior) -> &'static str {
 
 fn draw_title(frame: &mut Frame, area: Rectangle, name: &str) {
     if let Some((lines, size)) = fit(name, area.size(), &[24.0, 20.0, 16.0, 13.0]) {
-        frame.fill_text(label(lines, area.center(), size, INK, SANS));
+        draw_text(frame, label(lines, area.center(), size, INK, SANS));
     }
 }
 
@@ -464,7 +467,10 @@ impl Readout {
         let y = area.center_y() - (top + big * LINE_HEIGHT + scale) / 2.0;
 
         let above = Point::new(area.center_x(), y + top / 2.0);
-        frame.fill_text(label(self.label.clone(), above, 13.0, SECONDARY, SANS));
+        draw_text(
+            frame,
+            label(self.label.clone(), above, 13.0, SECONDARY, SANS),
+        );
         let below = y + top + big * LINE_HEIGHT;
         self.draw_figure(frame, Point::new(area.center_x(), below), 0.5, big);
 
@@ -485,11 +491,14 @@ impl Readout {
         let mut piece = |content: &str, x, size: f32, color, font| {
             let below_baseline = DESCENT * (big - size);
             let at = start + Vector::new(x, -below_baseline);
-            frame.fill_text(Text {
-                align_x: text::Alignment::Left,
-                align_y: Vertical::Bottom,
-                ..label(content.into(), at, size, color, font)
-            });
+            draw_text(
+                frame,
+                Text {
+                    align_x: text::Alignment::Left,
+                    align_y: Vertical::Bottom,
+                    ..label(content.into(), at, size, color, font)
+                },
+            );
         };
         let color = if self.dim { SECONDARY } else { INK };
         piece(&self.figure, 0.0, big, color, MONO);
@@ -507,10 +516,13 @@ fn draw_failure(frame: &mut Frame, area: Rectangle, align: Vertical, failure: Op
     };
     let room = Size::new(area.width, FAILURE_HEIGHT);
     if let Some((lines, size)) = fit(failure, room, &[13.0, 12.0]) {
-        frame.fill_text(Text {
-            align_y: align,
-            ..label(lines, Point::new(area.center_x(), y), size, ERROR, SANS)
-        });
+        draw_text(
+            frame,
+            Text {
+                align_y: align,
+                ..label(lines, Point::new(area.center_x(), y), size, ERROR, SANS)
+            },
+        );
     }
 }
 
@@ -688,12 +700,13 @@ fn draw_ruler(
     has_center: bool,
 ) {
     let (deep, long) = from_rim(side, cell);
-    let tick = TICK.min(deep / 2.0);
+    let tick = mark_depth(TICK, deep);
+    let center = mark_depth(CENTER_TICK.height, deep);
     let step = 2.0 * scale;
     let reach = ((long / 2.0 - CORNER_MM * scale) / step) as i32;
     for i in -reach..=reach {
         let (thick, depth) = match i {
-            0 if has_center => (CENTER_TICK.width, CENTER_TICK.height.min(deep / 2.0)),
+            0 if has_center => (CENTER_TICK.width, center),
             _ if i % 5 == 0 => (1.0, tick),
             _ => (1.0, tick / 2.0),
         };
@@ -719,10 +732,17 @@ fn beside_cue(side: Side, cell: Rectangle) -> Rectangle {
     }
 }
 
-fn beside_ruler(side: Side, cell: Rectangle) -> Rectangle {
+/// Marks get shorter in a thin cell, so that a line of the smallest label fits beside them.
+fn mark_depth(full: f32, deep: f32) -> f32 {
+    let label = LABEL_SIZES[LABEL_SIZES.len() - 1] * LINE_HEIGHT;
+    (deep - label).clamp(2.0, full)
+}
+
+fn beside_ruler(side: Side, cell: Rectangle, has_center: bool) -> Rectangle {
     let mut area = cell.shrink(4.0);
     let (deep, _) = from_rim(side, cell);
-    let taken = TICK.min(deep / 2.0) - 4.0;
+    let longest = if has_center { CENTER_TICK.height } else { TICK };
+    let taken = mark_depth(longest, deep).max(BAR) - 4.0;
     match side {
         Side::Left => area.x += taken,
         Side::Top => area.y += taken,
@@ -767,6 +787,21 @@ fn label(content: String, position: Point, size: f32, color: Color, font: Font) 
     }
 }
 
+/// iced lays out a single right-to-left line in the wrong place, or endlessly far away, unless its
+/// alignment is the default one.
+fn draw_text(frame: &mut Frame, mut text: Text) {
+    if !text.content.contains('\n') {
+        let before = match text.align_x {
+            text::Alignment::Center => 0.5,
+            text::Alignment::Right => 1.0,
+            _ => 0.0,
+        };
+        text.position.x -= before * text_width(&text.content, text.size.0, text.font);
+        text.align_x = text::Alignment::Default;
+    }
+    frame.fill_text(text);
+}
+
 /// Centred in `area`. `upright` turns it to read from bottom to top.
 fn draw_label(frame: &mut Frame, content: &str, area: Rectangle, upright: bool, sizes: &[f32]) {
     let mut room = area.size();
@@ -780,21 +815,21 @@ fn draw_label(frame: &mut Frame, content: &str, area: Rectangle, upright: bool, 
         frame.with_save(|frame| {
             frame.translate(area.center() - Point::ORIGIN);
             frame.rotate(-std::f32::consts::FRAC_PI_2);
-            frame.fill_text(label(content, Point::ORIGIN, size, INK, SANS));
+            draw_text(frame, label(content, Point::ORIGIN, size, INK, SANS));
         });
     } else {
-        frame.fill_text(label(content, area.center(), size, INK, SANS));
+        draw_text(frame, label(content, area.center(), size, INK, SANS));
     }
 }
 
-fn text_width(content: &str, size: f32, font: Font) -> f32 {
+pub fn text_width(content: &str, size: f32, font: Font) -> f32 {
     Paragraph::with_text(text::Text {
         content,
         bounds: Size::INFINITE,
         size: size.into(),
         line_height: text::LineHeight::default(),
         font,
-        align_x: text::Alignment::Left,
+        align_x: text::Alignment::Default,
         align_y: Vertical::Top,
         shaping: text::Shaping::default(),
         wrapping: text::Wrapping::None,
@@ -885,19 +920,184 @@ pub fn shorten(content: &str, size: f32, font: Font, width: f32) -> String {
 
 #[cfg(test)]
 mod tests {
+    use iced::Element;
+
     use super::*;
+    use crate::config::{Action, Button};
+    use crate::headless::{Picture, RIGHT_TO_LEFT, Screen, is_ink, load_fonts};
 
     fn over(top: Color, below: Color) -> Color {
         mix(below, top, top.a)
     }
 
-    fn load_fonts() {
-        let mut system = iced::advanced::graphics::text::font_system()
-            .write()
-            .unwrap();
-        for font in FONTS {
-            system.load_font(font.into());
+    const PAD: Pad = Pad {
+        width_mm: 101.0,
+        height_mm: 52.0,
+    };
+    const FULL: Size = Size::new(480.0, 247.0);
+
+    fn with_buttons(labels: &[&str]) -> Config {
+        let mut config = Config::default();
+        let buttons = labels.iter().map(|&label| Button {
+            label: label.into(),
+            action: Action::Mute,
+        });
+        config.edges.top.behavior = Behavior::Buttons(buttons.collect());
+        config
+    }
+
+    fn draw(
+        config: &Config,
+        view: View,
+        status: Option<&Status>,
+        failure: Option<&str>,
+    ) -> Picture {
+        draw_at(FULL, config, view, status, failure)
+    }
+
+    fn draw_at(
+        size: Size,
+        config: &Config,
+        view: View,
+        status: Option<&Status>,
+        failure: Option<&str>,
+    ) -> Picture {
+        let picture = PadView::<()> {
+            config,
+            layout: Layout::new(&config.edges, PAD),
+            view,
+            status,
+            failure,
+            hint: "",
+            on_zone: None,
+            ghost: false,
+        };
+        let picture = canvas::Canvas::new(picture)
+            .width(size.width)
+            .height(size.height);
+        Screen::new(size).draw(picture.into())
+    }
+
+    fn draw_compact(status: Option<&Status>, failure: Option<&str>) -> Picture {
+        let config = Config::default();
+        let compact = Compact {
+            config: &config,
+            layout: &Layout::new(&config.edges, PAD),
+            view: &View::default(),
+            status,
+            failure,
+        };
+        let size = Size::new(260.0, 72.0);
+        let compact = canvas::Canvas::new(compact)
+            .width(size.width)
+            .height(size.height);
+        Screen::new(size).draw(Element::<()>::from(compact))
+    }
+
+    #[test]
+    fn right_to_left_text_is_drawn_in_its_place() {
+        let is_error = |[r, g, _]: [u8; 3]| r > 0xb0 && g < 0xa0;
+        for name in RIGHT_TO_LEFT {
+            let config = with_buttons(&[name, "OK"]);
+            let layout = Layout::new(&config.edges, PAD);
+            let to_px = Projection::new(PAD, FULL);
+            let centered = |ink: Option<Rectangle>, area: Rectangle| {
+                let ink = ink.unwrap_or_else(|| panic!("{name}: nothing drawn"));
+                let off = ink.center_x() - area.center_x();
+                assert!(off.abs() < 4.0, "{name}: {off} px off the center");
+                assert!(ink.is_within(&area), "{name}: {ink:?} outside {area:?}");
+            };
+
+            let ran = Status::Ran(name.into());
+            let picture = draw(&config, View::default(), Some(&ran), None);
+            picture.save(&format!("rtl-{}", name.len()));
+            let row = layout.areas.iter().find(|area| !area.buttons.is_empty());
+            let button = to_px.rect(&row.unwrap().buttons[0]);
+            centered(picture.find(button, is_ink), button);
+            let canvas = to_px.rect(&layout.canvas());
+            centered(picture.find(canvas, is_ink), canvas);
+            let picture = draw(&config, View::default(), None, Some(name));
+            centered(picture.find(canvas, is_error), canvas);
+
+            let all = Rectangle::with_size(Size::new(260.0, 72.0));
+            let ink = draw_compact(Some(&ran), None).find(all.shrink(4.0), is_ink);
+            let start = ink.unwrap_or_else(|| panic!("{name}: nothing drawn")).x;
+            assert!((start - 20.0).abs() < 4.0, "{name}: starts at {start}");
+            let picture = draw_compact(None, Some(name));
+            centered(picture.find(all, is_error), all);
         }
+    }
+
+    #[test]
+    fn the_marks_of_a_seek_strip_leave_its_label_free() {
+        let is_green = |[r, g, _]: [u8; 3]| i32::from(g) - i32::from(r) > 60;
+        let config = Config::default();
+        for width in [150.0, 200.0, 250.0, 312.0, 400.0, 480.0] {
+            let size = pad_size(PAD, Size::new(width, 1000.0));
+            let size = Size::new(size.width.round(), size.height.round());
+            for zone in [None, Some(Zone::Edge(Side::Bottom))] {
+                let view = View {
+                    zone,
+                    ..View::default()
+                };
+                let picture = draw_at(size, &config, view, None, None);
+                picture.save(&format!("seek-{width}-{}", zone.is_some()));
+                let layout = Layout::new(&config.edges, PAD);
+                let strip = layout
+                    .areas
+                    .iter()
+                    .find(|a| a.zone == Zone::Edge(Side::Bottom));
+                let strip = Projection::new(PAD, size).rect(&strip.unwrap().rect);
+                let middle = Rectangle {
+                    x: strip.center_x() - 24.0,
+                    width: 48.0,
+                    ..strip
+                };
+                let label = picture.find(middle, is_ink).unwrap();
+                let marks = picture.find(middle, is_green).unwrap();
+                assert!(
+                    label.y + label.height <= marks.y,
+                    "{width} {zone:?}: {label:?} {marks:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn marks_sit_on_the_outer_rim() {
+        let cell = Rectangle::new(Point::new(10.0, 20.0), Size::new(100.0, 60.0));
+        let mark = |side| rim_mark(side, cell, 5.0, 16.0, 8.0);
+        let expected = |x, y, width, height| Rectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+        assert_eq!(mark(Side::Left), expected(10.0, 25.0, 8.0, 16.0));
+        assert_eq!(mark(Side::Right), expected(102.0, 25.0, 8.0, 16.0));
+        assert_eq!(mark(Side::Top), expected(15.0, 20.0, 16.0, 8.0));
+        assert_eq!(mark(Side::Bottom), expected(15.0, 72.0, 16.0, 8.0));
+    }
+
+    #[test]
+    fn a_touch_is_named_after_its_button_or_edge() {
+        let config = with_buttons(&["One", "Two"]);
+        let name = |zone, pressed_button| {
+            let view = View {
+                zone: Some(zone),
+                pressed_button,
+                ..View::default()
+            };
+            touched_name(&config, &view).map(str::to_owned)
+        };
+        let top = Zone::Edge(Side::Top);
+        assert_eq!(name(top, Some(1)).as_deref(), Some("Two"));
+        assert_eq!(name(top, None), None);
+        assert_eq!(
+            name(Zone::Edge(Side::Left), None).as_deref(),
+            Some("Brightness")
+        );
+        assert_eq!(name(Zone::Canvas, None), None);
     }
 
     #[test]

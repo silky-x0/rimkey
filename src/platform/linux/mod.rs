@@ -17,7 +17,7 @@ use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, EventType, InputEvent, KeyCode, SynchronizationCode};
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
-pub use actions::Actions;
+pub use actions::Worker;
 pub use instance::{daemon_running, lock_instance};
 
 use super::RecordEvent;

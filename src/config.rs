@@ -79,7 +79,7 @@ pub enum Behavior {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, expecting = "a table")]
 pub struct Button {
     pub label: String,
     pub action: Action,
@@ -101,7 +101,7 @@ pub enum Action {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, expecting = "a table")]
 pub struct Shape {
     pub name: String,
     pub action: Action,
@@ -130,7 +130,7 @@ struct PartialConfig {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default, deny_unknown_fields, expecting = "a table")]
 struct PartialEdges {
     left: PartialEdge,
     right: PartialEdge,
@@ -139,7 +139,7 @@ struct PartialEdges {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default, deny_unknown_fields, expecting = "a table")]
 struct PartialEdge {
     enabled: Option<bool>,
     size_mm: Option<f32>,
@@ -291,7 +291,7 @@ impl std::error::Error for ConfigError {}
 
 impl Config {
     pub fn default_path() -> Option<PathBuf> {
-        Some(dirs::config_dir()?.join("rimkey/config.toml"))
+        Some(dirs::config_dir()?.join("rimkey").join("config.toml"))
     }
 
     /// The defaults, with thinner edges on a pad smaller than `FULL_SIZE_PAD`.
@@ -700,6 +700,8 @@ mod tests {
             ("[edges.left]\nsize_mm = nan", "edges.left.size_mm"),
             ("[edges.left]\nsensitivty = 2.0", "sensitivty"),
             ("[edges.middle]\nenabled = true", "middle"),
+            ("edges = 5", "expected a table"),
+            ("edges = { left = 5 }", "expected a table"),
             ("[edges.top]\ncolor = \"red\"", "#rrggbb"),
             ("[edges.top]\ncolor = \"#12345\"", "#rrggbb"),
             ("[edges.top]\ncolor = \"#+1+2+3\"", "#rrggbb"),

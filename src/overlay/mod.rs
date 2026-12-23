@@ -1,17 +1,17 @@
-use std::cell::Cell;
-use std::thread;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(windows)]
+mod windows;
+
 use std::time::Duration;
 
-use iced::futures::channel::mpsc::UnboundedReceiver;
-use iced::futures::channel::oneshot;
-use iced::futures::{StreamExt, stream};
-use iced::widget::{canvas, container, space, text};
-use iced::{Color, Element, Length, Size, Task, Theme, border, theme, window};
-use iced_layershell::reexport::{
-    Anchor, KeyboardInteractivity, Layer, NewLayerShellSettings, OutputOption,
-};
-use iced_layershell::settings::{LayerShellSettings, StartMode};
-use iced_layershell::to_layer_message;
+use iced::widget::{canvas, container, text};
+use iced::{Color, Element, Length, Size, border};
+
+#[cfg(target_os = "linux")]
+pub use linux::run;
+#[cfg(windows)]
+pub use windows::{CLASS, run};
 
 use crate::config::Config;
 use crate::engine::{Level, View};
@@ -21,13 +21,14 @@ use crate::pad_view::{self, Compact, PadView};
 const PAD_SIZE: Size = Size::new(480.0, 300.0);
 const COMPACT_SIZE: Size = Size::new(260.0, 72.0);
 const NOTE_SIZE: Size = Size::new(460.0, 96.0);
+const NOTE_TEXT: f32 = 14.0;
+const NOTE_PADDING: f32 = 20.0;
 const FAILURE_CHARS: usize = 150;
 const FAILURE_TIME: Duration = Duration::from_secs(3);
 /// How long "No match" outlives the pad.
 const MISS_TIME: Duration = Duration::from_millis(700);
 /// Without a finger for this long, the compact form becomes the whole pad.
 const REST_TIME: Duration = Duration::from_millis(800);
-const DISTANCE_FROM_SCREEN_EDGE: i32 = 40;
 
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -59,14 +60,12 @@ pub enum Status {
     Failed(String),
 }
 
-#[to_layer_message(multi)]
-#[derive(Debug, Clone)]
-enum Message {
-    Event(Event),
-    FailureOver { number: u32 },
-    MissOver { number: u32 },
-    Rested { number: u32 },
-    Closed,
+/// What a wait was for. The number tells whether something newer took its place.
+#[derive(Debug, Clone, Copy)]
+enum Waited {
+    Failure(u32),
+    Miss(u32),
+    Rest(u32),
 }
 
 #[derive(Default)]
@@ -93,48 +92,35 @@ enum Surface {
     Note,
 }
 
-struct App {
-    state: State,
-    surface: Option<(window::Id, Surface)>,
-}
-
-/// Blocks the calling thread until `events` closes.
-pub fn run(events: UnboundedReceiver<Event>) -> Result<(), String> {
-    iced_layershell::disable_clipboard();
-    let events = Cell::new(Some(events));
-    let boot = move || {
-        let app = App {
-            state: State::default(),
-            surface: None,
-        };
-        let events = events.take().map_or_else(Task::none, |events| {
-            let closed = stream::once(async { Message::Closed });
-            Task::stream(events.map(Message::Event).chain(closed))
-        });
-        (app, events)
-    };
-    let app = iced_layershell::daemon(boot, || "rimkey".to_string(), App::update, App::view);
-    pad_view::FONTS
-        .into_iter()
-        .fold(app, |app, font| app.font(font))
-        .default_font(pad_view::SANS)
-        .style(|_, _| theme::Style {
-            background_color: Color::TRANSPARENT,
-            text_color: pad_view::INK,
-        })
-        .theme(|_: &App, _| Theme::Dark)
-        .antialiasing(true)
-        .layer_settings(LayerShellSettings {
-            start_mode: StartMode::Background,
-            events_transparent: true,
-            keyboard_interactivity: KeyboardInteractivity::None,
-            ..Default::default()
-        })
-        .run()
-        .map_err(|e| e.to_string())
-}
-
 impl State {
+    /// Returns the waits to start. Each one goes to [`State::finish`] when it is over.
+    fn update(&mut self, event: Event) -> Vec<(Duration, Waited)> {
+        let before = (self.failures, self.misses, self.changes);
+        self.handle(event);
+        let mut waits = Vec::new();
+        if self.failures != before.0 {
+            waits.push((FAILURE_TIME, Waited::Failure(self.failures)));
+        }
+        if self.misses != before.1 {
+            waits.push((MISS_TIME, Waited::Miss(self.misses)));
+        }
+        if self.changes != before.2 && self.is_resting() {
+            waits.push((REST_TIME, Waited::Rest(self.changes)));
+        }
+        waits
+    }
+
+    fn finish(&mut self, waited: Waited) {
+        match waited {
+            Waited::Failure(number) if number == self.failures => self.failure = None,
+            Waited::Miss(number) if number == self.misses => self.missed = false,
+            Waited::Rest(number) if number == self.changes && self.is_resting() => {
+                self.compact = false;
+            }
+            _ => {}
+        }
+    }
+
     fn handle(&mut self, event: Event) {
         match event {
             Event::Show {
@@ -193,73 +179,31 @@ impl State {
         }
     }
 
+    fn note(&self) -> (String, Color) {
+        let Some(failure) = &self.failure else {
+            return (pad_view::NO_MATCH.into(), pad_view::INK);
+        };
+        let mut shown: String = failure.chars().take(FAILURE_CHARS).collect();
+        if shown.len() < failure.len() {
+            shown.push('…');
+        }
+        (shown, pad_view::ERROR)
+    }
+
     /// Compact with no finger on the touchpad.
     fn is_resting(&self) -> bool {
         self.pad.is_some() && self.compact && self.view.touch.is_none()
     }
-}
 
-impl App {
-    fn update(&mut self, message: Message) -> Task<Message> {
-        let mut tasks = Vec::new();
-        let state = &mut self.state;
-        match message {
-            Message::Event(event) => {
-                let before = (state.failures, state.misses, state.changes);
-                state.handle(event);
-                let (failures, misses, changes) = (state.failures, state.misses, state.changes);
-                if failures != before.0 {
-                    tasks.push(after(
-                        FAILURE_TIME,
-                        Message::FailureOver { number: failures },
-                    ));
-                }
-                if misses != before.1 {
-                    tasks.push(after(MISS_TIME, Message::MissOver { number: misses }));
-                }
-                if changes != before.2 && state.is_resting() {
-                    tasks.push(after(REST_TIME, Message::Rested { number: changes }));
-                }
-            }
-            Message::FailureOver { number } if number == state.failures => state.failure = None,
-            Message::MissOver { number } if number == state.misses => state.missed = false,
-            Message::Rested { number } if number == state.changes && state.is_resting() => {
-                state.compact = false;
-            }
-            Message::Closed => return iced::exit(),
-            _ => {}
-        }
-
-        let wanted = self.state.surface();
-        if wanted == self.surface.map(|(_, surface)| surface) {
-            return Task::batch(tasks);
-        }
-        let close = self
-            .surface
-            .take()
-            .map_or_else(Task::none, |(id, _)| window::close(id));
-        let open = wanted.map_or_else(Task::none, |surface| {
-            let (id, open) = Message::layershell_open(surface_settings(surface));
-            self.surface = Some((id, surface));
-            open
-        });
-        tasks.extend([close, open]);
-        Task::batch(tasks)
-    }
-
-    fn view(&self, id: window::Id) -> Element<'_, Message> {
-        // A closed surface can still ask for one more frame.
-        if self.surface.is_none_or(|(surface, _)| surface != id) {
-            return space().into();
-        }
-        if let Some((config, layout)) = &self.state.pad {
-            if self.state.compact {
+    fn view<'a, Message: 'a>(&'a self) -> Element<'a, Message> {
+        if let Some((config, layout)) = &self.pad {
+            if self.compact {
                 return canvas(Compact {
                     config,
                     layout,
-                    view: &self.state.touched,
-                    status: self.state.status.as_ref(),
-                    failure: self.state.failure.as_deref(),
+                    view: &self.touched,
+                    status: self.status.as_ref(),
+                    failure: self.failure.as_deref(),
                 })
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -269,9 +213,9 @@ impl App {
             return canvas(PadView {
                 config,
                 layout: layout.clone(),
-                view: self.state.view.clone(),
-                status: self.state.status.as_ref(),
-                failure: self.state.failure.as_deref(),
+                view: self.view.clone(),
+                status: self.status.as_ref(),
+                failure: self.failure.as_deref(),
                 hint: if has_shapes { "Draw a shape" } else { "" },
                 on_zone: None,
                 ghost: false,
@@ -280,22 +224,22 @@ impl App {
             .height(Length::Fill)
             .into();
         }
-        let (note, color) = match &self.state.failure {
-            Some(failure) => (failure.as_str(), pad_view::ERROR),
-            None => (pad_view::NO_MATCH, pad_view::INK),
+        let (shown, color) = self.note();
+        let width = pad_view::text_width(&shown, NOTE_TEXT, pad_view::SANS);
+        // See `pad_view::draw_text` for right-to-left text in one line.
+        let align = if width <= NOTE_SIZE.width - 2.0 * NOTE_PADDING {
+            text::Alignment::Default
+        } else {
+            text::Alignment::Center
         };
-        let mut shown: String = note.chars().take(FAILURE_CHARS).collect();
-        if shown.len() < note.len() {
-            shown.push('…');
-        }
         let plate = container(
             text(shown)
-                .size(14)
+                .size(NOTE_TEXT)
                 .color(color)
-                .center()
+                .align_x(align)
                 .wrapping(text::Wrapping::WordOrGlyph),
         )
-        .padding([12, 20])
+        .padding([12.0, NOTE_PADDING])
         .style(|_| {
             container::background(pad_view::PLATE)
                 .border(border::rounded(12).width(1).color(pad_view::BORDER))
@@ -307,38 +251,23 @@ impl App {
     }
 }
 
-fn surface_settings(surface: Surface) -> NewLayerShellSettings {
-    let size = match surface {
-        Surface::Pad(size) => size,
-        Surface::Compact => COMPACT_SIZE,
-        Surface::Note => NOTE_SIZE,
-    };
-    NewLayerShellSettings {
-        size: Some((size.width.round() as u32, size.height.round() as u32)),
-        layer: Layer::Overlay,
-        anchor: Anchor::Bottom,
-        exclusive_zone: Some(0),
-        margin: Some((0, 0, DISTANCE_FROM_SCREEN_EDGE, 0)),
-        keyboard_interactivity: KeyboardInteractivity::None,
-        output_option: OutputOption::Active,
-        events_transparent: true,
-        namespace: Some("rimkey".into()),
+impl Surface {
+    fn size(self) -> Size {
+        match self {
+            Self::Pad(size) => size,
+            Self::Compact => COMPACT_SIZE,
+            Self::Note => NOTE_SIZE,
+        }
     }
-}
-
-fn after(delay: Duration, message: Message) -> Task<Message> {
-    let (done, wait) = oneshot::channel();
-    thread::spawn(move || {
-        thread::sleep(delay);
-        let _ = done.send(message);
-    });
-    Task::future(wait).then(|message| message.map_or_else(|_| Task::none(), Task::done))
 }
 
 #[cfg(test)]
 mod tests {
+    use iced::Rectangle;
+
     use super::*;
     use crate::geometry::Pad;
+    use crate::headless::{RIGHT_TO_LEFT, Screen};
 
     const PAD: Pad = Pad {
         width_mm: 100.0,
@@ -421,14 +350,11 @@ mod tests {
     #[test]
     fn no_match_outlives_the_pad_for_a_moment() {
         let miss = || Event::Status(Status::ShapeUnknown);
-        let mut app = App {
-            state: state([show(), miss()]),
-            surface: None,
-        };
-        let _ = app.update(Message::Event(Event::Hide));
-        assert_eq!(app.state.surface(), Some(Surface::Note));
-        let _ = app.update(Message::MissOver { number: 1 });
-        assert_eq!(app.state.surface(), None);
+        let mut missed = state([show(), miss()]);
+        missed.update(Event::Hide);
+        assert_eq!(missed.surface(), Some(Surface::Note));
+        missed.finish(Waited::Miss(1));
+        assert_eq!(missed.surface(), None);
         // A new touch takes the old result away.
         let touch = view(Some([50.0, 25.0]));
         let state = state([show(), miss(), touch, Event::Hide]);
@@ -437,23 +363,72 @@ mod tests {
 
     #[test]
     fn the_compact_form_becomes_the_pad_once_the_finger_rests() {
-        let mut app = App {
-            state: State::default(),
-            surface: None,
-        };
+        let mut state = State::default();
         let touch = Some([95.0, 25.0]);
         for event in [show_compact(), view(touch), view(None), view(touch)] {
-            let _ = app.update(Message::Event(event));
+            state.update(event);
         }
-        assert_eq!(app.state.surface(), Some(Surface::Compact));
+        assert_eq!(state.surface(), Some(Surface::Compact));
         // The finger came back before the time was over.
-        let _ = app.update(Message::Rested { number: 3 });
-        let _ = app.update(Message::Rested { number: 4 });
-        assert_eq!(app.state.surface(), Some(Surface::Compact));
-        let _ = app.update(Message::Event(view(None)));
-        assert_eq!(app.state.touched.touch, touch);
-        let _ = app.update(Message::Rested { number: 5 });
-        assert!(matches!(app.state.surface(), Some(Surface::Pad(_))));
+        state.finish(Waited::Rest(3));
+        state.finish(Waited::Rest(4));
+        assert_eq!(state.surface(), Some(Surface::Compact));
+        state.update(view(None));
+        assert_eq!(state.touched.touch, touch);
+        state.finish(Waited::Rest(5));
+        assert!(matches!(state.surface(), Some(Surface::Pad(_))));
+    }
+
+    #[test]
+    fn a_right_to_left_failure_is_drawn_on_its_plate() {
+        let is_error = |[r, g, _]: [u8; 3]| r > 0xb0 && g < 0xa0;
+        for name in RIGHT_TO_LEFT {
+            let failed = Event::Status(Status::Failed(name.into()));
+            let state = state([failed]);
+            let picture = Screen::new(NOTE_SIZE).draw(state.view::<()>());
+            picture.save(&format!("note-{}", name.len()));
+            let all = Rectangle::with_size(NOTE_SIZE);
+            let ink = picture.find(all, is_error);
+            let ink = ink.unwrap_or_else(|| panic!("{name}: nothing drawn"));
+            let off = ink.center_x() - all.center_x();
+            assert!(off.abs() < 4.0, "{name}: {off} px off the center");
+        }
+    }
+
+    #[test]
+    fn a_long_failure_ends_in_an_ellipsis() {
+        let shown = |text: String| {
+            let state = state([Event::Status(Status::Failed(text))]);
+            state.note().0
+        };
+        assert_eq!(shown("ä".repeat(FAILURE_CHARS)), "ä".repeat(FAILURE_CHARS));
+        let cut = shown("ä".repeat(FAILURE_CHARS + 1));
+        assert_eq!(cut, "ä".repeat(FAILURE_CHARS) + "…");
+        assert_eq!(state([]).note().0, pad_view::NO_MATCH);
+    }
+
+    #[test]
+    fn showing_again_forgets_the_last_time() {
+        let miss = || Event::Status(Status::ShapeUnknown);
+        for old in [miss(), seek(5)] {
+            assert_eq!(state([show(), old, show()]).status, None);
+        }
+        let state = state([show(), miss(), Event::Hide, show()]);
+        assert!(!state.missed && state.status.is_none());
+        assert!(matches!(state.surface(), Some(Surface::Pad(_))));
+    }
+
+    #[test]
+    fn an_old_timer_leaves_a_newer_no_match_alone() {
+        let miss = || Event::Status(Status::ShapeUnknown);
+        let mut state = State::default();
+        for event in [show(), miss(), Event::Hide, show(), miss(), Event::Hide] {
+            state.update(event);
+        }
+        state.finish(Waited::Miss(1));
+        assert_eq!(state.surface(), Some(Surface::Note));
+        state.finish(Waited::Miss(2));
+        assert_eq!(state.surface(), None);
     }
 
     #[test]
@@ -466,15 +441,12 @@ mod tests {
 
     #[test]
     fn a_failure_stays_for_its_full_time() {
-        let mut app = App {
-            state: State::default(),
-            surface: None,
-        };
-        let _ = app.update(Message::Event(failed()));
-        let _ = app.update(Message::Event(failed()));
-        let _ = app.update(Message::FailureOver { number: 1 });
-        assert!(app.surface.is_some());
-        let _ = app.update(Message::FailureOver { number: 2 });
-        assert!(app.surface.is_none());
+        let mut state = State::default();
+        state.update(failed());
+        state.update(failed());
+        state.finish(Waited::Failure(1));
+        assert!(state.surface().is_some());
+        state.finish(Waited::Failure(2));
+        assert!(state.surface().is_none());
     }
 }

@@ -1,6 +1,8 @@
 use crate::core::alignment;
 use crate::core::text::{Alignment, Shaping};
-use crate::core::{Color, Font, Pixels, Point, Rectangle, Transformation};
+use crate::core::{
+    Color, Font, Pixels, Point, Rectangle, Size, Transformation,
+};
 use crate::graphics::text::cache::{self, Cache};
 use crate::graphics::text::editor;
 use crate::graphics::text::font_system;
@@ -90,6 +92,38 @@ impl Pipeline {
         );
     }
 
+    /// Where `draw_cached` puts the text, whatever room it was given.
+    pub fn cached_bounds(
+        &mut self,
+        content: &str,
+        bounds: Rectangle,
+        size: Pixels,
+        line_height: Pixels,
+        font: Font,
+        align_x: Alignment,
+        align_y: alignment::Vertical,
+        shaping: Shaping,
+    ) -> Rectangle {
+        let mut font_system = font_system().write().expect("Write font system");
+
+        let key = cache::Key {
+            bounds: bounds.size(),
+            content,
+            font,
+            size: size.into(),
+            line_height: f32::from(line_height),
+            shaping,
+            align_x,
+        };
+
+        let (_, entry) = self.cache.get_mut().allocate(font_system.raw(), key);
+
+        Rectangle::new(
+            align(bounds, entry.min_bounds, align_x, align_y),
+            entry.min_bounds,
+        )
+    }
+
     pub fn draw_cached(
         &mut self,
         content: &str,
@@ -122,28 +156,13 @@ impl Pipeline {
 
         let (_, entry) = self.cache.get_mut().allocate(font_system, key);
 
-        let width = entry.min_bounds.width;
-        let height = entry.min_bounds.height;
-
-        let x = match align_x {
-            Alignment::Default | Alignment::Left | Alignment::Justified => {
-                bounds.x
-            }
-            Alignment::Center => bounds.x - width / 2.0,
-            Alignment::Right => bounds.x - width,
-        };
-
-        let y = match align_y {
-            alignment::Vertical::Top => bounds.y,
-            alignment::Vertical::Center => bounds.y - height / 2.0,
-            alignment::Vertical::Bottom => bounds.y - height,
-        };
+        let position = align(bounds, entry.min_bounds, align_x, align_y);
 
         draw(
             font_system,
             &mut self.glyph_cache,
             &entry.buffer,
-            Point::new(x, y),
+            position,
             color,
             pixels,
             clip_mask,
@@ -178,6 +197,27 @@ impl Pipeline {
         self.cache.get_mut().trim();
         self.glyph_cache.trim();
     }
+}
+
+fn align(
+    bounds: Rectangle,
+    text: Size,
+    align_x: Alignment,
+    align_y: alignment::Vertical,
+) -> Point {
+    let x = match align_x {
+        Alignment::Default | Alignment::Left | Alignment::Justified => bounds.x,
+        Alignment::Center => bounds.x - text.width / 2.0,
+        Alignment::Right => bounds.x - text.width,
+    };
+
+    let y = match align_y {
+        alignment::Vertical::Top => bounds.y,
+        alignment::Vertical::Center => bounds.y - text.height / 2.0,
+        alignment::Vertical::Bottom => bounds.y - text.height,
+    };
+
+    Point::new(x, y)
 }
 
 fn draw(

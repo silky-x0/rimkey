@@ -1,22 +1,19 @@
-use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{Receiver, SendError, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
-
-use iced::futures::channel::mpsc::UnboundedSender;
 
 use super::poll;
 use crate::config::Action;
 use crate::daemon::CloseOnPanic;
 use crate::engine::Level;
-use crate::overlay::{Event, Status};
+use crate::overlay::Status;
 use crate::platform::Job;
+use crate::platform::jobs::{ANSWER_TIME, Done, Events, NO_ANSWER, check_session, report};
 
 const SPEAKERS: &str = "@DEFAULT_AUDIO_SINK@";
 const MICROPHONE: &str = "@DEFAULT_AUDIO_SOURCE@";
@@ -27,184 +24,50 @@ const LAUNCHERS: [&[&str]; 3] = [
 ];
 /// A command that fails later than this did start, so its exit status says little.
 const START_TIME: Duration = Duration::from_secs(5);
-/// How long a tool that only asks something of another program may take.
-const ANSWER_TIME: Duration = Duration::from_secs(2);
-const NO_ANSWER: &str = "does not answer";
 /// Lockers that do not tell logind that the screen is locked.
 const LOCKERS: [&str; 5] = ["hyprlock", "swaylock", "waylock", "gtklock", "i3lock"];
 
-type Events = UnboundedSender<Event>;
-
-/// Runs jobs on one thread per tool, so that a stuck tool holds up no other.
-pub struct Actions {
-    volume: Sender<Job>,
-    brightness: Sender<Job>,
-    media: Sender<Job>,
-    others: Sender<Job>,
+/// What one thread keeps between its jobs.
+#[derive(Default)]
+pub struct Worker {
+    brightness_carry: i64,
 }
 
-impl Actions {
-    pub fn start(events: &Events) -> Self {
-        let worker = || {
-            let (sender, jobs) = channel();
-            let events = events.clone();
-            thread::spawn(move || {
-                let _close = CloseOnPanic(events.clone());
-                work(&jobs, &events);
-            });
-            sender
-        };
-        Self {
-            volume: worker(),
-            brightness: worker(),
-            media: worker(),
-            others: worker(),
-        }
-    }
-
-    /// Fails if the thread for this job has died.
-    pub fn run(&self, job: Job) -> Result<(), SendError<Job>> {
-        let worker = match &job {
-            Job::Adjust { level, .. } => match level {
-                Level::Volume => &self.volume,
-                Level::Brightness => &self.brightness,
-            },
-            Job::Seek { .. } => &self.media,
-            Job::Run { action, .. } => match action {
-                Action::Mute | Action::MicMute => &self.volume,
-                Action::PlayPause | Action::NextTrack | Action::PreviousTrack => &self.media,
-                _ => &self.others,
-            },
-        };
-        worker.send(job)
-    }
-}
-
-fn work(jobs: &Receiver<Job>, events: &Events) {
-    let mut queue = VecDeque::new();
-    let mut brightness_carry = 0;
-    while let Ok(job) = jobs.recv() {
-        enqueue(&mut queue, job);
-        loop {
-            jobs.try_iter().for_each(|job| enqueue(&mut queue, job));
-            let Some(job) = queue.pop_front() else {
-                break;
-            };
-            let mut result = perform(job, events, &mut brightness_carry);
-            if let Err(problem) = &mut result
-                && problem.ends_with(NO_ANSWER)
-            {
-                jobs.try_iter().for_each(|job| enqueue(&mut queue, job));
-                *problem += &drop_waiting(&mut queue);
-            }
-            report(events, result);
-        }
-    }
-}
-
-/// Merges steps that wait behind a slow command, so the level keeps up with the finger.
-fn enqueue(queue: &mut VecDeque<Job>, job: Job) {
-    match (queue.back_mut(), &job) {
-        (
-            Some(Job::Adjust { level, percent }),
+impl Worker {
+    pub fn perform(&mut self, job: Job, events: &Events) -> Done {
+        let status = match job {
             Job::Adjust {
-                level: same,
-                percent: more,
-            },
-        ) if level == same => *percent += more,
-        (Some(Job::Seek { seconds }), Job::Seek { seconds: more }) => *seconds += more,
-        _ => queue.push_back(job),
-    }
-}
-
-/// What waited behind a stuck tool would come as a surprise now. Only a lock is never late. Returns
-/// the end of the message.
-fn drop_waiting(queue: &mut VecDeque<Job>) -> String {
-    let mut dropped: Vec<String> = Vec::new();
-    queue.retain(|job| {
-        let name = match job {
-            Job::Run {
-                action: Action::LockScreen,
-                ..
-            } => return true,
-            Job::Run { name, .. } => name,
-            Job::Seek { .. } => "seek",
-            Job::Adjust { level, .. } => match level {
-                Level::Volume => "volume",
-                Level::Brightness => "brightness",
-            },
-        };
-        if !dropped.iter().any(|known| known == name) {
-            dropped.push(name.into());
-        }
-        false
-    });
-    if dropped.is_empty() {
-        String::new()
-    } else {
-        format!(", dropped {}", dropped.join(", "))
-    }
-}
-
-fn report(events: &Events, result: Result<Option<Status>, String>) {
-    if let Some(status) = result.unwrap_or_else(|problem| Some(Status::Failed(problem))) {
-        let _ = events.unbounded_send(Event::Status(status));
-    }
-}
-
-fn perform(
-    job: Job,
-    events: &Events,
-    brightness_carry: &mut i64,
-) -> Result<Option<Status>, String> {
-    let status = match job {
-        Job::Adjust {
-            level: Level::Volume,
-            percent,
-        } => {
-            // The limit would pull a louder volume down to it at once.
-            if percent > 0
-                && let louder @ Status::Level { percent: 101.., .. } = volume()?
-            {
-                return Ok(Some(louder));
+                level: Level::Volume,
+                percent,
+            } => {
+                // The limit would pull a louder volume down to it at once.
+                if percent > 0
+                    && let louder @ Status::Level { percent: 101.., .. } = volume()?
+                {
+                    return Ok(Some(louder));
+                }
+                let step = step(percent, "%");
+                let limit: &[&str] = if percent > 0 { &["-l", "1.0"] } else { &[] };
+                let args = [&["set-volume"], limit, &[SPEAKERS, &step]].concat();
+                run("wpctl", &args, no_sound_output)?;
+                volume()?
             }
-            let step = step(percent, "%");
-            let limit: &[&str] = if percent > 0 { &["-l", "1.0"] } else { &[] };
-            let args = [&["set-volume"], limit, &[SPEAKERS, &step]].concat();
-            run("wpctl", &args, no_sound_output)?;
-            volume()?
-        }
-        Job::Adjust {
-            level: Level::Brightness,
-            percent,
-        } => brightness(percent, brightness_carry)?,
-        Job::Seek { seconds } => {
-            media(&["position", &step(seconds, "")])?;
-            Status::Seek { seconds }
-        }
-        Job::Run { name, action } => return act(name, action, events),
-    };
-    Ok(Some(status))
+            Job::Adjust {
+                level: Level::Brightness,
+                percent,
+            } => brightness(percent, &mut self.brightness_carry)?,
+            Job::Seek { seconds } => {
+                media(&["position", &step(seconds, "")])?;
+                Status::Seek { seconds }
+            }
+            Job::Run { name, action } => return act(name, action, events),
+        };
+        Ok(Some(status))
+    }
 }
 
-fn act(name: String, action: Action, events: &Events) -> Result<Option<Status>, String> {
-    let harmless_when_locked = matches!(
-        action,
-        Action::Mute
-            | Action::MicMute
-            | Action::PlayPause
-            | Action::NextTrack
-            | Action::PreviousTrack
-    );
-    if !harmless_when_locked {
-        match why_not_usable() {
-            Ok(None) => {}
-            Ok(Some(problem)) => return Err(problem.into()),
-            // Better to lock once too often.
-            Err(_) if action == Action::LockScreen => {}
-            Err(problem) => return Err(problem),
-        }
-    }
+fn act(name: String, action: Action, events: &Events) -> Done {
+    check_session(&action, why_not_usable)?;
     match action {
         Action::PlayPause => media(&["play-pause"])?,
         Action::NextTrack => media(&["next"])?,
@@ -591,6 +454,8 @@ mod tests {
     use iced::futures::{StreamExt, executor::block_on};
 
     use super::*;
+    use crate::overlay::Event;
+    use crate::platform::Actions;
 
     fn volume(percent: i32) -> Job {
         Job::Adjust {
@@ -604,45 +469,6 @@ mod tests {
             level: Level::Brightness,
             percent,
         }
-    }
-
-    fn play() -> Job {
-        Job::Run {
-            name: "Play".into(),
-            action: Action::PlayPause,
-        }
-    }
-
-    #[test]
-    fn waiting_steps_merge_but_never_past_another_job() {
-        let seek = |seconds| Job::Seek { seconds };
-        let mut queue = VecDeque::new();
-        for job in [
-            volume(1),
-            volume(2),
-            volume(-1),
-            brightness(4),
-            volume(5),
-            play(),
-            play(),
-            volume(1),
-            seek(5),
-            seek(-10),
-        ] {
-            enqueue(&mut queue, job);
-        }
-        assert_eq!(
-            queue,
-            [
-                volume(2),
-                brightness(4),
-                volume(5),
-                play(),
-                play(),
-                volume(1),
-                seek(-5)
-            ]
-        );
     }
 
     #[test]
