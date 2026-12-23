@@ -1,0 +1,747 @@
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::geometry::{Layout, Pad, Point, Side};
+use crate::shapes;
+
+pub const OVERLAY_DELAY_MS: RangeInclusive<u32> = 0..=5000;
+pub const EDGE_SIZE_MM: RangeInclusive<f32> = 1.0..=100.0;
+pub const SENSITIVITY: RangeInclusive<f32> = 0.1..=10.0;
+pub const SEEK_SECONDS: RangeInclusive<u16> = 1..=600;
+pub const BUTTON_COUNT: RangeInclusive<usize> = 1..=10;
+pub const MIN_CANVAS_MM: f32 = 10.0;
+pub const MAX_SAMPLE_POINTS: usize = 1000;
+const COORDINATE_MM: RangeInclusive<f32> = -1000.0..=1000.0;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub trigger_key: TriggerKey,
+    pub overlay_delay_ms: u32,
+    pub edges: Edges,
+    pub shapes: Vec<Shape>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerKey {
+    LeftAlt,
+    RightAlt,
+    LeftCtrl,
+    RightCtrl,
+    LeftSuper,
+    RightSuper,
+    Menu,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Edges {
+    pub left: Edge,
+    pub right: Edge,
+    pub top: Edge,
+    pub bottom: Edge,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Edge {
+    pub enabled: bool,
+    pub size_mm: f32,
+    pub color: Color,
+    pub sensitivity: f32,
+    pub behavior: Behavior,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Behavior {
+    Volume,
+    Brightness,
+    Seek {
+        #[serde(default = "default_seek_seconds")]
+        seconds: u16,
+    },
+    Buttons(Vec<Button>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Button {
+    pub label: String,
+    pub action: Action,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Action {
+    Screenshot,
+    PlayPause,
+    NextTrack,
+    PreviousTrack,
+    Mute,
+    MicMute,
+    EmptyWorkspace,
+    Launcher,
+    LockScreen,
+    Command { command: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shape {
+    pub name: String,
+    pub action: Action,
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    pub samples: [Vec<Point>; 3],
+}
+
+/// Written as `#rrggbb` in the config file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+#[derive(Debug)]
+pub struct ConfigError {
+    pub path: PathBuf,
+    pub problem: String,
+}
+
+fn default_seek_seconds() -> u16 {
+    5
+}
+
+fn enabled() -> bool {
+    true
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let shape = |name: &str, action, samples| Shape {
+            name: name.into(),
+            action,
+            enabled: true,
+            samples,
+        };
+        Self {
+            trigger_key: TriggerKey::LeftAlt,
+            overlay_delay_ms: 150,
+            edges: Edges::default(),
+            shapes: vec![
+                shape("Circle", Action::Launcher, shapes::circle_samples()),
+                shape("Tick", Action::Screenshot, shapes::tick_samples()),
+                shape("Z", Action::LockScreen, shapes::z_samples()),
+            ],
+        }
+    }
+}
+
+impl Default for Edges {
+    fn default() -> Self {
+        let edge = |size_mm, [r, g, b]: [u8; 3], behavior| Edge {
+            enabled: true,
+            size_mm,
+            color: Color { r, g, b },
+            sensitivity: 1.0,
+            behavior,
+        };
+        let button = |label: &str, action| Button {
+            label: label.into(),
+            action,
+        };
+        Self {
+            left: edge(12.0, [0xf5, 0xb8, 0x3d], Behavior::Brightness),
+            right: edge(12.0, [0x4d, 0xa3, 0xff], Behavior::Volume),
+            top: edge(
+                10.0,
+                [0x9b, 0x8c, 0xff],
+                Behavior::Buttons(vec![
+                    button("Screenshot", Action::Screenshot),
+                    button("Play/Pause", Action::PlayPause),
+                    button("Mute", Action::Mute),
+                    button("Mic mute", Action::MicMute),
+                    button("Empty workspace", Action::EmptyWorkspace),
+                ]),
+            ),
+            bottom: edge(
+                10.0,
+                [0x4f, 0xd1, 0x9c],
+                Behavior::Seek {
+                    seconds: default_seek_seconds(),
+                },
+            ),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Edges {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Default, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        struct PartialEdge {
+            enabled: Option<bool>,
+            size_mm: Option<f32>,
+            color: Option<Color>,
+            sensitivity: Option<f32>,
+            behavior: Option<Behavior>,
+        }
+
+        #[derive(Default, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        struct PartialEdges {
+            left: PartialEdge,
+            right: PartialEdge,
+            top: PartialEdge,
+            bottom: PartialEdge,
+        }
+
+        let fill = |partial: PartialEdge, default: Edge| Edge {
+            enabled: partial.enabled.unwrap_or(default.enabled),
+            size_mm: partial.size_mm.unwrap_or(default.size_mm),
+            color: partial.color.unwrap_or(default.color),
+            sensitivity: partial.sensitivity.unwrap_or(default.sensitivity),
+            behavior: partial.behavior.unwrap_or(default.behavior),
+        };
+        let partial = PartialEdges::deserialize(deserializer)?;
+        let default = Edges::default();
+        Ok(Self {
+            left: fill(partial.left, default.left),
+            right: fill(partial.right, default.right),
+            top: fill(partial.top, default.top),
+            bottom: fill(partial.bottom, default.bottom),
+        })
+    }
+}
+
+impl Edges {
+    pub fn get(&self, side: Side) -> &Edge {
+        match side {
+            Side::Left => &self.left,
+            Side::Right => &self.right,
+            Side::Top => &self.top,
+            Side::Bottom => &self.bottom,
+        }
+    }
+}
+
+impl TryFrom<String> for Color {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        text.strip_prefix('#')
+            .filter(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .map(|rgb| {
+                let [_, r, g, b] = rgb.to_be_bytes();
+                Color { r, g, b }
+            })
+            .ok_or_else(|| format!("color {text:?} is not #rrggbb"))
+    }
+}
+
+impl From<Color> for String {
+    fn from(Color { r, g, b }: Color) -> Self {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    }
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.path.display(), self.problem)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+impl Config {
+    pub fn default_path() -> Option<PathBuf> {
+        Some(dirs::config_dir()?.join("rimkey/config.toml"))
+    }
+
+    /// A missing file gives the defaults. The result is valid for `pad`.
+    pub fn load(path: &Path, pad: Pad) -> Result<Self, ConfigError> {
+        let read = || {
+            let config = match fs::read_to_string(path) {
+                Ok(text) => {
+                    toml::from_str(&text).map_err(|e| e.to_string().trim_end().to_owned())?
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
+                Err(e) => return Err(e.to_string()),
+            };
+            config.validate(pad)?;
+            Ok(config)
+        };
+        read().map_err(|problem| ConfigError::new(path, problem))
+    }
+
+    /// Refuses to write a config that `load` would reject.
+    pub fn save(&self, path: &Path, pad: Pad) -> Result<(), ConfigError> {
+        let write = || {
+            self.validate(pad)?;
+            let text = toml::to_string(self).map_err(|e| e.to_string())?;
+            write_atomically(path, &text).map_err(|e| e.to_string())
+        };
+        write().map_err(|problem| ConfigError::new(path, problem))
+    }
+
+    pub fn validate(&self, pad: Pad) -> Result<(), String> {
+        in_range("overlay_delay_ms", self.overlay_delay_ms, OVERLAY_DELAY_MS)?;
+        for (name, edge) in [
+            ("edges.left", &self.edges.left),
+            ("edges.right", &self.edges.right),
+            ("edges.top", &self.edges.top),
+            ("edges.bottom", &self.edges.bottom),
+        ] {
+            in_range(&format!("{name}.size_mm"), edge.size_mm, EDGE_SIZE_MM)?;
+            in_range(
+                &format!("{name}.sensitivity"),
+                edge.sensitivity,
+                SENSITIVITY,
+            )?;
+            match &edge.behavior {
+                Behavior::Volume | Behavior::Brightness => {}
+                Behavior::Seek { seconds } => {
+                    in_range(&format!("{name} seek seconds"), *seconds, SEEK_SECONDS)?;
+                }
+                Behavior::Buttons(buttons) => {
+                    in_range(
+                        &format!("{name} number of buttons"),
+                        buttons.len(),
+                        BUTTON_COUNT,
+                    )?;
+                    for button in buttons {
+                        button
+                            .action
+                            .validate(&format!("{name} button {:?}", button.label))?;
+                    }
+                }
+            }
+        }
+
+        let canvas = Layout::new(&self.edges, pad).canvas();
+        for (edges, size) in [
+            ("left and right", canvas.width()),
+            ("top and bottom", canvas.height()),
+        ] {
+            if size < MIN_CANVAS_MM {
+                return Err(format!(
+                    "the {edges} edges leave {size} mm for the Canvas, which needs at least {MIN_CANVAS_MM} mm"
+                ));
+            }
+        }
+        self.shapes.iter().try_for_each(Shape::validate)
+    }
+}
+
+impl Shape {
+    fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("a shape has an empty name".into());
+        }
+        let name = format!("shape {:?}", self.name);
+        self.action.validate(&name)?;
+        for (i, sample) in self.samples.iter().enumerate() {
+            let name = format!("{name} sample {}", i + 1);
+            if sample.len() > MAX_SAMPLE_POINTS {
+                return Err(format!(
+                    "{name} has {} points, at most {MAX_SAMPLE_POINTS} are allowed",
+                    sample.len()
+                ));
+            }
+            for &coordinate in sample.iter().flatten() {
+                in_range(&format!("{name} coordinate"), coordinate, COORDINATE_MM)?;
+            }
+            if shapes::length(sample) < shapes::MIN_LENGTH_MM {
+                return Err(format!(
+                    "{name} is shorter than {} mm",
+                    shapes::MIN_LENGTH_MM
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Action {
+    fn validate(&self, owner: &str) -> Result<(), String> {
+        match self {
+            Action::Command { command } if command.trim().is_empty() => {
+                Err(format!("{owner} has an empty command"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl ConfigError {
+    fn new(path: &Path, problem: String) -> Self {
+        Self {
+            path: path.into(),
+            problem,
+        }
+    }
+}
+
+fn in_range<T: PartialOrd + fmt::Display>(
+    name: &str,
+    value: T,
+    range: RangeInclusive<T>,
+) -> Result<(), String> {
+    if range.contains(&value) {
+        return Ok(());
+    }
+    let (min, max) = range.into_inner();
+    Err(format!("{name} is {value}, must be from {min} to {max}"))
+}
+
+fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
+    // Renaming over a symlink would replace the link instead of its target.
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let result = File::create(&temp)
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&temp, &path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAD: Pad = Pad {
+        width_mm: 101.0,
+        height_mm: 52.0,
+    };
+
+    /// A directory of its own for each test, removed afterwards.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("rimkey-test-{}-{name}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn file(&self) -> PathBuf {
+            self.0.join("config.toml")
+        }
+
+        fn load(&self, text: &str) -> Result<Config, ConfigError> {
+            fs::write(self.file(), text).unwrap();
+            Config::load(&self.file(), PAD)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn problem_with(change: impl FnOnce(&mut Config)) -> String {
+        let mut config = Config::default();
+        change(&mut config);
+        config.validate(PAD).unwrap_err()
+    }
+
+    #[test]
+    fn defaults_are_the_documented_ones_and_valid() {
+        let config = Config::default();
+        config.validate(PAD).unwrap();
+        assert_eq!(config.trigger_key, TriggerKey::LeftAlt);
+        assert_eq!(config.overlay_delay_ms, 150);
+        assert_eq!(config.edges.left.behavior, Behavior::Brightness);
+        assert_eq!(config.edges.right.behavior, Behavior::Volume);
+        assert_eq!(config.edges.bottom.behavior, Behavior::Seek { seconds: 5 });
+        let Behavior::Buttons(buttons) = &config.edges.top.behavior else {
+            panic!("top edge is not a Button Row");
+        };
+        let actions: Vec<_> = buttons.iter().map(|b| b.action.clone()).collect();
+        assert_eq!(
+            actions,
+            [
+                Action::Screenshot,
+                Action::PlayPause,
+                Action::Mute,
+                Action::MicMute,
+                Action::EmptyWorkspace
+            ]
+        );
+        let shapes: Vec<_> = config.shapes.iter().map(|s| s.action.clone()).collect();
+        assert_eq!(
+            shapes,
+            [Action::Launcher, Action::Screenshot, Action::LockScreen]
+        );
+    }
+
+    #[test]
+    fn missing_file_gives_defaults_and_is_not_created() {
+        let dir = TempDir::new("missing");
+        assert_eq!(Config::load(&dir.file(), PAD).unwrap(), Config::default());
+        assert!(!dir.file().exists());
+    }
+
+    #[test]
+    fn unreadable_file_is_an_error_not_defaults() {
+        let dir = TempDir::new("unreadable");
+        fs::create_dir(dir.file()).unwrap();
+        let error = Config::load(&dir.file(), PAD).unwrap_err();
+        assert!(error.to_string().contains("config.toml"));
+    }
+
+    #[test]
+    fn save_then_load_round_trips_every_kind_of_value() {
+        let dir = TempDir::new("round-trip");
+        let path = dir.0.join("new/folder/config.toml");
+        let mut config = Config {
+            trigger_key: TriggerKey::RightSuper,
+            overlay_delay_ms: 0,
+            ..Config::default()
+        };
+        config.edges.left.enabled = false;
+        config.edges.left.size_mm = 7.3;
+        config.edges.left.color = Color {
+            r: 1,
+            g: 0xab,
+            b: 0xff,
+        };
+        config.edges.right.behavior = Behavior::Seek { seconds: 30 };
+        config.edges.bottom.sensitivity = 0.7;
+        config.edges.bottom.behavior = Behavior::Buttons(vec![Button {
+            label: "Say \"hi\" ✓".into(),
+            action: Action::Command {
+                command: "notify-send 'a\\b' \"c\"\n".into(),
+            },
+        }]);
+        config.shapes[1].enabled = false;
+        config.shapes[2].samples[0][0] = [1.1, 2.2];
+
+        config.save(&path, PAD).unwrap();
+        assert_eq!(Config::load(&path, PAD).unwrap(), config);
+
+        Config::default().save(&path, PAD).unwrap();
+        assert_eq!(Config::load(&path, PAD).unwrap(), Config::default());
+        let files = fs::read_dir(path.parent().unwrap()).unwrap().count();
+        assert_eq!(files, 1, "temporary file left behind");
+    }
+
+    #[test]
+    fn config_file_uses_the_documented_format() {
+        let dir = TempDir::new("format");
+        let config = dir
+            .load(
+                r##"
+                trigger_key = "menu"
+                overlay_delay_ms = 200
+
+                [edges.left]
+                size_mm = 9
+                color = "#A0b1c2"
+                behavior = { buttons = [
+                    { label = "Next", action = "next_track" },
+                    { label = "Term", action = { command = { command = "kitty" } } },
+                ] }
+
+                [edges.top]
+                behavior = "volume"
+
+                [edges.right]
+                behavior = { seek = {} }
+
+                [[shapes]]
+                name = "Flat"
+                action = "mute"
+                samples = [[[0, 0], [10, 0]], [[0, 0], [11.5, 0]], [[0, 0], [12, 0]]]
+                "##,
+            )
+            .unwrap();
+        assert_eq!(config.trigger_key, TriggerKey::Menu);
+        assert_eq!(config.edges.left.size_mm, 9.0);
+        assert_eq!(
+            config.edges.left.color,
+            Color {
+                r: 0xa0,
+                g: 0xb1,
+                b: 0xc2
+            }
+        );
+        let Behavior::Buttons(buttons) = &config.edges.left.behavior else {
+            panic!("left edge is not a Button Row");
+        };
+        assert_eq!(
+            buttons[1].action,
+            Action::Command {
+                command: "kitty".into()
+            }
+        );
+        assert_eq!(config.edges.top.behavior, Behavior::Volume);
+        assert_eq!(config.edges.right.behavior, Behavior::Seek { seconds: 5 });
+        assert_eq!(config.shapes.len(), 1);
+        assert!(config.shapes[0].enabled);
+        assert_eq!(config.shapes[0].samples[1], [[0.0, 0.0], [11.5, 0.0]]);
+    }
+
+    #[test]
+    fn missing_edge_fields_take_the_defaults_of_that_edge() {
+        let dir = TempDir::new("partial");
+        let config = dir
+            .load("[edges.right]\nsize_mm = 8.0\n[edges.bottom]\nenabled = false\n")
+            .unwrap();
+        let mut expected = Config::default();
+        expected.edges.right.size_mm = 8.0;
+        expected.edges.bottom.enabled = false;
+        assert_eq!(config, expected);
+        assert_eq!(dir.load("").unwrap(), Config::default());
+        assert_eq!(dir.load("shapes = []").unwrap().shapes, []);
+    }
+
+    #[test]
+    fn invalid_files_name_the_file_and_problem_and_stay_untouched() {
+        let dir = TempDir::new("invalid");
+        for (text, expected) in [
+            ("trigger_key = ", "line 1"),
+            ("trigger_key = \"caps_lock\"", "caps_lock"),
+            ("overlay_delay = 3", "overlay_delay"),
+            ("overlay_delay_ms = -1", "-1"),
+            ("[edges.left]\nsize_mm = nan", "edges.left.size_mm"),
+            ("[edges.left]\nsensitivty = 2.0", "sensitivty"),
+            ("[edges.middle]\nenabled = true", "middle"),
+            ("[edges.top]\ncolor = \"red\"", "#rrggbb"),
+            ("[edges.top]\ncolor = \"#12345\"", "#rrggbb"),
+            ("[edges.top]\ncolor = \"#+1+2+3\"", "#rrggbb"),
+            ("[edges.top]\ncolor = \"#aé123\"", "#rrggbb"),
+            ("[edges.top]\nbehavior = \"scroll\"", "scroll"),
+            ("[edges.top]\nbehavior = { seek = { secs = 1 } }", "secs"),
+            (
+                "[[shapes]]\nname = \"a\"\naction = \"mute\"\nsamples = [[[0,0],[9,0]]]",
+                "3",
+            ),
+        ] {
+            let error = dir.load(text).unwrap_err().to_string();
+            assert!(error.contains("config.toml"), "{text}: {error}");
+            assert!(error.contains(expected), "{text}: {error}");
+            assert_eq!(fs::read_to_string(dir.file()).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn save_refuses_an_invalid_config_and_keeps_the_old_file() {
+        let dir = TempDir::new("refuse");
+        dir.load("overlay_delay_ms = 7").unwrap();
+        let mut config = Config::default();
+        config.edges.left.size_mm = f32::NAN;
+        config.save(&dir.file(), PAD).unwrap_err();
+        assert_eq!(
+            fs::read_to_string(dir.file()).unwrap(),
+            "overlay_delay_ms = 7"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_writes_through_a_symlink() {
+        let dir = TempDir::new("symlink");
+        let real = dir.0.join("dotfiles.toml");
+        fs::write(&real, "").unwrap();
+        std::os::unix::fs::symlink(&real, dir.file()).unwrap();
+        let config = Config {
+            overlay_delay_ms: 42,
+            ..Config::default()
+        };
+        config.save(&dir.file(), PAD).unwrap();
+        assert!(dir.file().is_symlink());
+        assert_eq!(Config::load(&real, PAD).unwrap(), config);
+    }
+
+    #[test]
+    fn out_of_range_numbers_are_rejected() {
+        for size in [f32::NAN, f32::INFINITY, 0.0, -4.0] {
+            let problem = problem_with(|c| c.edges.top.size_mm = size);
+            assert!(problem.contains("edges.top.size_mm"), "{problem}");
+            let disabled = problem_with(|c| {
+                c.edges.top.enabled = false;
+                c.edges.top.size_mm = size;
+            });
+            assert!(disabled.contains("edges.top.size_mm"), "{disabled}");
+        }
+        for sensitivity in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
+            let problem = problem_with(|c| c.edges.left.sensitivity = sensitivity);
+            assert!(problem.contains("edges.left.sensitivity"), "{problem}");
+        }
+        let problem = problem_with(|c| c.edges.bottom.behavior = Behavior::Seek { seconds: 0 });
+        assert!(problem.contains("edges.bottom"), "{problem}");
+        let problem = problem_with(|c| c.overlay_delay_ms = u32::MAX);
+        assert!(problem.contains("overlay_delay_ms"), "{problem}");
+    }
+
+    #[test]
+    fn enabled_edges_must_leave_a_canvas() {
+        let sides = |c: &mut Config| {
+            c.edges.left.size_mm = 60.0;
+            c.edges.right.size_mm = 60.0;
+        };
+        assert!(problem_with(sides).contains("Canvas"));
+        assert!(problem_with(|c| c.edges.top.size_mm = 41.0).contains("Canvas"));
+
+        let mut config = Config::default();
+        sides(&mut config);
+        config.edges.right.enabled = false;
+        config.validate(PAD).unwrap();
+    }
+
+    #[test]
+    fn button_rows_need_buttons_and_commands_need_text() {
+        let problem = problem_with(|c| c.edges.top.behavior = Behavior::Buttons(vec![]));
+        assert!(problem.contains("edges.top"), "{problem}");
+        let blank = Action::Command {
+            command: "  ".into(),
+        };
+        let button = Button {
+            label: "x".into(),
+            action: blank.clone(),
+        };
+        let problem = problem_with(|c| c.edges.top.behavior = Behavior::Buttons(vec![button]));
+        assert!(problem.contains("command"), "{problem}");
+        let problem = problem_with(|c| c.shapes[0].action = blank);
+        assert!(problem.contains("command"), "{problem}");
+    }
+
+    #[test]
+    fn unusable_samples_are_rejected() {
+        let zigzag = |n: usize| (0..n).map(|i| [(i % 2) as f32, 0.0]).collect::<Vec<_>>();
+        let mut config = Config::default();
+        config.shapes[0].samples[1] = zigzag(1000);
+        config.validate(PAD).unwrap();
+        for samples in [
+            zigzag(1001),
+            vec![],
+            vec![[5.0, 5.0]; 40],
+            vec![[0.0, 0.0], [f32::NAN, 9.0]],
+            vec![[0.0, 0.0], [f32::INFINITY, 9.0]],
+            vec![[0.0, 0.0], [f32::MAX, 9.0]],
+        ] {
+            let problem = problem_with(|c| c.shapes[0].samples[1] = samples);
+            assert!(problem.contains("Circle"), "{problem}");
+        }
+        assert!(problem_with(|c| c.shapes[0].name = " ".into()).contains("name"));
+    }
+}
