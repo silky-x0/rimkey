@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::io;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -30,6 +31,8 @@ const CHECK_TRIGGER_MS: u32 = 250;
 const END_GRAB: usize = 2;
 /// Tap clicks and the wheel's run-out come after the finger has lifted.
 const END_GRAB_MS: u32 = 2000;
+/// The pointer runs a few frames behind the finger.
+const LAST_MOVES: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Message {
@@ -61,6 +64,8 @@ struct State {
     hidden_buttons: u32,
     /// Windows names the device just before it calls the hook for a button or the wheel.
     button_from_pad: bool,
+    /// When the last finger lifted.
+    lifted: Option<Instant>,
     /// It names the device of a movement only after the hook.
     last_move_hidden: bool,
 }
@@ -174,6 +179,7 @@ fn open(read_keys: bool, sink: Box<dyn FnMut(Message)>) -> windows::core::Result
             mouse_hook: None,
             hidden_buttons: 0,
             button_from_pad: false,
+            lifted: None,
             last_move_hidden: false,
         };
         state.report_pad();
@@ -352,6 +358,9 @@ impl State {
         let had_finger = touchpad.any_finger();
         let touches = touchpad.read(report);
         let landed = !had_finger && touchpad.any_finger();
+        if had_finger && !touchpad.any_finger() {
+            self.lifted = Some(Instant::now());
+        }
         if landed && !self.grabbed {
             self.remove_mouse_hook();
         }
@@ -427,7 +436,8 @@ impl State {
         let button = match message {
             WM_MOUSEMOVE => {
                 let finger = self.touchpad.as_ref().is_some_and(Touchpad::any_finger);
-                self.last_move_hidden = self.grabbed && finger;
+                self.last_move_hidden =
+                    finger || self.lifted.is_some_and(|at| at.elapsed() < LAST_MOVES);
                 return self.last_move_hidden;
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => return self.button_from_pad,

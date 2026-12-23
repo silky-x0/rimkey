@@ -34,7 +34,7 @@ Name: "{autoprograms}\Rimkey"; Filename: "{app}\rimkey.exe"
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Rimkey"; ValueData: """{app}\rimkey.exe"" daemon"; Tasks: startup
 
 [Run]
-Filename: "{app}\rimkey.exe"; Description: "Start Rimkey"; Flags: nowait postinstall
+Filename: "{app}\rimkey.exe"; Description: "Start Rimkey"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\rimkey.exe"; Parameters: "daemon"; Flags: nowait; Check: WizardSilent
 
 [Code]
