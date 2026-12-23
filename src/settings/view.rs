@@ -27,8 +27,7 @@ use crate::config::{
 use crate::engine::View;
 use crate::geometry::{self, Layout, Side, Zone};
 use crate::pad_view::{
-    self, ACCENT, ERROR, HAIRLINE, INK, MONO, PadView, SANS, SECONDARY, draw_stroke, finish, mix,
-    rgb,
+    self, ACCENT, ERROR, HAIRLINE, INK, MONO, PadView, SANS, SECONDARY, draw_stroke, mix, rgb,
 };
 
 const WINDOW: Color = Color::from_rgb8(0x14, 0x14, 0x15);
@@ -905,7 +904,7 @@ impl canvas::Program<Message> for Drawing<'_> {
             })
             .collect();
         draw_stroke(&mut frame, &points, 3.0, self.color);
-        finish(frame)
+        vec![frame.into_geometry()]
     }
 }
 
@@ -967,7 +966,7 @@ impl canvas::Program<Message> for Glyph {
                 frame.fill(&Path::circle(Point::new(14.0, 30.0), 14.0), INK);
             }
         }
-        finish(frame)
+        vec![frame.into_geometry()]
     }
 }
 

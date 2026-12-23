@@ -19,3 +19,5 @@ winit-core = "=0.31.0-beta.2"
 # softbuffer 0.4.8 commits opaque Wayland buffers. This copy uses Argb8888 so the Overlay can be transparent.
 [patch.crates-io]
 softbuffer = { path = "vendor/softbuffer" }
+# iced_tiny_skia 0.14.1 repaints too little around lines and aligned text. See `visible_bounds` in this copy.
+iced_tiny_skia = { path = "vendor/iced_tiny_skia" }

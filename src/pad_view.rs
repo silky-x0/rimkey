@@ -1,6 +1,5 @@
 //! Draws the touchpad with its Zones. The Overlay and settings show the same picture.
 
-use iced::advanced::graphics::cache::{Cached as _, Group};
 use iced::advanced::graphics::text::Paragraph;
 use iced::advanced::text::{self, Paragraph as _};
 use iced::alignment::Vertical;
@@ -252,7 +251,7 @@ impl<Message> canvas::Program<Message> for PadView<'_, Message> {
                 frame.fill(&Path::circle(at, 9.0), ACCENT);
             }
         }
-        finish(frame)
+        vec![frame.into_geometry()]
     }
 }
 
@@ -544,12 +543,11 @@ fn draw_cue(frame: &mut Frame, side: Side, cell: Rectangle, fill: Color, color: 
 }
 
 fn beside_cue(side: Side, cell: Rectangle) -> Rectangle {
-    let away = match side {
-        Side::Left => 2.0,
-        Side::Right => -2.0,
-        Side::Top | Side::Bottom => 0.0,
-    };
-    cell.shrink(4.0) + Vector::new(away, 0.0)
+    match side {
+        Side::Left => cell.shrink(4.0) + Vector::new(2.0, 0.0),
+        Side::Right => cell.shrink(4.0) - Vector::new(2.0, 0.0),
+        Side::Top | Side::Bottom => cell.shrink([4.0, 8.0]),
+    }
 }
 
 fn beside_ruler(side: Side, cell: Rectangle) -> Rectangle {
@@ -566,13 +564,6 @@ fn beside_ruler(side: Side, cell: Rectangle) -> Rectangle {
         _ => area.height -= taken,
     }
     area
-}
-
-/// Live geometry repaints the bounds of its paths without the line width, which
-/// leaves half a line behind. Cached geometry repaints the whole canvas.
-pub fn finish(frame: Frame) -> Vec<Geometry> {
-    let cache = frame.into_geometry().cache(Group::unique(), None);
-    vec![<Geometry>::load(&cache)]
 }
 
 pub fn draw_stroke(frame: &mut Frame, points: &[Point], width: f32, color: Color) {
