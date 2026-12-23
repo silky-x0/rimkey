@@ -1,6 +1,8 @@
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::OnceLock;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -23,6 +25,7 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const SETTINGS: usize = 1;
 const START_AT_LOGIN: usize = 2;
 const QUIT: usize = 3;
+const START_TIME: Duration = Duration::from_secs(2);
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("Rimkey");
 
@@ -201,6 +204,11 @@ fn start(subcommand: &str) -> Result<(), String> {
 pub fn open_from_shell() -> Result<(), String> {
     if !daemon_running() {
         start("daemon")?;
+        // The settings window says whether Rimkey is running.
+        let deadline = Instant::now() + START_TIME;
+        while !daemon_running() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
     }
     open_settings();
     Ok(())
