@@ -1,6 +1,7 @@
 use std::process::ExitCode;
 
 use rimkey::daemon::{self, Options};
+use rimkey::settings;
 
 const USAGE: &str = "usage: rimkey daemon [--dry-run] [--touchpad PATH] [--keyboard PATH]
        rimkey settings";
@@ -12,7 +13,9 @@ fn main() -> ExitCode {
             Some(options) => daemon::run(options),
             None => return usage(),
         },
-        Some("settings") => Err("rimkey settings: not built yet".into()),
+        Some("settings") => {
+            settings::run().map_err(|problem| format!("rimkey settings: {problem}"))
+        }
         _ => return usage(),
     };
     match result {
