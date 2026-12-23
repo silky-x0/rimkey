@@ -1,22 +1,25 @@
 use std::io;
 use std::os::fd::AsRawFd;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use evdev::raw_stream::RawDevice;
 use evdev::{AbsoluteAxisCode as Abs, EventType, KeyCode, PropType, SynchronizationCode};
 
-use super::{Timed, read_events, retry};
+use super::{Timed, poll, read_events, retry};
 use crate::engine::{Input, Phase};
 use crate::geometry::{Pad, Point};
 
 const TOOL_PALM: i32 = 2;
+/// BTN_LEFT to BTN_TASK.
+const PAD_BUTTONS: std::ops::RangeInclusive<u16> = 0x110..=0x117;
 /// What libinput assumes when a touchpad does not report its resolution.
 const FALLBACK_SIZE_MM: [f32; 2] = [69.0, 50.0];
 
 pub struct Touchpad {
     pub device: RawDevice,
     contacts: Contacts,
-    grab_wanted: bool,
+    held_buttons: Vec<u16>,
+    reported_held: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -85,7 +88,8 @@ impl Touchpad {
         Ok(Some(Self {
             device,
             contacts,
-            grab_wanted: false,
+            held_buttons: Vec::new(),
+            reported_held: false,
         }))
     }
 
@@ -102,21 +106,37 @@ impl Touchpad {
             let now = SystemTime::now();
             return Ok(self.resync()?.into_iter().map(|t| (now, t)).collect());
         };
-        let mut touches = Vec::new();
+        let mut inputs = Vec::new();
         for event in events {
             match event.event_type() {
                 EventType::ABSOLUTE => self.contacts.change(Abs(event.code()), event.value()),
                 EventType::SYNCHRONIZATION if event.code() == SynchronizationCode::SYN_REPORT.0 => {
-                    let frame = self.contacts.frame(Phase::Up).into_iter();
-                    touches.extend(frame.map(|touch| (event.timestamp(), touch)));
+                    let frame = self.frame(Phase::Up).into_iter();
+                    inputs.extend(frame.map(|input| (event.timestamp(), input)));
+                }
+                EventType::KEY if PAD_BUTTONS.contains(&event.code()) => {
+                    self.held_buttons.retain(|&button| button != event.code());
+                    if event.value() != 0 {
+                        self.held_buttons.push(event.code());
+                    }
                 }
                 _ => {}
             }
         }
-        Ok(touches)
+        Ok(inputs)
     }
 
-    /// Reads the fingers that are down now. One that lifted unseen is cancelled.
+    fn frame(&mut self, gone: Phase) -> Vec<Input> {
+        let mut inputs = self.contacts.frame(gone);
+        let held = !self.held_buttons.is_empty();
+        if self.reported_held != held {
+            self.reported_held = held;
+            inputs.push(Input::PadButtons { held });
+        }
+        inputs
+    }
+
+    /// Reads the fingers and buttons that are down now. A finger that lifted unseen is cancelled.
     pub fn resync(&mut self) -> io::Result<Vec<Input>> {
         let slot = retry(|| self.device.get_abs_state())?[usize::from(Abs::ABS_MT_SLOT.0)].value;
         for axis in [
@@ -131,46 +151,38 @@ impl Touchpad {
             }
         }
         self.contacts.change(Abs::ABS_MT_SLOT, slot);
-        Ok(self.contacts.frame(Phase::Cancel))
-    }
-
-    /// The touches to report when the touchpad is lost.
-    pub fn cancel_all(mut self) -> Vec<Input> {
-        for slot in &mut self.contacts.slots {
-            slot.tracking_id = -1;
-        }
-        self.contacts.frame(Phase::Cancel)
-    }
-
-    pub fn want_grab(&mut self, wanted: bool) -> io::Result<()> {
-        self.grab_wanted = wanted;
-        self.settle_grab()
+        self.held_buttons = retry(|| self.device.get_key_state())?
+            .iter()
+            .map(|key| key.0)
+            .filter(|key| PAD_BUTTONS.contains(key))
+            .collect();
+        Ok(self.frame(Phase::Cancel))
     }
 
     pub fn is_grabbed(&self) -> bool {
         self.device.is_grabbed()
     }
 
-    /// Call after every read. The compositor must see each finger both land and lift, so the grab
-    /// only changes while no finger is down.
-    pub fn settle_grab(&mut self) -> io::Result<()> {
-        if self.grab_wanted == self.is_grabbed() || self.contacts.any_finger() {
-            return Ok(());
+    /// `false` if the touchpad is in use. The compositor must see every finger and button both go
+    /// down and up, so the grab only changes while none is down.
+    pub fn set_grab(&mut self, wanted: bool) -> io::Result<bool> {
+        if self.is_grabbed() == wanted {
+            return Ok(true);
         }
-        if !self.grab_wanted {
-            return retry(|| self.device.ungrab());
+        if self.contacts.any_finger() || !self.held_buttons.is_empty() {
+            return Ok(false);
+        }
+        if !wanted {
+            retry(|| self.device.ungrab())?;
+            return Ok(true);
         }
         retry(|| self.device.grab())?;
-        // A finger may have landed since the last read. Its lift settles the grab again.
-        let known = self.contacts.slots.iter().map(|slot| slot.tracking_id);
-        if !self
-            .read_slots(Abs::ABS_MT_TRACKING_ID)?
-            .into_iter()
-            .eq(known)
-        {
+        // Whatever happened since the last read also went to the compositor.
+        let nothing_unread = poll(&[self.device.as_raw_fd()], Some(Instant::now()))?.is_empty();
+        if !nothing_unread {
             retry(|| self.device.ungrab())?;
         }
-        Ok(())
+        Ok(nothing_unread)
     }
 
     fn read_slots(&self, axis: Abs) -> io::Result<Vec<i32>> {
