@@ -19,6 +19,8 @@ pub enum Phase {
     Move,
     /// `at` is the last known position.
     Up,
+    /// The finger is gone without a deliberate lift: a palm, or the touchpad was lost.
+    Cancel,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -132,6 +134,7 @@ impl Engine {
                 Phase::Down => self.touch_down(id, at, &mut out),
                 Phase::Move => self.touch_move(id, at, &mut out),
                 Phase::Up => self.touch_up(id, at, &mut out),
+                Phase::Cancel => drop(self.touch_cancel(id)),
             },
             Input::Tick => {}
         }
@@ -272,14 +275,16 @@ impl Engine {
         });
     }
 
-    fn touch_up(&mut self, id: i32, at: Point, out: &mut Vec<Output>) {
-        self.touch_move(id, at, out);
+    fn touch_cancel(&mut self, id: i32) -> Option<ActiveTouch> {
         self.fingers.retain(|&finger| finger != id);
-        let Some(touch) = self
-            .zone_mode
+        self.zone_mode
             .as_mut()
             .and_then(|zone_mode| zone_mode.touch.take_if(|touch| touch.id == id))
-        else {
+    }
+
+    fn touch_up(&mut self, id: i32, at: Point, out: &mut Vec<Output>) {
+        self.touch_move(id, at, out);
+        let Some(touch) = self.touch_cancel(id) else {
             return;
         };
         match touch.zone {
@@ -460,6 +465,18 @@ mod tests {
         assert_eq!(rig.at_ms(151).send(Input::Tick), []);
         assert_eq!(rig.down(1, CANVAS), [MaskKey]);
         assert_eq!(rig.up(1, CANVAS), []);
+        assert_eq!(rig.send(Input::TriggerUp), [HideOverlay, Release]);
+    }
+
+    #[test]
+    fn a_cancelled_touch_runs_nothing_and_no_longer_holds_the_touchpad() {
+        let mut rig = Rig::in_zone_mode(|_| {});
+        for at in [PLAY, CANVAS] {
+            assert_eq!(rig.down(1, at), []);
+            assert_eq!(rig.slide(1, [at[0] + 8.0, at[1]]), []);
+            assert_eq!(rig.touch(1, Phase::Cancel, at), []);
+            assert_eq!(rig.engine.view(), View::default());
+        }
         assert_eq!(rig.send(Input::TriggerUp), [HideOverlay, Release]);
     }
 

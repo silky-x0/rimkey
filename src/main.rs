@@ -1,14 +1,43 @@
 use std::process::ExitCode;
 
+use rimkey::daemon::{self, Options};
+
+const USAGE: &str = "usage: rimkey daemon [--dry-run] [--touchpad PATH] [--keyboard PATH]
+       rimkey settings";
+
 fn main() -> ExitCode {
-    match std::env::args().nth(1).as_deref() {
-        Some(command @ ("daemon" | "settings")) => {
-            eprintln!("rimkey {command}: not built yet");
+    let mut args = std::env::args().skip(1);
+    let result = match args.next().as_deref() {
+        Some("daemon") => match daemon_options(args) {
+            Some(options) => daemon::run(options),
+            None => return usage(),
+        },
+        Some("settings") => Err("rimkey settings: not built yet".into()),
+        _ => return usage(),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(problem) => {
+            eprintln!("{problem}");
             ExitCode::FAILURE
         }
-        _ => {
-            eprintln!("usage: rimkey daemon | settings");
-            ExitCode::from(2)
+    }
+}
+
+fn daemon_options(mut args: impl Iterator<Item = String>) -> Option<Options> {
+    let mut options = Options::default();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--dry-run" => options.dry_run = true,
+            "--touchpad" => options.only.touchpad = Some(args.next()?.into()),
+            "--keyboard" => options.only.keyboard = Some(args.next()?.into()),
+            _ => return None,
         }
     }
+    Some(options)
+}
+
+fn usage() -> ExitCode {
+    eprintln!("{USAGE}");
+    ExitCode::from(2)
 }
