@@ -250,6 +250,15 @@ impl PartialEdge {
 }
 
 impl Edges {
+    pub fn get_mut(&mut self, side: Side) -> &mut Edge {
+        match side {
+            Side::Left => &mut self.left,
+            Side::Right => &mut self.right,
+            Side::Top => &mut self.top,
+            Side::Bottom => &mut self.bottom,
+        }
+    }
+
     pub fn get(&self, side: Side) -> &Edge {
         match side {
             Side::Left => &self.left,

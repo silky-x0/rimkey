@@ -209,15 +209,14 @@ impl State {
                 .height(Length::Fill)
                 .into();
             }
-            let has_shapes = config.shapes.iter().any(|shape| shape.enabled);
             return canvas(PadView {
                 config,
                 layout: layout.clone(),
                 view: self.view.clone(),
                 status: self.status.as_ref(),
                 failure: self.failure.as_deref(),
-                hint: if has_shapes { "Draw a shape" } else { "" },
-                on_zone: None,
+                hint: "No shapes yet",
+                selected: None,
                 ghost: false,
             })
             .width(Length::Fill)
@@ -377,6 +376,40 @@ mod tests {
         assert_eq!(state.touched.touch, touch);
         state.finish(Waited::Rest(5));
         assert!(matches!(state.surface(), Some(Surface::Pad(_))));
+    }
+
+    #[test]
+    fn the_users_shapes_are_in_the_canvas_at_rest() {
+        let size = Size::new(480.0, 240.0);
+        let scale = size.width / PAD.width_mm;
+        for (count, in_first_row) in [(0, 0), (1, 1), (3, 3), (20, 8)] {
+            let mut config = Config::default();
+            let shapes = config.shapes.iter().cycle().take(count).cloned();
+            config.shapes = shapes.collect();
+            let layout = Layout::new(&config.edges, PAD);
+            let canvas = layout.canvas();
+            let show = Event::Show {
+                config,
+                layout,
+                compact: false,
+            };
+            let picture = Screen::new(size).draw(state([show]).view::<()>());
+            picture.save(&format!("overlay-{count}-shapes"));
+            let rows = if count == 20 { 3.0 } else { 1.0 };
+            let has_ink = |x: &i32| {
+                let column = Rectangle {
+                    x: *x as f32,
+                    y: canvas.min[1] * scale,
+                    width: 1.0,
+                    height: canvas.height() * scale / rows,
+                };
+                let is_white = |[r, g, b]: [u8; 3]| r.min(g).min(b) > 0xd0;
+                picture.find(column, is_white).is_some()
+            };
+            let columns = (canvas.min[0] * scale) as i32..(canvas.max[0] * scale) as i32;
+            let starts = columns.filter(|x| has_ink(x) && !has_ink(&(x - 1)));
+            assert_eq!(starts.count(), in_first_row, "{count} shapes");
+        }
     }
 
     #[test]

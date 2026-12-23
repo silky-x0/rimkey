@@ -9,7 +9,7 @@ use iced::{
     Border, Color, Element, Event, Length, Rectangle, Renderer, Size, Task, Theme, Vector, border,
 };
 
-use crate::pad_view::INK;
+use crate::pad_view::WHITE;
 
 const RING_GAP: f32 = 3.0;
 const SCROLL_MARGIN: f32 = 24.0;
@@ -17,36 +17,25 @@ const SCROLL_MARGIN: f32 = 24.0;
 type OnKey<'a, Message> = Box<dyn Fn(Named) -> Option<Message> + 'a>;
 
 struct Focus<'a, Message> {
-    id: Option<Id>,
+    id: Id,
     content: Element<'a, Message>,
     on_key: OnKey<'a, Message>,
 }
 
-#[derive(Default)]
 struct State {
+    id: Id,
     focused: bool,
 }
 
-/// Tab reaches `content`, and `on_key` gets the keys pressed while it has the focus.
+/// Tab reaches `content`, and `on_key` gets the keys pressed while it has the focus. No two
+/// controls share an `id`, so that the focus can come back to the same one.
 pub fn focus<'a, Message: 'a>(
-    content: impl Into<Element<'a, Message>>,
-    on_key: impl Fn(Named) -> Option<Message> + 'a,
-) -> Element<'a, Message> {
-    Element::new(Focus {
-        id: None,
-        content: content.into(),
-        on_key: Box::new(on_key),
-    })
-}
-
-/// `focus` that `operation::focus` finds by `id`.
-pub fn focus_as<'a, Message: 'a>(
     id: impl Into<Id>,
     content: impl Into<Element<'a, Message>>,
     on_key: impl Fn(Named) -> Option<Message> + 'a,
 ) -> Element<'a, Message> {
     Element::new(Focus {
-        id: Some(id.into()),
+        id: id.into(),
         content: content.into(),
         on_key: Box::new(on_key),
     })
@@ -72,7 +61,10 @@ impl<Message> Widget<Message, Theme, Renderer> for Focus<'_, Message> {
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(State::default())
+        tree::State::new(State {
+            id: self.id.clone(),
+            focused: false,
+        })
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -80,6 +72,10 @@ impl<Message> Widget<Message, Theme, Renderer> for Focus<'_, Message> {
     }
 
     fn diff(&self, tree: &mut Tree) {
+        // iced keeps the state by position, where another control can be by now.
+        if tree.state.downcast_ref::<State>().id != self.id {
+            tree.state = self.state();
+        }
         tree.diff_children(std::slice::from_ref(&self.content));
     }
 
@@ -106,7 +102,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Focus<'_, Message> {
         operation: &mut dyn Operation,
     ) {
         let state = tree.state.downcast_mut::<State>();
-        operation.focusable(self.id.as_ref(), layout.bounds(), state);
+        operation.focusable(Some(&self.id), layout.bounds(), state);
         let content = self.content.as_widget_mut();
         operation.traverse(&mut |operation| {
             let layout = layout.children().next().unwrap();
@@ -180,7 +176,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Focus<'_, Message> {
             let ring = renderer::Quad {
                 bounds: layout.bounds().expand(RING_GAP),
                 border: Border {
-                    color: INK,
+                    color: WHITE,
                     width: 2.0,
                     radius: border::radius(6.0 + RING_GAP),
                 },
@@ -225,6 +221,29 @@ impl<Message> Widget<Message, Theme, Renderer> for Focus<'_, Message> {
     }
 }
 
+/// The widget with the focus.
+pub fn focused() -> Task<Option<Id>> {
+    iced::advanced::widget::operate(Focused(None))
+}
+
+struct Focused(Option<Id>);
+
+impl Operation<Option<Id>> for Focused {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Option<Id>>)) {
+        operate(self);
+    }
+
+    fn focusable(&mut self, id: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+        if state.is_focused() {
+            self.0 = id.cloned();
+        }
+    }
+
+    fn finish(&self) -> Outcome<Option<Id>> {
+        Outcome::Some(self.0.clone())
+    }
+}
+
 /// Where to scroll so that the focused widget is in view.
 pub fn hidden_focus() -> Task<Option<(Id, f32)>> {
     iced::advanced::widget::operate(HiddenFocus::default())
@@ -242,6 +261,8 @@ pub fn scroll_to<Message: Send + 'static>((id, y): (Id, f32)) -> Task<Message> {
 
 #[derive(Default)]
 struct HiddenFocus {
+    /// The area that the next `traverse` goes into.
+    next: Option<Scrolled>,
     scrollable: Option<Scrolled>,
     found: Option<(Id, f32)>,
 }
@@ -249,27 +270,30 @@ struct HiddenFocus {
 struct Scrolled {
     id: Id,
     window: Rectangle,
-    content: Rectangle,
     offset: f32,
 }
 
 impl Operation<Option<(Id, f32)>> for HiddenFocus {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Option<(Id, f32)>>)) {
+        let Some(inner) = self.next.take() else {
+            return operate(self);
+        };
+        let outer = self.scrollable.replace(inner);
         operate(self);
+        self.scrollable = outer;
     }
 
     fn scrollable(
         &mut self,
         id: Option<&Id>,
         window: Rectangle,
-        content: Rectangle,
+        _: Rectangle,
         translation: Vector,
         _: &mut dyn Scrollable,
     ) {
-        self.scrollable = id.map(|id| Scrolled {
+        self.next = id.map(|id| Scrolled {
             id: id.clone(),
             window,
-            content,
             offset: translation.y,
         });
     }
@@ -277,7 +301,6 @@ impl Operation<Option<(Id, f32)>> for HiddenFocus {
     fn focusable(&mut self, _: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
         if let Some(scrolled) = &self.scrollable
             && state.is_focused()
-            && scrolled.content.contains(bounds.center())
             && let Some(y) = offset_to_show(bounds, scrolled.window, scrolled.offset)
         {
             self.found = Some((scrolled.id.clone(), y));
@@ -291,8 +314,9 @@ impl Operation<Option<(Id, f32)>> for HiddenFocus {
 
 /// `widget` is where it would be without scrolling.
 fn offset_to_show(widget: Rectangle, window: Rectangle, offset: f32) -> Option<f32> {
-    let top = widget.y - window.y - SCROLL_MARGIN;
-    let bottom = widget.y + widget.height - window.y - window.height + SCROLL_MARGIN;
+    let margin = ((window.height - widget.height) / 2.0).clamp(0.0, SCROLL_MARGIN);
+    let top = widget.y - window.y - margin;
+    let bottom = widget.y + widget.height - window.y - window.height + margin;
     if offset > top {
         Some(top.max(0.0))
     } else if offset < bottom {
@@ -320,5 +344,6 @@ mod tests {
         assert_eq!(offset_to_show(at(300.0, 30.0), window, 104.0), None);
         assert_eq!(offset_to_show(at(100.0, 30.0), window, 104.0), Some(26.0));
         assert_eq!(offset_to_show(at(55.0, 30.0), window, 10.0), Some(0.0));
+        assert_eq!(offset_to_show(at(300.0, 180.0), window, 0.0), Some(240.0));
     }
 }

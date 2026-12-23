@@ -1,0 +1,1106 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use iced::advanced::widget::Operation;
+use iced::advanced::widget::operation::{Focusable, Scrollable, TextInput};
+use iced::keyboard::{Location, Modifiers, key};
+use iced::{Point, Rectangle, Vector, mouse};
+
+use super::*;
+use crate::config::{Action, Behavior, Button, TriggerKey};
+use crate::geometry::{Pad, Side};
+use crate::headless::{Picture, RIGHT_TO_LEFT, Screen, is_ink};
+use crate::pad_view::{
+    ERROR, FLAT, INK, KEY, MONO, RAISED, REST, SANS, SECONDARY, TRACK, WHITE, shorten, text_width,
+};
+use state::{BehaviorKind, Question, SAMPLES, Take};
+
+const PAD: Pad = Pad {
+    width_mm: 101.0,
+    height_mm: 52.0,
+};
+const SMALLEST: Size = Size::new(800.0, 600.0);
+const USUAL: Size = Size::new(960.0, 720.0);
+const LARGE: Size = Size::new(1600.0, 1000.0);
+
+type End = fn(&mut Rig);
+type ActionOf = fn(&Rig) -> Action;
+
+/// The window over a config file of its own, removed afterwards.
+struct Rig {
+    app: App,
+    screen: Screen,
+    folder: PathBuf,
+}
+
+fn screen(size: Size) -> Screen {
+    let mut screen = Screen::new(size);
+    screen.background = view::DECK;
+    screen
+}
+
+impl Rig {
+    fn new(name: &str) -> Self {
+        Self::with_file(name, None, Ok(PAD))
+    }
+
+    fn with_file(name: &str, text: Option<&str>, pad: Result<Pad, String>) -> Self {
+        let id = std::process::id();
+        let folder = std::env::temp_dir().join(format!("rimkey-window-{id}-{name}"));
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("config.toml");
+        if let Some(text) = text {
+            fs::write(&path, text).unwrap();
+        }
+        let app = App {
+            settings: Settings::new(path, pad),
+            record: || Err("no touchpad in tests".into()),
+            recorder: None,
+            asked_from: None,
+        };
+        Self {
+            app,
+            screen: screen(USUAL),
+            folder,
+        }
+    }
+
+    fn send(&mut self, message: Message) -> &mut Settings {
+        let task = self.app.update(message);
+        let app = &self.app;
+        for message in self.screen.run(|| app.view(), task) {
+            self.send(message);
+        }
+        &mut self.app.settings
+    }
+
+    fn event(&mut self, event: &Event) {
+        self.event_at(event, None);
+    }
+
+    fn event_at(&mut self, event: &Event, pointer: Option<Point>) {
+        let (messages, status) = self.screen.event(self.app.view(), event, pointer);
+        for message in messages.into_iter().chain(shortcut(event, status)) {
+            self.send(message);
+        }
+    }
+
+    fn key(&mut self, named: Named) {
+        self.event(&pressed(Key::Named(named)));
+    }
+
+    fn mouse(&mut self, event: mouse::Event, at: Point) {
+        self.event_at(&Event::Mouse(event), Some(at));
+    }
+
+    fn click(&mut self, at: Point) {
+        self.mouse(mouse::Event::ButtonPressed(mouse::Button::Left), at);
+        self.mouse(mouse::Event::ButtonReleased(mouse::Button::Left), at);
+    }
+
+    fn draw(&mut self) -> Picture {
+        self.screen.draw(self.app.view())
+    }
+
+    fn save(&mut self, name: &str) {
+        if std::env::var_os("RIMKEY_PICTURES").is_some() {
+            self.draw().save(name);
+        }
+    }
+
+    fn resize(&mut self, size: Size) {
+        self.screen = screen(size);
+    }
+
+    /// Everything the window shows, as it is laid out.
+    fn look(&mut self) -> Contents {
+        let found = Arc::new(Mutex::new(Contents::default()));
+        let look = Look {
+            contents: found.clone(),
+            next: None,
+            visible: Rectangle::INFINITE,
+            moved: Vector::ZERO,
+        };
+        let app = &self.app;
+        self.screen.operate(|| app.view(), Box::new(look));
+        let mut contents = found.lock().unwrap();
+        std::mem::take(&mut *contents)
+    }
+
+    /// Clicks the control with this id.
+    fn press(&mut self, id: &str) {
+        let look = self.look();
+        let controls = look.controls.iter();
+        let found = controls.filter(|control| control.id == Id::from(id.to_owned()));
+        let found: Vec<_> = found.map(|control| control.bounds.center()).collect();
+        assert_eq!(found.len(), 1, "{id}: {:?}", look.controls);
+        self.click(found[0]);
+    }
+
+    fn focused(&mut self) -> Option<Id> {
+        let controls = self.look().controls;
+        let mut focused = controls.into_iter().filter(|c| c.is_focused);
+        let first = focused.next().map(|control| control.id);
+        assert!(focused.next().is_none(), "two controls have the focus");
+        first
+    }
+
+    fn focus(&mut self, id: Id) {
+        let app = &self.app;
+        let task = operation::focus::<Message>(id);
+        self.screen.run(|| app.view(), task);
+    }
+
+    fn select(&mut self, selection: Selection) -> &mut Settings {
+        self.send(Message::Select(selection))
+    }
+}
+
+#[derive(Debug)]
+struct Control {
+    id: Id,
+    bounds: Rectangle,
+    is_focused: bool,
+}
+
+#[derive(Default)]
+struct Contents {
+    /// With what is visible of each.
+    texts: Vec<(String, Rectangle, Rectangle)>,
+    controls: Vec<Control>,
+}
+
+impl Contents {
+    fn has(&self, text: &str) -> bool {
+        self.texts.iter().any(|(found, ..)| found.contains(text))
+    }
+
+    fn has_control(&self, id: &str) -> bool {
+        let id = Id::from(id.to_owned());
+        self.controls.iter().any(|control| control.id == id)
+    }
+}
+
+struct Look {
+    contents: Arc<Mutex<Contents>>,
+    /// The scrolled area that the next `traverse` goes into.
+    next: Option<(Rectangle, Vector)>,
+    visible: Rectangle,
+    moved: Vector,
+}
+
+impl Operation for Look {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        let before = (self.visible, self.moved);
+        if let Some((window, moved)) = self.next.take() {
+            (self.visible, self.moved) = (window, moved);
+        }
+        operate(self);
+        (self.visible, self.moved) = before;
+    }
+
+    fn scrollable(
+        &mut self,
+        _: Option<&Id>,
+        bounds: Rectangle,
+        _: Rectangle,
+        translation: Vector,
+        _: &mut dyn Scrollable,
+    ) {
+        self.next = Some((bounds, translation));
+    }
+
+    fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
+        let control = Control {
+            id: id.expect("every control has an id").clone(),
+            bounds: bounds - self.moved,
+            is_focused: state.is_focused(),
+        };
+        self.contents.lock().unwrap().controls.push(control);
+    }
+
+    fn text_input(&mut self, _: Option<&Id>, _: Rectangle, _: &mut dyn TextInput) {}
+
+    fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
+        let bounds = bounds - self.moved;
+        let visible = bounds.intersection(&self.visible).unwrap_or_default();
+        let text = (text.to_owned(), bounds, visible);
+        self.contents.lock().unwrap().texts.push(text);
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.folder);
+    }
+}
+
+fn pressed(key: Key) -> Event {
+    Event::Keyboard(keyboard::Event::KeyPressed {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+        location: Location::Standard,
+        modifiers: Modifiers::empty(),
+        text: None,
+        repeat: false,
+    })
+}
+
+fn command(text: &str) -> Action {
+    Action::Command {
+        command: text.into(),
+    }
+}
+
+#[test]
+fn losing_the_focus_ends_a_recording_and_frees_the_touchpad() {
+    // Its only other owner is the recorder that the window holds.
+    thread_local! {
+        static TOUCHPAD: Arc<()> = Arc::new(());
+    }
+    let is_held = || TOUCHPAD.with(|touchpad| Arc::strong_count(touchpad) > 1);
+    let mut rig = Rig::new("focus-loss");
+    rig.app.record = || {
+        let (events, receiver) = mpsc::unbounded();
+        let hold = (TOUCHPAD.with(Arc::clone), events);
+        Ok((Box::new(hold), receiver))
+    };
+    let ends: [(&str, End); 4] = [
+        ("focus", |rig| {
+            rig.event(&Event::Window(window::Event::Unfocused))
+        }),
+        ("Esc", |rig| rig.key(Named::Escape)),
+        ("third stroke", |rig| {
+            for x in [0.0, 20.0, 0.0, 20.0, 0.0, 20.0] {
+                rig.send(Message::Recorder(RecordEvent::Point([x, 0.0])));
+                if x > 0.0 {
+                    rig.send(Message::Recorder(RecordEvent::Lift));
+                }
+            }
+        }),
+        ("closing", |rig| {
+            rig.send(Message::CloseRequested);
+        }),
+    ];
+    for (name, end) in ends {
+        rig.send(Message::StopRecording);
+        rig.send(Message::Record(Take::NewShape));
+        assert!(is_held() && rig.app.settings.is_capturing(), "{name}");
+        end(&mut rig);
+        assert!(!is_held() && !rig.app.settings.is_capturing(), "{name}");
+    }
+}
+
+#[test]
+fn esc_works_wherever_the_focus_is() {
+    for status in [event::Status::Captured, event::Status::Ignored] {
+        let message = shortcut(&pressed(Key::Named(Named::Escape)), status);
+        assert!(matches!(message, Some(Message::Escape)), "{status:?}");
+    }
+    // Keys that a text field or a button took do nothing else.
+    for named in [Named::Backspace, Named::Enter] {
+        let message = shortcut(&pressed(Key::Named(named)), event::Status::Captured);
+        assert!(message.is_none(), "{named:?}");
+    }
+    let message = shortcut(&pressed(Key::Named(Named::Enter)), event::Status::Ignored);
+    assert!(matches!(message, Some(Message::Accept)));
+    let message = shortcut(
+        &pressed(Key::Named(Named::Backspace)),
+        event::Status::Ignored,
+    );
+    assert!(matches!(message, Some(Message::Undo)));
+}
+
+#[test]
+fn enter_on_a_new_question_changes_nothing() {
+    for question in [Question::Close, Question::Reset, Question::Overwrite] {
+        for tabs in 0..40 {
+            let mut rig = Rig::new("question");
+            rig.send(Message::Delay("300".into()));
+            rig.send(Message::Arrow(Named::ArrowLeft));
+            for _ in 0..tabs {
+                rig.key(Named::Tab);
+            }
+            rig.send(match question {
+                Question::Close => Message::CloseRequested,
+                question => Message::Ask(question),
+            });
+            assert_eq!(rig.app.settings.question, Some(question));
+            rig.key(Named::Enter);
+            let settings = &rig.app.settings;
+            assert_eq!(settings.question, None, "{question:?} after {tabs} tabs");
+            assert!(!settings.closing, "{question:?} after {tabs} tabs");
+            assert_eq!(settings.draft.overlay_delay_ms, 300);
+            assert!(!settings.path.exists());
+        }
+    }
+    for tabs in 0..4 {
+        let mut rig = Rig::with_file("question-broken", Some("trigger_key = 7"), Ok(PAD));
+        for _ in 0..tabs {
+            rig.key(Named::Tab);
+        }
+        rig.send(Message::Ask(Question::ReplaceBroken));
+        rig.key(Named::Enter);
+        assert!(rig.app.settings.broken.is_some(), "{tabs} tabs");
+        assert_eq!(rig.app.settings.question, None);
+    }
+}
+
+#[test]
+fn a_failed_replacement_of_the_file_says_so() {
+    let mut rig = Rig::with_file("replace-fails", Some("trigger_key = 7"), Ok(PAD));
+    rig.send(Message::Ask(Question::ReplaceBroken));
+    let before = {
+        rig.send(Message::No);
+        rig.draw()
+    };
+    // Nothing can be written below a path that is a file.
+    fs::remove_dir_all(&rig.folder).unwrap();
+    fs::write(&rig.folder, "").unwrap();
+    rig.send(Message::Ask(Question::ReplaceBroken));
+    rig.send(Message::Yes);
+    assert!(rig.app.settings.broken.is_some());
+    let after = rig.draw();
+    after.save("replace-fails");
+    fs::remove_file(&rig.folder).unwrap();
+    assert!(before != after, "the window looks as if nothing happened");
+}
+
+#[test]
+fn a_look_at_the_other_actions_keeps_the_command() {
+    let text = "notify-send one | tee two";
+    let shape = |rig: &Rig| rig.app.settings.draft.shapes[0].action.clone();
+    let button = |rig: &Rig| match &rig.app.settings.draft.edges.top.behavior {
+        Behavior::Buttons(buttons) => buttons[1].action.clone(),
+        _ => panic!("no buttons"),
+    };
+    let mut shapes = Rig::new("command-shape");
+    shapes.select(Selection::Shape(0));
+    shapes.send(Message::ShapeAction(command(text)));
+    let mut buttons = Rig::new("command-button");
+    buttons.select(Selection::Button(Side::Top, 2));
+    buttons.send(Message::ButtonAction(2, command(text)));
+    buttons.send(Message::SwapButton(1));
+    let cases: [(&mut Rig, ActionOf); 2] = [(&mut shapes, shape), (&mut buttons, button)];
+    for (rig, action) in cases {
+        assert_eq!(action(rig), command(text));
+        rig.press("word Lock screen");
+        assert_eq!(action(rig), Action::LockScreen);
+        assert!(!rig.look().has_control("Command text"));
+        rig.press("word Command");
+        assert_eq!(action(rig), command(text));
+    }
+}
+
+#[test]
+fn a_size_problem_without_a_touchpad_never_offers_to_replace_the_file() {
+    let text = "[edges.top]\nsize_mm = 30\n[edges.bottom]\nsize_mm = 24\n";
+    let missing = || Err("Not allowed. Run\n  sudo one\nthen log in again.".into());
+    let mut rig = Rig::with_file("no-pad", Some(text), missing());
+    rig.save("no-pad-large-edges");
+    let settings = &mut rig.app.settings;
+    assert_eq!(settings.broken, None);
+    assert_eq!(settings.problems(), []);
+    assert_eq!(settings.draft.edges.top.size_mm, 30.0);
+    assert!(!settings.changed() && settings.pad_problem.is_some());
+
+    // A file that no touchpad could use is still broken, and the touchpad can be checked.
+    let rig = Rig::with_file(
+        "no-pad-broken",
+        Some("[edges.top]\nsize_mm = 3000"),
+        missing(),
+    );
+    assert!(rig.app.settings.broken.is_some());
+}
+
+const EDGES: [Selection; 4] = [
+    Selection::Edge(Side::Top),
+    Selection::Edge(Side::Left),
+    Selection::Edge(Side::Right),
+    Selection::Edge(Side::Bottom),
+];
+
+/// The cell of `selection` on the touchpad.
+fn cell(rig: &mut Rig, selection: Selection) -> Rectangle {
+    let id = Id::from(format!("{selection:?}"));
+    let controls = rig.look().controls;
+    let found = controls.iter().find(|control| control.id == id);
+    found.unwrap_or_else(|| panic!("{selection:?}")).bounds
+}
+
+#[test]
+fn a_click_on_a_key_makes_it_the_trigger_key() {
+    let mut rig = Rig::new("keys");
+    for key in [
+        TriggerKey::RightAlt,
+        TriggerKey::LeftAlt,
+        TriggerKey::LeftCtrl,
+        TriggerKey::RightCtrl,
+        TriggerKey::LeftSuper,
+        TriggerKey::RightSuper,
+        TriggerKey::Menu,
+    ] {
+        rig.press(&format!("{key:?}"));
+        assert_eq!(rig.app.settings.draft.trigger_key, key);
+        // The chosen key is white.
+        let id = Id::from(format!("{key:?}"));
+        let controls = rig.look().controls;
+        let bounds = controls.iter().find(|c| c.id == id).unwrap().bounds;
+        let corner = Rectangle::new(bounds.position(), Size::new(12.0, 12.0));
+        let corner = corner.shrink(4.0);
+        assert_eq!(rig.draw().find(corner, is_ink), Some(corner), "{key:?}");
+    }
+}
+
+#[test]
+fn a_click_on_the_pad_selects_and_a_drag_resizes() {
+    let mut rig = Rig::new("pad");
+    for i in 0..5 {
+        let button = Selection::Button(Side::Top, i);
+        let at = cell(&mut rig, button).center();
+        rig.click(at);
+        assert_eq!(rig.app.settings.selection, button);
+    }
+    let at = cell(&mut rig, Selection::Shapes).center();
+    rig.click(at);
+    assert_eq!(rig.app.settings.selection, Selection::Shapes);
+
+    rig.app.settings.draft.edges.top.behavior = Behavior::Volume;
+    for (selection, toward_canvas) in EDGES.into_iter().zip([
+        Vector::new(0.0, 1.0),
+        Vector::new(1.0, 0.0),
+        Vector::new(-1.0, 0.0),
+        Vector::new(0.0, -1.0),
+    ]) {
+        let side = selection.side().unwrap();
+        let size = |rig: &Rig| rig.app.settings.draft.edges.get(side).size_mm;
+        let before = size(&rig);
+        let area = cell(&mut rig, selection);
+        let half = Vector::new(area.width / 2.0, area.height / 2.0);
+        let border =
+            area.center() + Vector::new(toward_canvas.x * half.x, toward_canvas.y * half.y);
+        // A grab beside the border must not make it jump.
+        let grab = border - toward_canvas * 3.0;
+        rig.mouse(mouse::Event::ButtonPressed(mouse::Button::Left), grab);
+        assert_eq!(rig.app.settings.selection, selection);
+        assert_eq!(size(&rig), before);
+        let drag = |rig: &mut Rig, px: f32| {
+            let position = grab + toward_canvas * px;
+            rig.mouse(mouse::Event::CursorMoved { position }, position);
+            size(rig)
+        };
+        let scale = 660.0 / PAD.width_mm;
+        let larger = drag(&mut rig, 20.0) - before;
+        assert!((larger - 20.0 / scale).abs() < 0.11, "{side:?} {larger}");
+        assert_eq!(drag(&mut rig, -900.0), 1.0);
+        drag(&mut rig, 900.0);
+        assert_eq!(rig.app.settings.problems(), [], "{side:?}");
+        let last = drag(&mut rig, 5.0);
+        rig.mouse(mouse::Event::ButtonReleased(mouse::Button::Left), grab);
+        let position = grab + toward_canvas * 40.0;
+        rig.mouse(mouse::Event::CursorMoved { position }, position);
+        assert_eq!(size(&rig), last, "it was let go");
+        rig.send(Message::Revert);
+        rig.app.settings.draft.edges.top.behavior = Behavior::Volume;
+    }
+}
+
+#[test]
+fn an_edge_that_is_off_can_be_clicked_and_turned_on() {
+    let mut rig = Rig::new("rail");
+    for selection in EDGES {
+        rig.select(selection);
+        rig.press("word Off");
+    }
+    rig.save("all-off");
+    for selection in EDGES {
+        let side = selection.side().unwrap();
+        assert!(!rig.app.settings.draft.edges.get(side).enabled);
+        let rail = cell(&mut rig, selection);
+        assert!((rail.width.min(rail.height) - 16.0).abs() < 0.1, "{rail:?}");
+        rig.select(Selection::Shapes);
+        rig.click(rail.center());
+        assert_eq!(rig.app.settings.selection, selection);
+        assert!(!rig.look().has_control("Speed slider"));
+        rig.press("word Brightness");
+        assert!(rig.app.settings.draft.edges.get(side).enabled);
+    }
+}
+
+#[test]
+fn each_selection_shows_its_own_controls() {
+    let mut rig = Rig::new("controls");
+    let kinds = [
+        "word Volume",
+        "word Brightness",
+        "word Seek",
+        "word Buttons",
+        "word Off",
+        "Colour",
+    ];
+    let actions = ["word Play/Pause", "word Launcher", "word Command"];
+    let of_buttons = ["Add", "Whole edge", "Left", "Right"];
+    let of_shapes = ["Test shapes", "Record a new shape", "tile 0", "tile 2"];
+    let of_shape = ["Record again", "All shapes", "Turn off", "name of Shape(1)"];
+    let right = Selection::Edge(Side::Right);
+    let button = Selection::Button(Side::Top, 1);
+    for (selection, shown) in [
+        (
+            right,
+            [&kinds[..], &["Width", "Width slider", "Speed"]].concat(),
+        ),
+        (
+            Selection::Edge(Side::Bottom),
+            [&kinds[..], &["Height", "Step"]].concat(),
+        ),
+        (
+            Selection::Edge(Side::Top),
+            [&kinds[..], &["Height"]].concat(),
+        ),
+        (
+            button,
+            [&actions[..], &of_buttons, &["name of Button(Top, 1)"]].concat(),
+        ),
+        (Selection::Shapes, of_shapes.to_vec()),
+        (Selection::Shape(1), [&actions[..], &of_shape].concat()),
+    ] {
+        rig.select(selection);
+        let look = rig.look();
+        for all in [&kinds[..], &actions, &of_buttons, &of_shapes, &of_shape] {
+            for id in all {
+                let expected = shown.contains(id);
+                assert_eq!(look.has_control(id), expected, "{selection:?} {id}");
+            }
+        }
+        for id in shown {
+            assert!(look.has_control(id), "{selection:?} {id}");
+        }
+        assert!(!look.has_control("Command text"));
+        assert!(!look.has_control("Save") && !look.has_control("Revert"));
+    }
+    rig.select(button);
+    rig.press("word Command");
+    let look = rig.look();
+    assert!(look.has_control("Command text") && look.has("Write a command to run"));
+    assert!(look.has_control("Revert") && look.has("Cannot save: Top edge button 2"));
+    rig.press("Whole edge");
+    assert_eq!(rig.app.settings.selection, Selection::Edge(Side::Top));
+    rig.press("Show");
+    assert_eq!(rig.app.settings.selection, button);
+}
+
+#[test]
+fn typing_renames_the_selected_button_or_shape() {
+    let mut rig = Rig::new("rename");
+    let at = cell(&mut rig, Selection::Button(Side::Top, 1)).center();
+    rig.click(at);
+    let write = |rig: &mut Rig, text: &str| {
+        let mut event = pressed(Key::Character(text.into()));
+        if let Event::Keyboard(keyboard::Event::KeyPressed { text: typed, .. }) = &mut event {
+            *typed = Some(text.into());
+        }
+        rig.event(&event);
+    };
+    write(&mut rig, "!");
+    let Behavior::Buttons(buttons) = &rig.app.settings.draft.edges.top.behavior else {
+        panic!("no buttons");
+    };
+    assert_eq!(buttons[1].label, "Play/Pause!");
+    rig.select(Selection::Shapes);
+    rig.press("tile 1");
+    write(&mut rig, "s");
+    assert_eq!(rig.app.settings.draft.shapes[1].name, "Ticks");
+}
+
+/// Config with something of everything that can be too long or too many.
+fn crowded() -> Settings {
+    let mut settings = Settings::new("/nonexistent/rimkey.toml".into(), Ok(PAD));
+    let shape = settings.draft.shapes[1].clone();
+    while settings.draft.shapes.len() < 20 {
+        settings.draft.shapes.push(shape.clone());
+        settings.shape_commands.push(String::new());
+    }
+    settings.draft.edges.top.behavior = Behavior::Buttons(ten_buttons());
+    settings.draft.edges.left.behavior = Behavior::Buttons(ten_buttons());
+    settings
+}
+
+fn ten_buttons() -> Vec<Button> {
+    let labels = [
+        "Screenshot",
+        "OK",
+        RIGHT_TO_LEFT[2],
+        RIGHT_TO_LEFT[0],
+        "Donaudampfschifffahrtsgesellschaft",
+        "Move this window to an empty workspace on the other monitor",
+        "8",
+        "",
+        "Mute",
+        "Next",
+    ];
+    let button = |label: &str| Button {
+        label: label.into(),
+        action: Action::Mute,
+    };
+    labels.map(button).into()
+}
+
+/// Every state that a user can bring about, with English texts.
+fn states() -> Vec<(&'static str, Rig)> {
+    let mut states = Vec::new();
+    let mut add = |name: &'static str, change: &dyn Fn(&mut Rig)| {
+        let mut rig = Rig::new(name);
+        rig.app.settings.running = true;
+        change(&mut rig);
+        states.push((name, rig));
+    };
+    let top = Selection::Edge(Side::Top);
+    let button = Selection::Button(Side::Top, 1);
+    let stroke = |rig: &mut Rig, points: &[[f32; 2]]| {
+        let settings = &mut rig.app.settings;
+        for &point in points {
+            settings.update(Message::Recorder(RecordEvent::Point(point)));
+        }
+    };
+    let lift = |rig: &mut Rig| {
+        let lift = Message::Recorder(RecordEvent::Lift);
+        rig.app.settings.update(lift);
+    };
+    let shift = |stroke: &[[f32; 2]]| -> Vec<_> {
+        stroke.iter().map(|p| [p[0] + 35.0, p[1] + 15.0]).collect()
+    };
+    let circle = shift(&crate::shapes::circle_samples()[0]);
+    let tick = shift(&crate::shapes::tick_samples()[0]);
+    let record = |rig: &mut Rig, take| rig.app.settings.update(Message::Record(take));
+
+    add("shapes", &|rig| _ = rig.select(Selection::Shapes));
+    add("shape", &|rig| _ = rig.select(Selection::Shape(0)));
+    add("shape-off", &|rig| {
+        rig.select(Selection::Shape(1));
+        rig.send(Message::ShapeEnabled(false));
+    });
+    add("shape-command", &|rig| {
+        rig.select(Selection::Shape(1));
+        rig.send(Message::ShapeAction(command("")));
+    });
+    add("shape-no-name", &|rig| {
+        rig.select(Selection::Shape(2));
+        rig.send(Message::ShapeName(String::new()));
+    });
+    add("no-shapes", &|rig| {
+        for _ in 0..3 {
+            rig.select(Selection::Shape(0));
+            rig.send(Message::DeleteShape);
+        }
+    });
+    add("volume", &|_| {});
+    add("seek", &|rig| _ = rig.select(Selection::Edge(Side::Bottom)));
+    add("whole-edge", &|rig| _ = rig.select(top));
+    add("off", &|rig| {
+        rig.select(top);
+        rig.send(Message::Enabled(false));
+    });
+    add("all-wrong", &|rig| {
+        rig.select(Selection::Edge(Side::Bottom));
+        for message in [
+            Message::Seek("9999".into()),
+            Message::Color("blue".into()),
+            Message::SizeText("x".into()),
+            Message::SensitivityText("".into()),
+            Message::Delay("x".into()),
+        ] {
+            rig.send(message);
+        }
+    });
+    add("button", &|rig| _ = rig.select(button));
+    add("button-command", &|rig| {
+        rig.select(button);
+        rig.send(Message::ButtonAction(
+            1,
+            command("notify-send one | tee two"),
+        ));
+    });
+    add("button-long", &|rig| {
+        _ = rig.select(Selection::Button(Side::Top, 4))
+    });
+    add("button-side", &|rig| {
+        rig.select(Selection::Edge(Side::Left));
+        rig.send(Message::Behavior(BehaviorKind::Buttons));
+        rig.send(Message::AddButton);
+    });
+    add("record", &|rig| record(rig, Take::NewShape));
+    add("record-second", &|rig| {
+        record(rig, Take::NewShape);
+        stroke(rig, &circle);
+        lift(rig);
+        stroke(rig, &circle[..circle.len() / 2]);
+    });
+    add("record-too-short", &|rig| {
+        record(rig, Take::Again(1));
+        stroke(rig, &circle[..2]);
+        lift(rig);
+        rig.app.settings.update(Message::Second);
+    });
+    add("review", &|rig| {
+        record(rig, Take::Again(0));
+        for _ in 0..SAMPLES {
+            stroke(rig, &circle);
+            lift(rig);
+        }
+    });
+    add("review-warnings", &|rig| {
+        record(rig, Take::NewShape);
+        for points in [&circle, &tick, &circle] {
+            stroke(rig, points);
+            lift(rig);
+        }
+    });
+    add("review-close", &|rig| {
+        record(rig, Take::Again(0));
+        for _ in 0..SAMPLES {
+            stroke(rig, &circle);
+            lift(rig);
+        }
+        rig.send(Message::CloseRequested);
+    });
+    add("try", &|rig| record(rig, Take::Try));
+    add("try-results", &|rig| {
+        record(rig, Take::Try);
+        for points in [
+            &circle,
+            &tick,
+            &[[20.0, 20.0], [60.0, 20.0]].to_vec(),
+            &tick,
+        ] {
+            stroke(rig, points);
+            lift(rig);
+        }
+    });
+    add("record-failed", &|rig| {
+        rig.send(Message::Record(Take::NewShape));
+    });
+    add("ask-reset", &|rig| {
+        _ = rig.send(Message::Ask(Question::Reset))
+    });
+    add("ask-close", &|rig| {
+        rig.send(Message::Delay("300".into()));
+        rig.send(Message::CloseRequested);
+    });
+    add("ask-overwrite", &|rig| {
+        fs::write(&rig.app.settings.path, "overlay_delay_ms = 7").unwrap();
+        rig.send(Message::Delay("300".into()));
+        rig.send(Message::Save);
+    });
+    add("saved", &|rig| {
+        rig.send(Message::Delay("300".into()));
+        rig.send(Message::Save);
+    });
+    add("not-running", &|rig| {
+        rig.send(Message::Delay("300".into()));
+        rig.app.settings.running = false;
+    });
+    add("not-running-wrong", &|rig| {
+        rig.send(Message::SizeText("99".into()));
+        rig.app.settings.running = false;
+    });
+
+    let missing = || {
+        Err("Rimkey may not read the touchpad and keyboard. Run\n  sudo usermod -aG input $USER\nthen log out and back in.".into())
+    };
+    states.push((
+        "no-touchpad",
+        Rig::with_file("no-touchpad", None, missing()),
+    ));
+    let mut rig = Rig::with_file("no-touchpad-shapes", None, missing());
+    rig.select(Selection::Shapes);
+    states.push(("no-touchpad-shapes", rig));
+    let mut rig = Rig::with_file("no-touchpad-saved", None, missing());
+    rig.select(Selection::Edge(Side::Left));
+    rig.send(Message::Size(20.0));
+    rig.send(Message::Save);
+    states.push(("no-touchpad-saved", rig));
+    let text = Some("trigger_key = 7");
+    states.push(("broken", Rig::with_file("broken", text, Ok(PAD))));
+    let mut rig = Rig::with_file("broken-ask", text, missing());
+    rig.send(Message::Ask(Question::ReplaceBroken));
+    states.push(("broken-ask", rig));
+    states
+}
+
+/// `text` in the size that its height in the window tells.
+fn is_cut(text: &str, bounds: Rectangle) -> bool {
+    // The size and the height of its lines, as the window uses them.
+    let size = match bounds.height {
+        20.0 => 15.0,
+        48.0 => {
+            let sizes = [44.0, 36.0];
+            let widths = sizes.map(|size| text_width(text, size, view::medium()));
+            return widths.iter().all(|width| *width > bounds.width + 1.0);
+        }
+        _ => 13.0,
+    };
+    let line = if size == 13.0 { 16.0 } else { 20.0 };
+    let lines = (bounds.height / line).round();
+    // Lines that break between words leave some room.
+    let width = text_width(text, size, SANS).min(text_width(text, size, MONO));
+    width > lines * bounds.width + 1.0
+}
+
+#[test]
+fn no_text_is_cut_or_drawn_over_another_at_any_size() {
+    for (size, suffix) in [(SMALLEST, "small"), (USUAL, "usual"), (LARGE, "large")] {
+        for (name, mut rig) in states() {
+            rig.resize(size);
+            let window = Rectangle::with_size(size);
+            rig.save(&format!("{name}-{suffix}"));
+            let texts = rig.look().texts;
+            assert!(!texts.is_empty());
+            for (i, (text, bounds, visible)) in texts.iter().enumerate() {
+                let place = format!("{name} at {suffix}: {text:?} {bounds:?}");
+                assert!(visible.is_within(&window), "outside, {place}");
+                assert!(!is_cut(text, *bounds), "cut, {place}");
+                let shortened = text.ends_with('…');
+                assert!(!shortened, "shortened, {place}");
+                for (other, _, there) in &texts[..i] {
+                    let over = visible.intersection(there);
+                    let over = over.filter(|over| over.width > 0.5 && over.height > 0.5);
+                    assert_eq!(over, None, "over {other:?}, {place}");
+                }
+            }
+            let controls = rig.look().controls;
+            for (i, control) in controls.iter().enumerate() {
+                let same = controls[..i].iter().any(|other| other.id == control.id);
+                assert!(!same, "{name}: two controls {:?}", control.id);
+            }
+        }
+    }
+}
+
+#[test]
+fn text_is_readable_on_every_ground() {
+    for ground in [view::DECK, REST, FLAT, KEY] {
+        for ink in [INK, SECONDARY, WHITE] {
+            assert!(ground.relative_contrast(ink) >= 4.5, "{ink:?} {ground:?}");
+        }
+    }
+    for (ground, ink) in [
+        (view::DECK, ERROR),
+        (FLAT, ERROR),
+        (KEY, ERROR),
+        (RAISED, INK),
+        (TRACK, INK),
+        (WHITE, KEY),
+    ] {
+        assert!(ground.relative_contrast(ink) >= 4.5, "{ink:?} {ground:?}");
+    }
+}
+
+#[test]
+fn action_words_break_only_between_words() {
+    for size in [SMALLEST, USUAL, LARGE] {
+        for selection in [Selection::Button(Side::Top, 0), Selection::Shape(0)] {
+            let mut rig = Rig::new("words");
+            rig.resize(size);
+            rig.select(selection);
+            let look = rig.look();
+            for word in ["Mic mute", "Previous track", crate::words::EMPTY_WORKSPACE] {
+                let mut words = look
+                    .texts
+                    .iter()
+                    .filter(|(text, bounds, _)| text == word && bounds.height == 20.0);
+                let (_, bounds, _) = words.next().expect(word);
+                assert!(bounds.width >= text_width(word, 15.0, SANS) - 1.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn tab_reaches_every_control_in_reading_order() {
+    for size in [SMALLEST, USUAL] {
+        for (name, mut rig) in states() {
+            rig.resize(size);
+            rig.send(Message::Focused);
+            let all: Vec<_> = rig.look().controls.into_iter().map(|c| c.id).collect();
+            let mut reached = Vec::new();
+            rig.event(&Event::Mouse(mouse::Event::CursorLeft));
+            let first = rig.focused();
+            loop {
+                rig.key(Named::Tab);
+                let look = rig.look();
+                let Some(focused) = look.controls.iter().find(|c| c.is_focused) else {
+                    break;
+                };
+                assert!(!reached.contains(&focused.id), "{name}: {:?}", focused.id);
+                let window = Rectangle::with_size(size);
+                let shown = focused.bounds.is_within(&window);
+                assert!(shown, "{name}: {:?} {:?}", focused.id, focused.bounds);
+                reached.push(focused.id.clone());
+            }
+            let missed = all.iter().filter(|id| !reached.contains(id));
+            assert_eq!(missed.collect::<Vec<_>>(), Vec::<&Id>::new(), "{name}");
+            if first.is_none() {
+                assert_eq!(reached, all, "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_focus_returns_to_where_it_was_before_a_question() {
+    let answers = [Message::No, Message::Escape, Message::Yes, Message::Reload];
+    for question in [Question::Reset, Question::Close, Question::Overwrite] {
+        for answer in &answers {
+            if question == Question::Close && matches!(answer, Message::Yes) {
+                continue;
+            }
+            let start = |name| {
+                let mut rig = Rig::new(name);
+                rig.select(Selection::Edge(Side::Bottom));
+                if question == Question::Overwrite {
+                    fs::write(&rig.app.settings.path, "overlay_delay_ms = 7").unwrap();
+                }
+                rig.send(Message::Delay("300".into()));
+                rig
+            };
+            let all = start("focus-all").look().controls;
+            assert!(all.len() > 30);
+            for before in all.into_iter().map(|c| Some(c.id)).chain([None]) {
+                let mut rig = start("focus-back");
+                if let Some(id) = &before {
+                    rig.focus(id.clone());
+                }
+                assert_eq!(rig.focused(), before);
+                rig.send(match question {
+                    Question::Close => Message::CloseRequested,
+                    Question::Overwrite => Message::Save,
+                    question => Message::Ask(question),
+                });
+                assert_eq!(rig.app.settings.question, Some(question));
+                assert_eq!(rig.focused(), Some(Id::new(view::CANCEL)));
+                rig.send(answer.clone());
+                assert_eq!(rig.app.settings.question, None);
+                let controls = rig.look().controls;
+                let is_there = controls.iter().any(|c| Some(&c.id) == before.as_ref());
+                let case = format!("{question:?} {answer:?} {before:?}");
+                let expected = before.filter(|_| is_there);
+                assert_eq!(rig.focused(), expected, "{case}");
+            }
+        }
+    }
+    // The buttons that ask, pressed with the keyboard.
+    for id in ["Reset to defaults", "Save"] {
+        let mut rig = Rig::new("focus-back-button");
+        fs::write(&rig.app.settings.path, "overlay_delay_ms = 7").unwrap();
+        rig.send(Message::Delay("300".into()));
+        let id = Id::new(id);
+        while rig.focused().as_ref() != Some(&id) {
+            rig.key(Named::Tab);
+        }
+        rig.key(Named::Enter);
+        assert!(rig.app.settings.question.is_some());
+        rig.key(Named::Enter);
+        assert_eq!(rig.app.settings.question, None);
+        assert_eq!(rig.focused(), Some(id));
+    }
+    for answer in [Message::No, Message::Escape] {
+        let mut rig = Rig::with_file("focus-broken", Some("trigger_key = 7"), Ok(PAD));
+        let id = Id::new("Replace with defaults");
+        while rig.focused().as_ref() != Some(&id) {
+            rig.key(Named::Tab);
+        }
+        rig.key(Named::Enter);
+        assert_eq!(rig.focused(), Some(Id::new(view::CANCEL)));
+        rig.send(answer);
+        assert_eq!(rig.focused(), Some(id));
+    }
+}
+
+#[test]
+fn the_focus_never_moves_to_another_control_by_itself() {
+    let mut rig = Rig::new("focus-stays");
+    let id = Id::new("Reset to defaults");
+    rig.focus(id.clone());
+    for message in [
+        Message::Delay("x".into()),
+        Message::Pad(Err("gone".into())),
+        Message::Delay("300".into()),
+        Message::Pad(Ok(PAD)),
+        Message::Save,
+        Message::Running(true),
+    ] {
+        rig.send(message);
+        assert_eq!(rig.focused().as_ref(), Some(&id));
+    }
+    // The word that is pressed is gone afterwards.
+    while rig.focused() != Some(Id::from(format!("{:?}", Selection::Button(Side::Top, 0)))) {
+        rig.key(Named::Tab);
+    }
+    rig.key(Named::Enter);
+    let name = Id::from("name of Button(Top, 0)");
+    assert_eq!(rig.focused(), Some(name));
+    while rig.focused() != Some(Id::new("Whole edge")) {
+        rig.key(Named::Tab);
+    }
+    rig.key(Named::Enter);
+    assert_eq!(rig.focused(), Some(Id::from("word Buttons")));
+}
+
+#[test]
+fn twenty_shapes_and_ten_buttons_can_be_used() {
+    for (size, suffix) in [(SMALLEST, "small"), (USUAL, "usual"), (LARGE, "large")] {
+        let mut rig = Rig::new("crowded");
+        let path = rig.app.settings.path.clone();
+        rig.app.settings = crowded();
+        rig.app.settings.path = path;
+        rig.resize(size);
+        rig.select(Selection::Shapes);
+        rig.save(&format!("crowded-shapes-{suffix}"));
+        // Tab scrolls the last tile into view.
+        while rig.focused() != Some(Id::from("tile 19")) {
+            rig.key(Named::Tab);
+        }
+        rig.save(&format!("crowded-shapes-last-{suffix}"));
+        rig.key(Named::Enter);
+        assert_eq!(rig.app.settings.selection, Selection::Shape(19));
+        for side in [Side::Top, Side::Left] {
+            for i in 0..10 {
+                let button = Selection::Button(side, i);
+                let at = cell(&mut rig, button).center();
+                rig.click(at);
+                assert_eq!(rig.app.settings.selection, button);
+                if [2, 4, 5].contains(&i) {
+                    rig.save(&format!("crowded-{side:?}-{i}-{suffix}"));
+                }
+            }
+        }
+        assert!(!rig.look().has_control("Add"), "ten is the most");
+    }
+}
+
+#[test]
+fn long_and_right_to_left_names_stay_in_their_place() {
+    let long = "W".repeat(200);
+    for (size, suffix) in [(SMALLEST, "small"), (USUAL, "usual"), (LARGE, "large")] {
+        for (i, name) in RIGHT_TO_LEFT.into_iter().chain([long.as_str()]).enumerate() {
+            let mut rig = Rig::new("names");
+            rig.resize(size);
+            rig.select(Selection::Shape(0));
+            rig.send(Message::ShapeName(name.into()));
+            rig.send(Message::ShapeAction(command("")));
+            rig.save(&format!("name-{i}-{suffix}"));
+            let look = rig.look();
+            assert!(look.has("Cannot save"));
+            rig.select(Selection::Shapes);
+            rig.save(&format!("name-tile-{i}-{suffix}"));
+            for (text, bounds, visible) in rig.look().texts.into_iter().chain(look.texts) {
+                assert!(!is_cut(&text, bounds), "{text}");
+                assert!(visible.is_within(&Rectangle::with_size(size)), "{text}");
+            }
+            let short = shorten(name, 13.0, SANS, 108.0);
+            assert!(rig.look().has(&short), "{name}");
+        }
+    }
+}
