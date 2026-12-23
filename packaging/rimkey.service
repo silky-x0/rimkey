@@ -1,0 +1,20 @@
+[Unit]
+Description=Rimkey touchpad zones
+PartOf=graphical-session.target
+After=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+# Hyprland imports its environment and starts the session target in parallel, so the first start can come too early.
+ExecStartPre=test -n ${WAYLAND_DISPLAY}
+ExecStart=rimkey daemon
+Restart=on-failure
+RestartSec=2
+# Programs started by Buttons and Shapes share this cgroup and must outlive the daemon.
+KillMode=process
+OOMPolicy=continue
+
+[Install]
+WantedBy=graphical-session.target

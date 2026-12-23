@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Rimkey
+GenericName=Touchpad Zones
+Comment=Set up touchpad edges, buttons and shapes
+Exec=rimkey settings
+Icon=rimkey
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=touchpad;gesture;volume;brightness;shortcut;
