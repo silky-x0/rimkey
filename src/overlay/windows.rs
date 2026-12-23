@@ -23,7 +23,6 @@ use crate::pad_view;
 use crate::platform::Tray;
 
 pub const CLASS: PCWSTR = w!("RimkeyOverlay");
-const DISTANCE_FROM_TASKBAR: f32 = 16.0;
 const STANDARD_DPI: f32 = 96.0;
 const TEXT_SIZE: f32 = 16.0;
 const MESSAGES: u32 = WM_APP;
@@ -34,21 +33,37 @@ enum Message {
 }
 
 struct Overlay {
+    /// Gets the messages and is never on the screen.
     window: HWND,
     messages: Receiver<Message>,
     sender: Sender<Message>,
     state: State,
     renderer: Renderer,
-    cache: Cache,
-    /// What is on the screen, and where.
-    shown: Option<(Surface, Place)>,
+    shown: Vec<Shown>,
+    /// Stays the same while anything is shown.
+    screen: Option<Screen>,
 }
 
-/// Bottom centre of a screen, in its own pixels.
-#[derive(Debug, Clone, Copy)]
+/// A surface on the screen. Each one has its own window.
+struct Shown {
+    surface: Surface,
+    window: HWND,
+    cache: Cache,
+}
+
 struct Place {
-    centre: i32,
-    bottom: i32,
+    size: Size,
+    /// Across and down the part of the screen that the taskbar leaves free: 0 is its start, 0.5
+    /// its centre and 1 its end.
+    anchor: [f32; 2],
+    /// Distance from the borders of that part.
+    margin: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Screen {
+    /// Without the taskbar.
+    free: RECT,
     scale: f32,
 }
 
@@ -58,7 +73,7 @@ thread_local! {
 
 /// Blocks the calling thread until `events` closes. Also shows the tray icon.
 pub fn run(mut events: UnboundedReceiver<Event>) -> Result<(), String> {
-    let window = open().map_err(|error| error.message())?;
+    let window = register().map_err(|error| error.message())?;
     let _tray = Tray::new()?;
     let (sender, messages) = channel();
     let target = window.0 as isize;
@@ -81,8 +96,8 @@ pub fn run(mut events: UnboundedReceiver<Event>) -> Result<(), String> {
         sender: sender.clone(),
         state: State::default(),
         renderer,
-        cache: Cache::default(),
-        shown: None,
+        shown: Vec::new(),
+        screen: None,
     }));
     thread::spawn(move || {
         while let Some(event) = block_on(events.next()) {
@@ -110,19 +125,27 @@ fn post(window: isize, message: u32) {
     let _ = unsafe { PostMessageW(Some(HWND(window as _)), message, WPARAM(0), LPARAM(0)) };
 }
 
-fn open() -> windows::core::Result<HWND> {
+/// Returns the window that gets the messages.
+fn register() -> windows::core::Result<HWND> {
     // SAFETY: the names are static, and all pointers outlive the calls.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let instance = GetModuleHandleW(None)?;
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(on_message),
-            hInstance: instance.into(),
+            hInstance: GetModuleHandleW(None)?.into(),
             lpszClassName: CLASS,
             ..Default::default()
         });
+    }
+    create(WINDOW_EX_STYLE::default(), Some(HWND_MESSAGE))
+}
+
+fn create(style: WINDOW_EX_STYLE, parent: Option<HWND>) -> windows::core::Result<HWND> {
+    // SAFETY: the names are static.
+    unsafe {
+        let instance = GetModuleHandleW(None)?.into();
         CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            style,
             CLASS,
             w!("Rimkey"),
             WS_POPUP,
@@ -130,9 +153,9 @@ fn open() -> windows::core::Result<HWND> {
             0,
             0,
             0,
+            parent,
             None,
-            None,
-            Some(instance.into()),
+            Some(instance),
             None,
         )
     }
@@ -156,7 +179,7 @@ unsafe extern "system" fn on_message(
             });
             LRESULT(0)
         }
-        WM_DESTROY => {
+        WM_CLOSE => {
             // SAFETY: takes no pointers.
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
@@ -171,6 +194,9 @@ impl Overlay {
         while let Ok(message) = self.messages.try_recv() {
             match message {
                 Message::Event(event) => {
+                    if matches!(*event, Event::Show { .. }) {
+                        self.screen = None;
+                    }
                     for (time, waited) in self.state.update(*event) {
                         let (window, sender) = (self.window.0 as isize, self.sender.clone());
                         thread::spawn(move || {
@@ -187,27 +213,51 @@ impl Overlay {
     }
 
     fn refresh(&mut self) {
-        let surface = self.state.surface();
-        let Some(surface) = surface else {
-            if self.shown.take().is_some() {
-                // SAFETY: the window belongs to this thread.
-                let _ = unsafe { ShowWindow(self.window, SW_HIDE) };
+        let wanted: Vec<Surface> = self.state.surface().into_iter().collect();
+        if wanted.is_empty() {
+            self.screen = None;
+        } else {
+            let screen = *self
+                .screen
+                .get_or_insert_with(Screen::of_the_window_in_front);
+            for &surface in &wanted {
+                if let Err(error) = self.show(surface, screen) {
+                    eprintln!("cannot show the overlay: {error}");
+                }
             }
-            return;
-        };
-        let place = match self.shown {
-            Some((shown, place)) if shown == surface => place,
-            _ => Place::now(),
-        };
-        let image = self.draw(surface.size(), place.scale);
-        if let Err(error) = show(self.window, &image, place) {
-            eprintln!("cannot show the overlay: {error}");
         }
-        self.shown = Some((surface, place));
+        // Last, so that nothing blinks when one surface takes the place of another.
+        self.shown.retain(|shown| wanted.contains(&shown.surface));
     }
 
-    fn draw(&mut self, size: Size, scale: f32) -> Image {
-        let cache = std::mem::take(&mut self.cache);
+    fn show(&mut self, surface: Surface, screen: Screen) -> windows::core::Result<()> {
+        let place = surface.place();
+        let index = match self.shown.iter().position(|shown| shown.surface == surface) {
+            Some(index) => index,
+            None => {
+                let style = WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_TOPMOST;
+                self.shown.push(Shown {
+                    surface,
+                    window: create(style, None)?,
+                    cache: Cache::default(),
+                });
+                self.shown.len() - 1
+            }
+        };
+        let image = self.draw(index, place.size, screen.scale);
+        paint(
+            self.shown[index].window,
+            &image,
+            screen.position(&place, image.size),
+        )
+    }
+
+    fn draw(&mut self, index: usize, size: Size, scale: f32) -> Image {
+        let cache = std::mem::take(&mut self.shown[index].cache);
         let mut interface = UserInterface::<(), Theme, Renderer>::build(
             self.state.view(),
             size,
@@ -222,7 +272,7 @@ impl Overlay {
             },
             mouse::Cursor::Unavailable,
         );
-        self.cache = interface.into_cache();
+        self.shown[index].cache = interface.into_cache();
         let pixels = |length: f32| (length * scale).round() as u32;
         let size = Size::new(pixels(size.width), pixels(size.height));
         let mut pixels = self.renderer.screenshot(size, scale, Color::TRANSPARENT);
@@ -234,14 +284,30 @@ impl Overlay {
     }
 }
 
+impl Drop for Shown {
+    fn drop(&mut self) {
+        // SAFETY: the window belongs to this thread.
+        let _ = unsafe { DestroyWindow(self.window) };
+    }
+}
+
+impl Surface {
+    fn place(self) -> Place {
+        Place {
+            size: self.size(),
+            anchor: [0.5, 1.0],
+            margin: 16.0,
+        }
+    }
+}
+
 struct Image {
     size: Size<u32>,
     pixels: Vec<u8>,
 }
 
-impl Place {
-    /// On the screen of the window in front.
-    fn now() -> Self {
+impl Screen {
+    fn of_the_window_in_front() -> Self {
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -259,21 +325,29 @@ impl Place {
             dpi as f32 / STANDARD_DPI
         };
         Self {
-            centre: (info.rcWork.left + info.rcWork.right) / 2,
-            bottom: info.rcWork.bottom - (DISTANCE_FROM_TASKBAR * scale).round() as i32,
+            free: info.rcWork,
             scale,
+        }
+    }
+
+    fn position(&self, place: &Place, size: Size<u32>) -> POINT {
+        let margin = (place.margin * self.scale).round();
+        let along = |start: i32, end: i32, length: u32, anchor: f32| {
+            let room = (end - start) as f32 - 2.0 * margin - length as f32;
+            start + (margin + room * anchor).round() as i32
+        };
+        let (free, [across, down]) = (self.free, place.anchor);
+        POINT {
+            x: along(free.left, free.right, size.width, across),
+            y: along(free.top, free.bottom, size.height, down),
         }
     }
 }
 
-fn show(window: HWND, image: &Image, place: Place) -> windows::core::Result<()> {
+fn paint(window: HWND, image: &Image, position: POINT) -> windows::core::Result<()> {
     let size = SIZE {
         cx: image.size.width as i32,
         cy: image.size.height as i32,
-    };
-    let position = POINT {
-        x: place.centre - size.cx / 2,
-        y: place.bottom - size.cy,
     };
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -325,5 +399,35 @@ fn show(window: HWND, image: &Image, place: Place) -> windows::core::Result<()> 
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surfaces_keep_their_distance_from_the_borders_of_the_free_part() {
+        let screen = Screen {
+            free: RECT {
+                left: -1920,
+                top: 0,
+                right: 0,
+                bottom: 1020,
+            },
+            scale: 1.5,
+        };
+        let position = |anchor| {
+            let place = Place {
+                size: Size::new(200.0, 100.0),
+                anchor,
+                margin: 16.0,
+            };
+            let POINT { x, y } = screen.position(&place, Size::new(300, 150));
+            (x, y)
+        };
+        assert_eq!(position([0.0, 0.0]), (-1896, 24));
+        assert_eq!(position([0.5, 1.0]), (-1110, 846));
+        assert_eq!(position([1.0, 0.5]), (-324, 435));
     }
 }

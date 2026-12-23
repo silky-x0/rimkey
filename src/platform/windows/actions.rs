@@ -18,7 +18,7 @@ use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindowVisible, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SW_SHOWNORMAL};
 use windows::core::{PWSTR, w};
 use windows_future::IAsyncOperation;
 
@@ -308,10 +308,7 @@ fn wait_for_overlay_to_hide() {
     let deadline = Instant::now() + ANSWER_TIME / 4;
     // SAFETY: the name is static.
     unsafe {
-        while let Ok(overlay) = FindWindowW(overlay::CLASS, None)
-            && IsWindowVisible(overlay).as_bool()
-            && Instant::now() < deadline
-        {
+        while FindWindowW(overlay::CLASS, None).is_ok() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
         // The next frame no longer has it.
