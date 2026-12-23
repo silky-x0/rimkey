@@ -21,6 +21,8 @@ use crate::pad_view::{self, Compact, PadView};
 const PAD_SIZE: Size = Size::new(480.0, 300.0);
 const COMPACT_SIZE: Size = Size::new(260.0, 72.0);
 const NOTE_SIZE: Size = Size::new(460.0, 96.0);
+const NOTE_TEXT: f32 = 14.0;
+const NOTE_PADDING: f32 = 20.0;
 const FAILURE_CHARS: usize = 150;
 const FAILURE_TIME: Duration = Duration::from_secs(3);
 /// How long "No match" outlives the pad.
@@ -193,6 +195,17 @@ impl State {
         }
     }
 
+    fn note(&self) -> (String, Color) {
+        let Some(failure) = &self.failure else {
+            return (pad_view::NO_MATCH.into(), pad_view::INK);
+        };
+        let mut shown: String = failure.chars().take(FAILURE_CHARS).collect();
+        if shown.len() < failure.len() {
+            shown.push('…');
+        }
+        (shown, pad_view::ERROR)
+    }
+
     /// Compact with no finger on the touchpad.
     fn is_resting(&self) -> bool {
         self.pad.is_some() && self.compact && self.view.touch.is_none()
@@ -280,22 +293,22 @@ impl App {
             .height(Length::Fill)
             .into();
         }
-        let (note, color) = match &self.state.failure {
-            Some(failure) => (failure.as_str(), pad_view::ERROR),
-            None => (pad_view::NO_MATCH, pad_view::INK),
+        let (shown, color) = self.state.note();
+        let width = pad_view::text_width(&shown, NOTE_TEXT, pad_view::SANS);
+        // See `pad_view::draw_text` for right-to-left text in one line.
+        let align = if width <= NOTE_SIZE.width - 2.0 * NOTE_PADDING {
+            text::Alignment::Default
+        } else {
+            text::Alignment::Center
         };
-        let mut shown: String = note.chars().take(FAILURE_CHARS).collect();
-        if shown.len() < note.len() {
-            shown.push('…');
-        }
         let plate = container(
             text(shown)
-                .size(14)
+                .size(NOTE_TEXT)
                 .color(color)
-                .center()
+                .align_x(align)
                 .wrapping(text::Wrapping::WordOrGlyph),
         )
-        .padding([12, 20])
+        .padding([12.0, NOTE_PADDING])
         .style(|_| {
             container::background(pad_view::PLATE)
                 .border(border::rounded(12).width(1).color(pad_view::BORDER))
@@ -337,8 +350,11 @@ fn after(delay: Duration, message: Message) -> Task<Message> {
 
 #[cfg(test)]
 mod tests {
+    use iced::Rectangle;
+
     use super::*;
     use crate::geometry::Pad;
+    use crate::headless::{Picture, RIGHT_TO_LEFT, Screen};
 
     const PAD: Pad = Pad {
         width_mm: 100.0,
@@ -454,6 +470,80 @@ mod tests {
         assert_eq!(app.state.touched.touch, touch);
         let _ = app.update(Message::Rested { number: 5 });
         assert!(matches!(app.state.surface(), Some(Surface::Pad(_))));
+    }
+
+    fn note(app: &mut App) -> Picture {
+        let id = window::Id::unique();
+        app.surface = Some((id, Surface::Note));
+        Screen::new(NOTE_SIZE).draw(app.view(id))
+    }
+
+    #[test]
+    fn a_right_to_left_failure_is_drawn_on_its_plate() {
+        let is_error = |[r, g, _]: [u8; 3]| r > 0xb0 && g < 0xa0;
+        for name in RIGHT_TO_LEFT {
+            let failed = Event::Status(Status::Failed(name.into()));
+            let mut app = App {
+                state: state([failed]),
+                surface: None,
+            };
+            let picture = note(&mut app);
+            picture.save(&format!("note-{}", name.len()));
+            let all = Rectangle::with_size(NOTE_SIZE);
+            let ink = picture.find(all, is_error);
+            let ink = ink.unwrap_or_else(|| panic!("{name}: nothing drawn"));
+            let off = ink.center_x() - all.center_x();
+            assert!(off.abs() < 4.0, "{name}: {off} px off the center");
+        }
+    }
+
+    #[test]
+    fn a_long_failure_ends_in_an_ellipsis() {
+        let shown = |text: String| {
+            let state = state([Event::Status(Status::Failed(text))]);
+            state.note().0
+        };
+        assert_eq!(shown("ä".repeat(FAILURE_CHARS)), "ä".repeat(FAILURE_CHARS));
+        let cut = shown("ä".repeat(FAILURE_CHARS + 1));
+        assert_eq!(cut, "ä".repeat(FAILURE_CHARS) + "…");
+        assert_eq!(state([]).note().0, pad_view::NO_MATCH);
+    }
+
+    #[test]
+    fn showing_again_forgets_the_last_time() {
+        let miss = || Event::Status(Status::ShapeUnknown);
+        for old in [miss(), seek(5)] {
+            assert_eq!(state([show(), old, show()]).status, None);
+        }
+        let state = state([show(), miss(), Event::Hide, show()]);
+        assert!(!state.missed && state.status.is_none());
+        assert!(matches!(state.surface(), Some(Surface::Pad(_))));
+    }
+
+    #[test]
+    fn an_old_timer_leaves_a_newer_no_match_alone() {
+        let miss = || Event::Status(Status::ShapeUnknown);
+        let mut app = App {
+            state: State::default(),
+            surface: None,
+        };
+        for event in [show(), miss(), Event::Hide, show(), miss(), Event::Hide] {
+            let _ = app.update(Message::Event(event));
+        }
+        let _ = app.update(Message::MissOver { number: 1 });
+        assert_eq!(app.state.surface(), Some(Surface::Note));
+        let _ = app.update(Message::MissOver { number: 2 });
+        assert_eq!(app.state.surface(), None);
+    }
+
+    #[test]
+    fn the_overlay_takes_no_input() {
+        for surface in [Surface::Pad(PAD_SIZE), Surface::Compact, Surface::Note] {
+            let settings = surface_settings(surface);
+            assert!(settings.events_transparent, "{surface:?}");
+            let keyboard = settings.keyboard_interactivity;
+            assert_eq!(keyboard, KeyboardInteractivity::None, "{surface:?}");
+        }
     }
 
     #[test]

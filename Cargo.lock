@@ -2072,6 +2072,7 @@ dependencies = [
  "evdev",
  "iced",
  "iced_layershell",
+ "iced_runtime",
  "libc",
  "serde",
  "toml",

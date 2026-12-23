@@ -415,7 +415,22 @@ impl Engine {
                 shaping,
                 clip_bounds: local_clip_bounds,
             } => {
-                let physical_bounds = *local_clip_bounds * transformation;
+                let Some(clip_bounds) = clip_bounds
+                    .intersection(&(*local_clip_bounds * transformation))
+                else {
+                    return;
+                };
+
+                let physical_bounds = self.text_pipeline.cached_bounds(
+                    content,
+                    *bounds,
+                    *size,
+                    *line_height,
+                    *font,
+                    *align_x,
+                    *align_y,
+                    *shaping,
+                ) * transformation;
 
                 if !clip_bounds.intersects(&physical_bounds) {
                     return;
