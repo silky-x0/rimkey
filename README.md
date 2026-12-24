@@ -261,7 +261,7 @@ What counts, and what does not:
 - If nothing is close enough, the overlay says "No match" and nothing runs.
 - A shape that is turned off is still compared. If your drawing is closest to it, you get "No match". Remove the shape if it gets in the way.
 
-If Rimkey often misses a shape, record it again in your own hand: select the shape and press **Record again**. Then draw it a few times under **Test shapes**, which shows the name of the shape it finds and runs nothing. A stroke that looks like none of your shapes runs nothing either, so a miss does no harm.
+If Rimkey often misses a shape, record it again in your own hand: select the shape and press **Record again**. Then draw it a few times under **Test shapes**, which shows the name of the shape it finds and runs nothing. A stroke that looks like none of your shapes runs nothing either.
 
 How close is close enough has so far been tuned on simulated strokes, not on drawings by real people.
 
