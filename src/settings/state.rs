@@ -1,19 +1,22 @@
 //! What the settings window knows and how each Message changes it. No window, no touchpad.
 
 use std::fs;
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use crate::config::{
     self, Action, BUTTON_COUNT, Behavior, Button, Color, Config, Edge, Edges, MAX_SAMPLE_POINTS,
     MIN_CANVAS_MM, Shape, TriggerKey,
 };
-use crate::geometry::{Layout, Pad, Point, Side, Zone};
+use crate::geometry::{Layout, Pad, Point, Side};
 use crate::overlay::Status;
 use crate::platform::RecordEvent;
 use crate::shapes;
 
 pub const SAMPLES: usize = 3;
 pub const IDLE_LIMIT_SECONDS: u8 = 20;
+/// Millimetres.
+pub const SIZE_STEP: f32 = 0.5;
 /// Assumed while there is no touchpad to ask.
 const USUAL_PAD: Pad = Pad {
     width_mm: 100.0,
@@ -31,8 +34,6 @@ pub struct Settings {
     pub pad_problem: Option<String>,
     /// Whether `rimkey daemon` runs.
     pub running: bool,
-    /// There was no config file yet.
-    pub first_run: bool,
     /// Why the config file could not be read. Nothing is saved while this is set.
     pub broken: Option<String>,
     /// The text of the file when it was last read or written.
@@ -43,9 +44,7 @@ pub struct Settings {
     pub edge_texts: [EdgeText; 4],
     /// The last custom command of each Shape, for when the user comes back to it.
     pub shape_commands: Vec<String>,
-    pub page: Page,
-    pub zone: Zone,
-    pub shape: usize,
+    pub selection: Selection,
     pub recording: Option<Recording>,
     pub question: Option<Question>,
     pub notice: Option<Notice>,
@@ -55,6 +54,8 @@ pub struct Settings {
 /// Text being typed. It reaches the draft only while it is valid.
 #[derive(Debug, Clone)]
 pub struct EdgeText {
+    pub size: String,
+    pub sensitivity: String,
     pub color: String,
     pub seek: String,
     /// The Buttons this edge had, in case the user comes back to a Button Row.
@@ -63,10 +64,16 @@ pub struct EdgeText {
     pub commands: Vec<String>,
 }
 
+/// What the window shows the settings of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Page {
-    Zones,
+pub enum Selection {
+    Edge(Side),
+    Button(Side, usize),
+    /// The Canvas, with all Shapes.
     Shapes,
+    Shape(usize),
+    /// How to get the missing touchpad.
+    Touchpad,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +144,7 @@ impl Recording {
 pub enum Field {
     Delay,
     Size(Side),
+    Sensitivity(Side),
     Color(Side),
     Seek(Side),
     Command(Side, usize),
@@ -153,14 +161,19 @@ pub struct Problem {
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    Page(Page),
-    Zone(Zone),
+    Select(Selection),
+    /// Selects with the keyboard, which moves the focus to the settings of it.
+    Open(Selection),
     TriggerKey(TriggerKey),
     Delay(String),
     Enabled(bool),
     Behavior(BehaviorKind),
     Size(f32),
+    SizeText(String),
+    /// Drags the inner border of an edge to this size.
+    Resize(Side, f32),
     Sensitivity(f32),
+    SensitivityText(String),
     Color(String),
     Seek(String),
     AddButton,
@@ -169,7 +182,6 @@ pub enum Message {
     SwapButton(usize),
     ButtonLabel(usize, String),
     ButtonAction(usize, Action),
-    Shape(usize),
     ShapeEnabled(bool),
     ShapeName(String),
     ShapeAction(Action),
@@ -193,6 +205,8 @@ pub enum Message {
     Save,
     Revert,
     Ask(Question),
+    /// A message that can lead to a question, with the control that had the focus before it.
+    From(Option<iced::widget::Id>, Box<Message>),
     Yes,
     No,
     Reload,
@@ -210,6 +224,8 @@ impl Edge {
             _ => vec![new_button()],
         };
         EdgeText {
+            size: one_decimal(self.size_mm),
+            sensitivity: one_decimal(self.sensitivity),
             color: String::from(self.color),
             seek: match self.behavior {
                 Behavior::Seek { seconds } => seconds.to_string(),
@@ -219,6 +235,25 @@ impl Edge {
             buttons,
         }
     }
+}
+
+/// The other edge and the Canvas keep their room.
+pub fn largest_size(edges: &Edges, side: Side, pad: Pad) -> f32 {
+    let (opposite, length) = match side {
+        Side::Left => (&edges.right, pad.width_mm),
+        Side::Right => (&edges.left, pad.width_mm),
+        Side::Top => (&edges.bottom, pad.height_mm),
+        Side::Bottom => (&edges.top, pad.height_mm),
+    };
+    let taken = if opposite.enabled {
+        opposite.size_mm
+    } else {
+        0.0
+    };
+    (length - MIN_CANVAS_MM - taken)
+        .floor()
+        .min(*config::EDGE_SIZE_MM.end())
+        .max(edges.get(side).size_mm)
 }
 
 fn command_of(action: &Action) -> String {
@@ -245,6 +280,15 @@ fn new_button() -> Button {
     }
 }
 
+impl Selection {
+    pub fn side(self) -> Option<Side> {
+        match self {
+            Self::Edge(side) | Self::Button(side, _) => Some(side),
+            Self::Shapes | Self::Shape(_) | Self::Touchpad => None,
+        }
+    }
+}
+
 impl BehaviorKind {
     pub const ALL: [Self; 4] = [Self::Volume, Self::Brightness, Self::Seek, Self::Buttons];
 
@@ -266,7 +310,10 @@ impl Settings {
         };
         let config = Config::default();
         let mut settings = Self {
-            first_run: !path.exists(),
+            selection: match pad_problem {
+                Some(_) => Selection::Touchpad,
+                None => Selection::Edge(Side::Right),
+            },
             running: false,
             path,
             pad,
@@ -278,9 +325,6 @@ impl Settings {
             shape_commands: Vec::new(),
             saved: config.clone(),
             draft: config,
-            page: Page::Zones,
-            zone: Zone::Edge(Side::Right),
-            shape: 0,
             recording: None,
             question: None,
             notice: None,
@@ -320,8 +364,25 @@ impl Settings {
         self.edge_texts = Side::ALL.map(|side| config.edges.get(side).text());
         let shapes = config.shapes.iter();
         self.shape_commands = shapes.map(|shape| command_of(&shape.action)).collect();
-        self.shape = self.shape.min(config.shapes.len().saturating_sub(1));
         self.draft = config;
+        self.keep_selection();
+    }
+
+    /// Something else is selected if the selected thing is gone.
+    fn keep_selection(&mut self) {
+        self.selection = match self.selection {
+            Selection::Button(side, i) => match self.draft.edges.get(side) {
+                Edge {
+                    enabled: true,
+                    behavior: Behavior::Buttons(buttons),
+                    ..
+                } => Selection::Button(side, i.min(buttons.len() - 1)),
+                _ => Selection::Edge(side),
+            },
+            Selection::Shape(i) if i >= self.draft.shapes.len() => Selection::Shapes,
+            Selection::Touchpad if self.pad_problem.is_none() => Selection::Edge(Side::Right),
+            selection => selection,
+        };
     }
 
     fn pad_checked(&mut self, pad: Result<Pad, String>) {
@@ -330,6 +391,7 @@ impl Settings {
                 let reload = pad != self.pad && (self.broken.is_some() || !self.changed());
                 self.pad = pad;
                 self.pad_problem = None;
+                self.keep_selection();
                 self.notice = Some(Notice::Done("Touchpad found".into()));
                 if reload {
                     self.load();
@@ -455,6 +517,7 @@ impl Settings {
             | Message::FocusPrevious
             | Message::ScrollToFocus(_)
             | Message::Focused
+            | Message::From(..)
             | Message::CheckTouchpad => return,
             _ => {}
         }
@@ -465,8 +528,8 @@ impl Settings {
         self.notice = None;
         let answered = self.question.take();
         match message {
-            Message::Page(page) => self.page = page,
-            Message::Zone(zone) => self.zone = zone,
+            Message::Select(selection) | Message::Open(selection) => self.selection = selection,
+            Message::Resize(side, mm) => self.resize(side, mm),
             Message::TriggerKey(key) => self.draft.trigger_key = key,
             Message::Delay(text) => {
                 if let Ok(ms) = number(&text, config::OVERLAY_DELAY_MS) {
@@ -474,22 +537,28 @@ impl Settings {
                 }
                 self.delay_text = text;
             }
-            Message::Shape(index) => self.shape = index,
             Message::ShapeEnabled(enabled) => self.edit_shape(|shape| shape.enabled = enabled),
             Message::ShapeName(name) => self.edit_shape(|shape| shape.name = name),
             Message::ShapeAction(action) => {
-                remember(&mut self.shape_commands, self.shape, &action);
+                if let Selection::Shape(i) = self.selection {
+                    remember(&mut self.shape_commands, i, &action);
+                }
                 self.edit_shape(|shape| shape.action = action);
             }
             Message::DeleteShape => {
-                if self.shape < self.draft.shapes.len() {
-                    self.draft.shapes.remove(self.shape);
-                    self.shape_commands.remove(self.shape);
-                    self.shape = self.shape.min(self.draft.shapes.len().saturating_sub(1));
+                if let Selection::Shape(i) = self.selection
+                    && i < self.draft.shapes.len()
+                {
+                    self.draft.shapes.remove(i);
+                    self.shape_commands.remove(i);
+                    self.selection = Selection::Shapes;
                 }
             }
             Message::Record(take) => {
-                self.page = Page::Shapes;
+                self.selection = match take {
+                    Take::Again(i) => Selection::Shape(i),
+                    Take::NewShape | Take::Try => Selection::Shapes,
+                };
                 self.recording = Some(Recording::new(take));
             }
             Message::Save => self.save(),
@@ -514,32 +583,77 @@ impl Settings {
                 }
             }
             message => {
-                if let Zone::Edge(side) = self.zone {
+                if let Some(side) = self.selection.side() {
                     self.edit_edge(side, message);
+                    self.keep_selection();
                 }
+            }
+        }
+        self.fit_sizes();
+    }
+
+    /// A size that was typed too large can fit once the opposite edge has made room for it.
+    fn fit_sizes(&mut self) {
+        for side in Side::ALL {
+            let largest = largest_size(&self.draft.edges, side, self.pad);
+            let text = &self.edge_texts[side as usize].size;
+            let edge = self.draft.edges.get_mut(side);
+            if *text != one_decimal(edge.size_mm)
+                && let Ok(mm) = decimal(text, *config::EDGE_SIZE_MM.start()..=largest)
+            {
+                edge.size_mm = tenths(mm);
             }
         }
     }
 
+    fn resize(&mut self, side: Side, mm: f32) {
+        if self.selection.side() != Some(side) {
+            self.selection = Selection::Edge(side);
+        }
+        let largest = largest_size(&self.draft.edges, side, self.pad);
+        let mm = mm.clamp(*config::EDGE_SIZE_MM.start(), largest);
+        self.edit_edge(side, Message::Size(mm));
+    }
+
+    fn selected_shape(&mut self) -> Option<&mut Shape> {
+        match self.selection {
+            Selection::Shape(i) => self.draft.shapes.get_mut(i),
+            _ => None,
+        }
+    }
+
     fn edit_shape(&mut self, edit: impl FnOnce(&mut Shape)) {
-        if let Some(shape) = self.draft.shapes.get_mut(self.shape) {
+        if let Some(shape) = self.selected_shape() {
             edit(shape);
         }
     }
 
     fn edit_edge(&mut self, side: Side, message: Message) {
-        let edges = &mut self.draft.edges;
-        let edge = match side {
-            Side::Left => &mut edges.left,
-            Side::Right => &mut edges.right,
-            Side::Top => &mut edges.top,
-            Side::Bottom => &mut edges.bottom,
-        };
+        let largest = largest_size(&self.draft.edges, side, self.pad);
+        let edge = self.draft.edges.get_mut(side);
         let text = &mut self.edge_texts[side as usize];
         match message {
             Message::Enabled(enabled) => edge.enabled = enabled,
-            Message::Size(mm) => edge.size_mm = tenths(mm),
-            Message::Sensitivity(factor) => edge.sensitivity = tenths(factor),
+            Message::Size(mm) => {
+                edge.size_mm = tenths(mm);
+                text.size = one_decimal(edge.size_mm);
+            }
+            Message::SizeText(mm) => {
+                if let Ok(mm) = decimal(&mm, *config::EDGE_SIZE_MM.start()..=largest) {
+                    edge.size_mm = tenths(mm);
+                }
+                text.size = mm;
+            }
+            Message::Sensitivity(factor) => {
+                edge.sensitivity = tenths(factor);
+                text.sensitivity = one_decimal(edge.sensitivity);
+            }
+            Message::SensitivityText(factor) => {
+                if let Ok(factor) = decimal(&factor, config::SENSITIVITY) {
+                    edge.sensitivity = tenths(factor);
+                }
+                text.sensitivity = factor;
+            }
             Message::Color(hex) => {
                 if let Ok(color) = Color::try_from(hex.clone()) {
                     edge.color = color;
@@ -553,6 +667,7 @@ impl Settings {
                 text.seek = seconds;
             }
             Message::Behavior(kind) => {
+                edge.enabled = true;
                 if kind == BehaviorKind::of(&edge.behavior) {
                     return;
                 }
@@ -572,6 +687,16 @@ impl Settings {
             }
             message => {
                 if let Behavior::Buttons(buttons) = &mut edge.behavior {
+                    self.selection = match (&message, self.selection) {
+                        (Message::AddButton, _) => Selection::Button(side, buttons.len()),
+                        (&Message::SwapButton(i), Selection::Button(_, at)) if at == i => {
+                            Selection::Button(side, i + 1)
+                        }
+                        (&Message::SwapButton(i), Selection::Button(_, at)) if at == i + 1 => {
+                            Selection::Button(side, i)
+                        }
+                        (_, selection) => selection,
+                    };
                     edit_buttons(buttons, &mut text.commands, message);
                 }
             }
@@ -646,7 +771,7 @@ impl Settings {
             enabled: true,
             samples,
         });
-        self.shape = shapes.len() - 1;
+        self.selection = Selection::Shape(shapes.len() - 1);
         self.shape_commands.push(String::new());
     }
 
@@ -690,7 +815,6 @@ impl Settings {
                 self.broken = None;
                 self.file = self.text_on_disk();
                 self.saved = self.draft.clone();
-                self.first_run = false;
                 let text = match self.pad_problem {
                     Some(_) => "Saved, but the sizes are not checked against your touchpad",
                     None => "Saved",
@@ -716,6 +840,13 @@ impl Settings {
         for side in Side::ALL {
             let edge = self.draft.edges.get(side);
             let text = &self.edge_texts[side as usize];
+            let largest = largest_size(&self.draft.edges, side, self.pad);
+            if let Err(text) = decimal(&text.size, *config::EDGE_SIZE_MM.start()..=largest) {
+                add(Field::Size(side), text);
+            }
+            if let Err(text) = decimal(&text.sensitivity, config::SENSITIVITY) {
+                add(Field::Sensitivity(side), text);
+            }
             if Color::try_from(text.color.clone()).is_err() {
                 add(Field::Color(side), "Write it as #rrggbb".into());
             }
@@ -768,19 +899,14 @@ impl Settings {
     }
 
     fn show(&mut self, field: Field) {
-        match field {
-            Field::Delay | Field::Other => self.page = Page::Zones,
+        self.selection = match field {
+            Field::Delay | Field::Other => return,
             Field::Size(side)
+            | Field::Sensitivity(side)
             | Field::Color(side)
-            | Field::Seek(side)
-            | Field::Command(side, _) => {
-                self.page = Page::Zones;
-                self.zone = Zone::Edge(side);
-            }
-            Field::ShapeName(index) | Field::ShapeCommand(index) => {
-                self.page = Page::Shapes;
-                self.shape = index;
-            }
+            | Field::Seek(side) => Selection::Edge(side),
+            Field::Command(side, i) => Selection::Button(side, i),
+            Field::ShapeName(i) | Field::ShapeCommand(i) => Selection::Shape(i),
         }
     }
 }
@@ -852,12 +978,24 @@ fn without_code(problem: &str) -> &str {
         .map_or(problem, |(text, _)| text)
 }
 
+fn one_decimal(value: f32) -> String {
+    format!("{value:.1}")
+}
+
+fn decimal(text: &str, range: RangeInclusive<f32>) -> Result<f32, String> {
+    let value = text.trim().replace(',', ".").parse().ok();
+    value.filter(|value| range.contains(value)).ok_or_else(|| {
+        let (min, max) = range.into_inner();
+        format!("Write a number from {min} to {max}")
+    })
+}
+
 /// Sliders give values such as 1.1000001.
 fn tenths(value: f32) -> f32 {
     (value * 10.0).round() / 10.0
 }
 
-fn number<T>(text: &str, range: std::ops::RangeInclusive<T>) -> Result<T, String>
+fn number<T>(text: &str, range: RangeInclusive<T>) -> Result<T, String>
 where
     T: std::str::FromStr + PartialOrd + std::fmt::Display,
 {
@@ -944,8 +1082,9 @@ mod tests {
         }
     }
 
-    const LEFT: Message = Message::Zone(Zone::Edge(Side::Left));
-    const TOP: Message = Message::Zone(Zone::Edge(Side::Top));
+    const LEFT: Message = Message::Select(Selection::Edge(Side::Left));
+    const TOP: Message = Message::Select(Selection::Edge(Side::Top));
+    const CIRCLE: Message = Message::Select(Selection::Shape(0));
 
     fn tick() -> Vec<Point> {
         shapes::tick_samples()[0].clone()
@@ -987,7 +1126,11 @@ mod tests {
     fn revert_and_reset_replace_the_draft_but_not_the_file() {
         let mut rig = Rig::new("revert");
         rig.send([Message::Delay("300".into()), Message::Save]);
-        rig.send([Message::Delay("nonsense".into()), Message::DeleteShape]);
+        rig.send([
+            Message::Delay("nonsense".into()),
+            CIRCLE,
+            Message::DeleteShape,
+        ]);
         assert!(rig.settings.changed());
         let settings = rig.send([Message::Revert]);
         assert!(!settings.changed());
@@ -1050,15 +1193,29 @@ mod tests {
             ),
             (vec![LEFT, Message::Size(85.0)], Field::Size(Side::Left)),
             (
+                vec![LEFT, Message::SizeText("80".into())],
+                Field::Size(Side::Left),
+            ),
+            (
+                vec![LEFT, Message::SensitivityText("fast".into())],
+                Field::Sensitivity(Side::Left),
+            ),
+            (
                 vec![TOP, Message::ButtonAction(2, command(" "))],
                 Field::Command(Side::Top, 2),
             ),
             (
-                vec![Message::Shape(1), Message::ShapeName(" ".into())],
+                vec![
+                    Message::Select(Selection::Shape(1)),
+                    Message::ShapeName(" ".into()),
+                ],
                 Field::ShapeName(1),
             ),
             (
-                vec![Message::Shape(2), Message::ShapeAction(command(""))],
+                vec![
+                    Message::Select(Selection::Shape(2)),
+                    Message::ShapeAction(command("")),
+                ],
                 Field::ShapeCommand(2),
             ),
         ];
@@ -1066,24 +1223,20 @@ mod tests {
             let mut rig = Rig::new(&format!("invalid-{i}"));
             rig.send(messages);
             assert_eq!(rig.problem().map(|p| p.field), Some(field));
-            let elsewhere = [Message::Page(Page::Shapes), Message::Shape(0), TOP];
-            let settings = rig.send(elsewhere);
+            let settings = rig.send([CIRCLE, TOP]);
             settings.update(Message::Save);
             assert!(settings.changed() && !settings.path.exists());
             settings.update(Message::ShowProblem);
             let shown = match field {
-                Field::Delay | Field::Other => settings.page == Page::Zones,
-                Field::ShapeName(index) | Field::ShapeCommand(index) => {
-                    settings.page == Page::Shapes && settings.shape == index
-                }
+                Field::Delay | Field::Other => Selection::Edge(Side::Top),
+                Field::ShapeName(i) | Field::ShapeCommand(i) => Selection::Shape(i),
+                Field::Command(side, i) => Selection::Button(side, i),
                 Field::Size(side)
+                | Field::Sensitivity(side)
                 | Field::Color(side)
-                | Field::Seek(side)
-                | Field::Command(side, _) => {
-                    settings.page == Page::Zones && settings.zone == Zone::Edge(side)
-                }
+                | Field::Seek(side) => Selection::Edge(side),
             };
-            assert!(shown, "{field:?}");
+            assert_eq!(settings.selection, shown);
         }
     }
 
@@ -1139,7 +1292,8 @@ mod tests {
         assert!(settings.recording.as_ref().unwrap().warnings.is_empty());
         let settings = rig.send([Message::Accept]);
         assert_eq!(settings.recording, None);
-        assert_eq!((settings.draft.shapes.len(), settings.shape), (4, 3));
+        assert_eq!(settings.draft.shapes.len(), 4);
+        assert_eq!(settings.selection, Selection::Shape(3));
         settings.update(Message::ShapeName("Cup".into()));
 
         rig.send([Message::Record(Take::Try)]);
@@ -1407,7 +1561,7 @@ mod tests {
     fn closing_asks_only_about_unsaved_changes() {
         assert!(Rig::new("close").send([Message::CloseRequested]).closing);
         let mut rig = Rig::new("close-changed");
-        let settings = rig.send([Message::DeleteShape, Message::CloseRequested]);
+        let settings = rig.send([CIRCLE, Message::DeleteShape, Message::CloseRequested]);
         assert!(!settings.closing);
         assert!(rig.send([Message::Yes]).closing);
     }
@@ -1429,7 +1583,7 @@ mod tests {
         let mut rig = Rig::new("later");
         let path = rig.settings.path.clone();
         rig.settings = Settings::new(path, Err(problem.into()));
-        assert!(rig.settings.first_run);
+        assert_eq!(rig.settings.selection, Selection::Touchpad);
         assert_eq!(
             rig.settings.commands().as_deref(),
             Some("sudo one\nsudo two")
@@ -1438,6 +1592,7 @@ mod tests {
         assert_eq!(settings.pad_problem.as_deref(), Some("gone"));
         let settings = rig.send([Message::Pad(Ok(PAD))]);
         assert_eq!((settings.pad, &settings.pad_problem), (PAD, &None));
+        assert_eq!(settings.selection, Selection::Edge(Side::Right));
         // Unsaved changes survive another touchpad.
         rig.send([Message::Delay("300".into())]);
         let small = Pad {
@@ -1447,6 +1602,100 @@ mod tests {
         let settings = rig.send([Message::Pad(Ok(small))]);
         assert_eq!(settings.draft.overlay_delay_ms, 300);
         settings.update(Message::Save);
-        assert!(!rig.settings.first_run);
+        assert_eq!(rig.on_disk().overlay_delay_ms, 300);
+    }
+
+    #[test]
+    fn a_dragged_border_stops_at_the_limits() {
+        let mut rig = Rig::new("resize");
+        let size = |settings: &Settings, side| settings.draft.edges.get(side).size_mm;
+        let settings = rig.send([Message::Resize(Side::Left, 20.04)]);
+        assert_eq!(settings.selection, Selection::Edge(Side::Left));
+        assert_eq!(size(settings, Side::Left), 20.0);
+        assert_eq!(settings.edge_texts[Side::Left as usize].size, "20.0");
+        assert_eq!(
+            size(rig.send([Message::Resize(Side::Left, -9.0)]), Side::Left),
+            1.0
+        );
+        let settings = rig.send([Message::Resize(Side::Left, 500.0)]);
+        // The right edge has 12 mm and the Canvas needs 10.
+        assert_eq!(size(settings, Side::Left), 79.0);
+        assert_eq!(settings.problems(), []);
+
+        // A Button of the edge stays selected.
+        let second = Selection::Button(Side::Top, 1);
+        let settings = rig.send([Message::Select(second), Message::Resize(Side::Top, 12.0)]);
+        assert_eq!(settings.selection, second);
+        assert_eq!(size(settings, Side::Top), 12.0);
+    }
+
+    #[test]
+    fn a_decimal_comma_is_as_good_as_a_point() {
+        let mut rig = Rig::new("comma");
+        let settings = rig.send([
+            Message::Select(Selection::Edge(Side::Right)),
+            Message::SizeText("12,5".into()),
+            Message::SensitivityText("0,7".into()),
+        ]);
+        assert_eq!(settings.problems(), []);
+        let edge = &settings.draft.edges.right;
+        assert_eq!((edge.size_mm, edge.sensitivity), (12.5, 0.7));
+        for wrong in ["1,2,3", "1.2,3", ","] {
+            let settings = rig.send([Message::SizeText(wrong.into())]);
+            assert_eq!(settings.problems().len(), 1, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn off_keeps_the_edge_and_any_word_turns_it_on_again() {
+        let mut rig = Rig::new("off");
+        let before = rig.settings.draft.clone();
+        let settings = rig.send([TOP, Message::Enabled(false)]);
+        assert!(!settings.draft.edges.top.enabled);
+        assert_eq!(settings.selection, Selection::Edge(Side::Top));
+        let settings = rig.send([Message::Behavior(BehaviorKind::Buttons)]);
+        assert_eq!(settings.draft, before);
+        let volume = [
+            Message::Enabled(false),
+            Message::Behavior(BehaviorKind::Volume),
+        ];
+        let top = &rig.send(volume).draft.edges.top;
+        assert!(top.enabled && top.behavior == Behavior::Volume);
+    }
+
+    #[test]
+    fn the_selection_follows_what_is_selected() {
+        let mut rig = Rig::new("selection");
+        let button = |i| Selection::Button(Side::Top, i);
+        rig.send([Message::Select(button(1))]);
+        let mut after = |messages: Vec<Message>| rig.send(messages).selection;
+        assert_eq!(after(vec![Message::SwapButton(1)]), button(2));
+        assert_eq!(after(vec![Message::SwapButton(1)]), button(1));
+        assert_eq!(after(vec![Message::SwapButton(3)]), button(1));
+        assert_eq!(after(vec![Message::AddButton]), button(5));
+        assert_eq!(after(vec![Message::RemoveButton(5)]), button(4));
+        assert_eq!(
+            after(vec![Message::Select(button(4)), Message::AddButton]),
+            button(5)
+        );
+        assert_eq!(after(vec![Message::Revert]), button(4));
+        let last = Message::Select(Selection::Shape(2));
+        assert_eq!(after(vec![last, Message::DeleteShape]), Selection::Shapes);
+    }
+
+    #[test]
+    fn a_look_around_changes_no_size_from_the_file() {
+        let mut rig = Rig::with_file("hundredths", Some("[edges.left]\nsize_mm = 12.34\n"));
+        assert!(!rig.send([LEFT, TOP, CIRCLE]).changed());
+    }
+
+    #[test]
+    fn a_size_that_was_too_large_counts_once_there_is_room() {
+        let mut rig = Rig::new("room");
+        rig.send([LEFT, Message::SizeText("80".into())]);
+        assert!(!rig.settings.problems().is_empty());
+        let settings = rig.send([Message::Resize(Side::Right, 5.0)]);
+        assert_eq!(settings.problems(), []);
+        assert_eq!(settings.draft.edges.left.size_mm, 80.0);
     }
 }
