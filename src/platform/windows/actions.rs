@@ -103,7 +103,7 @@ fn act(name: String, action: Action, events: &Events) -> Done {
             // SAFETY: takes no pointers.
             unsafe { LockWorkStation() }.map_err(|_| "Cannot lock the screen")?;
         }
-        Action::Screenshot => limited("Cannot take the screenshot", open_snipping_overlay)?,
+        Action::Screenshot => limited("The Snipping Tool does not answer", open_snipping_overlay)?,
         Action::Command { command } => run_command(name.clone(), &command, events.clone())?,
     }
     Ok(Some(Status::Ran(name)))

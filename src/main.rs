@@ -8,7 +8,8 @@ use rimkey::platform::{attach_console, open_from_shell, show_problem};
 use rimkey::settings;
 
 const USAGE: &str = "usage: rimkey daemon [--dry-run] [--touchpad PATH] [--keyboard PATH]
-       rimkey settings";
+       rimkey settings
+       rimkey --help | --version";
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1).peekable();
@@ -23,6 +24,14 @@ fn main() -> ExitCode {
         },
         Some("settings") => {
             settings::run().map_err(|problem| format!("rimkey settings: {problem}"))
+        }
+        Some("--help" | "-h") => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        Some("--version") => {
+            println!("rimkey {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
         }
         #[cfg(windows)]
         None => open_from_shell(),
