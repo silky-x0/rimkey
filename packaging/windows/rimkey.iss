@@ -26,6 +26,8 @@ Name: startup; Description: "Start Rimkey at login"; Check: IsFirstInstall
 
 [Files]
 Source: "{#Exe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"
+Source: "..\..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"
 
 [Icons]
 Name: "{autoprograms}\Rimkey"; Filename: "{app}\rimkey.exe"
