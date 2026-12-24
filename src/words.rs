@@ -1,15 +1,6 @@
 //! Names that differ between Linux and Windows.
 
-pub const LEFT_SUPER: &str = if cfg!(windows) {
-    "Left Win"
-} else {
-    "Left Super"
-};
-pub const RIGHT_SUPER: &str = if cfg!(windows) {
-    "Right Win"
-} else {
-    "Right Super"
-};
+pub const SUPER: &str = if cfg!(windows) { "Win" } else { "Super" };
 pub const EMPTY_WORKSPACE: &str = if cfg!(windows) {
     "New desktop"
 } else {
