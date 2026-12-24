@@ -210,7 +210,7 @@ The window looks like the lower half of a laptop. The keyboard row is at the top
 
 **Keyboard row.** Click a key to make it the trigger key: Ctrl, Super (Win on Windows) or Alt on either side, or Menu. The number on the space bar is how many milliseconds you hold the key before the overlay appears.
 
-**Touchpad.** Click an edge, a button or the canvas to see its settings. To make an edge larger or smaller, drag its inner border. An edge that is off stays as a thin strip that says "Off", so you can still click it.
+**Touchpad.** Click an edge, a button or the canvas to see its settings. A white frame shows what is selected. To make an edge larger or smaller, drag its inner border. An edge that is off stays as a thin strip that says "Off", so you can still click it. The canvas then reaches to the rim of the touchpad there, and you can draw shapes on that part too.
 
 **An edge.** Choose Volume, Brightness, Seek, Buttons or Off. Any edge can do any of these.
 
@@ -218,6 +218,8 @@ The window looks like the lower half of a laptop. The keyboard row is at the top
 - **Speed** 2 needs half the distance for the same change. 0.5 needs twice the distance. Buttons do not have it.
 - **Step** is how many seconds Seek jumps at a time.
 - **Colour** is the colour of the edge in the overlay. Pick one or type it as `#rrggbb`.
+
+Width, height and speed can have a decimal point or a decimal comma.
 
 **A button.** An edge can have 1 to 10 buttons. The large text is the label. Click it and type to rename the button. The arrows move the button, and **Add** and **Remove** change how many there are. **Whole edge** goes back to the settings of the edge. Choose one of the [actions](#actions), or **Command** to run a shell command you type.
 
@@ -227,7 +229,7 @@ The bottom line also says whether Rimkey is running, and how to start it if it i
 
 ## Shapes
 
-A shape is something you draw on the canvas with one finger, without lifting it. Rimkey comes with a circle, a tick and a Z. The overlay shows your shapes on the canvas.
+A shape is something you draw on the canvas with one finger, without lifting it. Rimkey comes with a circle, a tick and a Z. The overlay shows your shapes on the canvas. When you draw one, it shows the action that ran and the name of the shape below it. For a custom command it shows only the name of the shape.
 
 Click the canvas in the settings window to see all shapes. Click a shape to rename it, choose its action, record it again, turn it off or remove it.
 
