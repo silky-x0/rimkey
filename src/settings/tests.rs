@@ -1783,11 +1783,11 @@ fn a_zone_never_has_two_frames() {
     assert_eq!(clicked.find(inside, is_white), None);
     assert!(by_key.find(inside, is_white).is_some());
     // A zone that is not selected shows the focus too.
-    let left = Selection::Edge(Side::Left);
-    let area = cell(&mut rig, left);
-    let edge = beside(area, Side::Top, -2.0);
+    let area = cell(&mut rig, Selection::Edge(Side::Bottom));
+    let edge = beside(area, Side::Left, -2.0);
     assert_eq!(rig.draw().find(edge, is_white), None);
-    rig.focus(Id::from(format!("{left:?}")));
+    rig.key(Named::Tab);
+    assert_eq!(rig.focused(), Some(Id::new("Edge(Bottom)")));
     assert!(rig.draw().find(edge, is_white).is_some());
 }
 
