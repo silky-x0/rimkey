@@ -454,6 +454,8 @@ While the screen is locked, or another user's session is on it, Rimkey still cha
 | `--touchpad PATH` | Uses only this touchpad, such as `/dev/input/event5`. Linux only |
 | `--keyboard PATH` | Uses only this keyboard. Linux only |
 
+Only one `rimkey daemon` can run at a time, so stop the running copy first.
+
 ## Troubleshooting
 
 ### Linux
