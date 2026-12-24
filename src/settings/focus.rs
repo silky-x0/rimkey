@@ -7,6 +7,7 @@ use iced::keyboard::{self, Key, key::Named};
 use iced::widget::{Id, operation};
 use iced::{
     Border, Color, Element, Event, Length, Rectangle, Renderer, Size, Task, Theme, Vector, border,
+    touch,
 };
 
 use crate::pad_view::WHITE;
@@ -123,7 +124,10 @@ impl<Message> Widget<Message, Theme, Renderer> for Focus<'_, Message> {
     ) {
         let state = tree.state.downcast_mut::<State>();
         match event {
-            Event::Mouse(mouse::Event::ButtonPressed(_)) if state.focused => {
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+            | Event::Touch(touch::Event::FingerPressed { .. })
+                if state.focused =>
+            {
                 state.focused = false;
                 shell.request_redraw();
             }

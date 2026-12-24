@@ -201,9 +201,6 @@ fn shortcut(event: &Event, status: event::Status) -> Option<Message> {
             _ if status == event::Status::Captured && !modifiers.command() => None,
             Key::Named(Named::Backspace) => Some(Message::Undo),
             Key::Named(Named::Enter) => Some(Message::Accept),
-            Key::Named(
-                arrow @ (Named::ArrowLeft | Named::ArrowRight | Named::ArrowUp | Named::ArrowDown),
-            ) => Some(Message::Arrow(arrow)),
             Key::Character("s") if modifiers.command() => Some(Message::Save),
             _ => None,
         },

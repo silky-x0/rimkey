@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use iced::advanced::widget::Operation;
 use iced::advanced::widget::operation::{Focusable, Scrollable, TextInput};
 use iced::keyboard::{Location, Modifiers, key};
-use iced::{Point, Rectangle, Vector, mouse};
+use iced::{Point, Rectangle, Vector, mouse, touch};
 
 use super::*;
 use crate::config::{Action, Behavior, Button, TriggerKey};
@@ -319,7 +319,6 @@ fn enter_on_a_new_question_changes_nothing() {
         for tabs in 0..40 {
             let mut rig = Rig::new("question");
             rig.send(Message::Delay("300".into()));
-            rig.send(Message::Arrow(Named::ArrowLeft));
             for _ in 0..tabs {
                 rig.key(Named::Tab);
             }
@@ -1124,5 +1123,170 @@ fn long_and_right_to_left_names_stay_in_their_place() {
             let short = shorten(name, 13.0, SANS, 108.0);
             assert!(rig.look().has(&short), "{name}");
         }
+    }
+}
+
+const ARROWS: [Named; 4] = [
+    Named::ArrowLeft,
+    Named::ArrowRight,
+    Named::ArrowUp,
+    Named::ArrowDown,
+];
+
+fn with_ctrl(named: Named) -> Event {
+    let Event::Keyboard(keyboard::Event::KeyPressed {
+        key,
+        modified_key,
+        physical_key,
+        location,
+        text,
+        repeat,
+        ..
+    }) = pressed(Key::Named(named))
+    else {
+        unreachable!()
+    };
+    Event::Keyboard(keyboard::Event::KeyPressed {
+        key,
+        modified_key,
+        physical_key,
+        location,
+        modifiers: Modifiers::CTRL,
+        text,
+        repeat,
+    })
+}
+
+fn sizes(rig: &Rig) -> [f32; 4] {
+    Side::ALL.map(|side| rig.app.settings.draft.edges.get(side).size_mm)
+}
+
+#[test]
+fn arrows_resize_only_the_edge_whose_place_has_the_focus() {
+    use Named::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp};
+    let mut rig = Rig::new("arrows");
+    rig.app.settings.draft.edges.top.behavior = Behavior::Volume;
+    for (side, smaller, larger) in [
+        (Side::Left, ArrowLeft, ArrowRight),
+        (Side::Right, ArrowRight, ArrowLeft),
+        (Side::Top, ArrowUp, ArrowDown),
+        (Side::Bottom, ArrowDown, ArrowUp),
+    ] {
+        let place = Id::from(format!("{:?}", Selection::Edge(side)));
+        let before = sizes(&rig);
+        let mut after = |keys: &[Named]| {
+            rig.focus(place.clone());
+            keys.iter().for_each(|&key| rig.key(key));
+            assert_eq!(rig.focused().as_ref(), Some(&place));
+            let after = sizes(&rig);
+            for other in Side::ALL.into_iter().filter(|&other| other != side) {
+                assert_eq!(after[other as usize], before[other as usize]);
+            }
+            after[side as usize] - before[side as usize]
+        };
+        let others = ARROWS.into_iter().filter(|&k| k != smaller && k != larger);
+        assert_eq!(after(&others.collect::<Vec<_>>()), 0.0, "{side:?}");
+        assert_eq!(after(&[larger, larger]), 1.0, "{side:?}");
+        assert_eq!(after(&[smaller; 3]), -0.5, "{side:?}");
+        assert_eq!(rig.app.settings.selection, Selection::Edge(side));
+    }
+}
+
+#[test]
+fn arrows_leave_a_question_and_every_other_control_alone() {
+    for question in [Question::Reset, Question::Close, Question::Overwrite] {
+        for place in ["Edge(Right)", view::CANCEL] {
+            let mut rig = Rig::new("arrow-question");
+            rig.send(Message::Delay("300".into()));
+            rig.app.settings.question = Some(question);
+            rig.focus(Id::new(place));
+            let before = rig.app.settings.draft.clone();
+            ARROWS.into_iter().for_each(|key| rig.key(key));
+            assert_eq!(rig.app.settings.question, Some(question), "{place}");
+            assert_eq!(rig.app.settings.draft, before, "{place}");
+        }
+    }
+    for side in [Side::Right, Side::Bottom] {
+        let mut rig = Rig::new("arrow-controls");
+        rig.select(Selection::Edge(side));
+        rig.send(Message::Delay("300".into()));
+        let place = |side| Id::from(format!("{:?}", Selection::Edge(side)));
+        let places = [Side::Left, Side::Right, Side::Bottom].map(place);
+        let size_slider = [Id::new("Width slider"), Id::new("Height slider")];
+        let before = sizes(&rig);
+        for control in rig.look().controls {
+            if places.contains(&control.id) || size_slider.contains(&control.id) {
+                continue;
+            }
+            rig.focus(control.id.clone());
+            for key in ARROWS {
+                rig.key(key);
+                rig.event(&with_ctrl(key));
+            }
+            assert_eq!(sizes(&rig), before, "{:?}", control.id);
+        }
+    }
+}
+
+#[test]
+fn a_finger_on_a_touchscreen_selects_and_drags() {
+    let mut rig = Rig::new("finger");
+    let id = touch::Finger(7);
+    let finger = |rig: &mut Rig, event| rig.event(&Event::Touch(event));
+    let button = Selection::Button(Side::Top, 2);
+    for selection in [button, Selection::Shapes, Selection::Edge(Side::Left)] {
+        let position = cell(&mut rig, selection).center();
+        finger(&mut rig, touch::Event::FingerPressed { id, position });
+        finger(&mut rig, touch::Event::FingerLifted { id, position });
+        assert_eq!(rig.app.settings.selection, selection);
+    }
+    let left = |rig: &Rig| rig.app.settings.draft.edges.left.size_mm;
+    let before = left(&rig);
+    let area = cell(&mut rig, Selection::Edge(Side::Left));
+    let at = |x: f32| Point::new(area.x + area.width + x, area.center_y());
+    let position = at(8.0);
+    finger(&mut rig, touch::Event::FingerPressed { id, position });
+    assert_eq!(left(&rig), before);
+    let position = at(28.0);
+    finger(&mut rig, touch::Event::FingerMoved { id, position });
+    let larger = left(&rig) - before;
+    assert!(
+        (larger - 20.0 * PAD.width_mm / 660.0).abs() < 0.11,
+        "{larger}"
+    );
+    // Another finger does not take the border away.
+    let other = touch::Finger(8);
+    let position = at(90.0);
+    finger(
+        &mut rig,
+        touch::Event::FingerMoved {
+            id: other,
+            position,
+        },
+    );
+    assert_eq!(left(&rig) - before, larger);
+    finger(&mut rig, touch::Event::FingerLost { id, position });
+    finger(&mut rig, touch::Event::FingerMoved { id, position });
+    assert_eq!(left(&rig) - before, larger);
+}
+
+#[test]
+fn ten_buttons_on_a_side_can_be_clicked_from_top_to_bottom_in_the_smallest_window() {
+    let mut rig = Rig::new("side-clicks");
+    rig.app.settings.draft.edges.left.behavior = Behavior::Buttons(ten_buttons());
+    rig.app.settings.edge_texts[Side::Left as usize].commands = vec![String::new(); 10];
+    rig.resize(SMALLEST);
+    for i in 0..10 {
+        let button = Selection::Button(Side::Left, i);
+        let area = cell(&mut rig, button);
+        assert!(area.height > 13.0, "{area:?}");
+        for y in [area.y + 1.0, area.center_y(), area.y + area.height - 1.0] {
+            rig.select(Selection::Shapes);
+            rig.click(Point::new(area.x + 10.0, y));
+            assert_eq!(rig.app.settings.selection, button, "{y} in {area:?}");
+        }
+        let name = ten_buttons()[i].label.clone();
+        let name_id = Id::from(format!("name of {button:?}"));
+        assert_eq!(rig.focused(), Some(name_id), "{name}");
     }
 }

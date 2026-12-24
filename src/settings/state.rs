@@ -4,8 +4,6 @@ use std::fs;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
-use iced::keyboard::key::Named;
-
 use crate::config::{
     self, Action, BUTTON_COUNT, Behavior, Button, Color, Config, Edge, Edges, MAX_SAMPLE_POINTS,
     MIN_CANVAS_MM, Shape, TriggerKey,
@@ -174,8 +172,6 @@ pub enum Message {
     SizeText(String),
     /// Drags the inner border of an edge to this size.
     Resize(Side, f32),
-    /// Moves the inner border of the selected edge a little.
-    Arrow(Named),
     Sensitivity(f32),
     SensitivityText(String),
     Color(String),
@@ -530,7 +526,6 @@ impl Settings {
         match message {
             Message::Select(selection) | Message::Open(selection) => self.selection = selection,
             Message::Resize(side, mm) => self.resize(side, mm),
-            Message::Arrow(key) => self.nudge(key),
             Message::TriggerKey(key) => self.draft.trigger_key = key,
             Message::Delay(text) => {
                 if let Ok(ms) = number(&text, config::OVERLAY_DELAY_MS) {
@@ -614,23 +609,6 @@ impl Settings {
         let largest = largest_size(&self.draft.edges, side, self.pad);
         let mm = mm.clamp(*config::EDGE_SIZE_MM.start(), largest);
         self.edit_edge(side, Message::Size(mm));
-    }
-
-    fn nudge(&mut self, key: Named) {
-        let Selection::Edge(side) = self.selection else {
-            return;
-        };
-        let (smaller, larger) = match side {
-            Side::Left => (Named::ArrowLeft, Named::ArrowRight),
-            Side::Right => (Named::ArrowRight, Named::ArrowLeft),
-            Side::Top => (Named::ArrowUp, Named::ArrowDown),
-            Side::Bottom => (Named::ArrowDown, Named::ArrowUp),
-        };
-        let edge = self.draft.edges.get(side);
-        if edge.enabled && (key == smaller || key == larger) {
-            let by = if key == larger { SIZE_STEP } else { -SIZE_STEP };
-            self.resize(side, edge.size_mm + by);
-        }
     }
 
     fn selected_shape(&mut self) -> Option<&mut Shape> {
@@ -1001,7 +979,7 @@ fn one_decimal(value: f32) -> String {
 }
 
 fn decimal(text: &str, range: RangeInclusive<f32>) -> Result<f32, String> {
-    let value = text.trim().parse().ok();
+    let value = text.trim().replace(',', ".").parse().ok();
     value.filter(|value| range.contains(value)).ok_or_else(|| {
         let (min, max) = range.into_inner();
         format!("Write a number from {min} to {max}")
@@ -1648,33 +1626,19 @@ mod tests {
     }
 
     #[test]
-    fn arrows_move_the_border_of_the_selected_edge() {
-        use Named::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp};
-        let mut rig = Rig::new("arrows");
-        for (side, smaller, larger, others) in [
-            (Side::Left, ArrowLeft, ArrowRight, [ArrowUp, ArrowDown]),
-            (Side::Right, ArrowRight, ArrowLeft, [ArrowUp, ArrowDown]),
-            (Side::Top, ArrowUp, ArrowDown, [ArrowLeft, ArrowRight]),
-            (Side::Bottom, ArrowDown, ArrowUp, [ArrowLeft, ArrowRight]),
-        ] {
-            let before = rig.settings.draft.edges.get(side).size_mm;
-            rig.send([Message::Select(Selection::Edge(side))]);
-            let mut after = |keys: Vec<Named>| {
-                let settings = rig.send(keys.into_iter().map(Message::Arrow));
-                settings.draft.edges.get(side).size_mm - before
-            };
-            assert_eq!(after(others.to_vec()), 0.0, "{side:?}");
-            assert_eq!(after(vec![larger, larger]), 1.0, "{side:?}");
-            assert_eq!(after(vec![smaller; 3]), -0.5, "{side:?}");
-        }
-        for selection in [Selection::Shapes, Selection::Button(Side::Top, 0)] {
-            let before = rig.settings.draft.clone();
-            let settings = rig.send([
-                Message::Select(selection),
-                Message::Arrow(ArrowDown),
-                Message::Arrow(ArrowRight),
-            ]);
-            assert_eq!(settings.draft, before);
+    fn a_decimal_comma_is_as_good_as_a_point() {
+        let mut rig = Rig::new("comma");
+        let settings = rig.send([
+            Message::Select(Selection::Edge(Side::Right)),
+            Message::SizeText("12,5".into()),
+            Message::SensitivityText("0,7".into()),
+        ]);
+        assert_eq!(settings.problems(), []);
+        let edge = &settings.draft.edges.right;
+        assert_eq!((edge.size_mm, edge.sensitivity), (12.5, 0.7));
+        for wrong in ["1,2,3", "1.2,3", ","] {
+            let settings = rig.send([Message::SizeText(wrong.into())]);
+            assert_eq!(settings.problems().len(), 1, "{wrong}");
         }
     }
 
