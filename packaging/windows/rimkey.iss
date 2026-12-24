@@ -32,6 +32,8 @@ Name: "{autoprograms}\Rimkey"; Filename: "{app}\rimkey.exe"
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Rimkey"; ValueData: """{app}\rimkey.exe"" daemon"; Tasks: startup
+; Without its switch in Startup Apps the program counts as switched on.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"; ValueType: none; ValueName: "Rimkey"; Flags: deletevalue dontcreatekey; Tasks: startup
 
 [Run]
 Filename: "{app}\rimkey.exe"; Description: "Start Rimkey"; Flags: nowait postinstall skipifsilent
@@ -40,6 +42,9 @@ Filename: "{app}\rimkey.exe"; Parameters: "daemon"; Flags: nowait; Check: Wizard
 [Code]
 const
   WM_CLOSE = $0010;
+  StopTime = 5000;
+  StillOpen = 'Rimkey is still open. Its settings may have changes that are not saved. '
+    + 'Save or discard them, then choose Retry.';
 
 function IsFirstInstall: Boolean;
 begin
@@ -52,23 +57,52 @@ begin
     PostMessage(Window, WM_CLOSE, 0, 0);
 end;
 
-procedure StopRimkey;
+function IsRunning: Boolean;
+var
+  Exe: String;
 begin
-  CloseWindow(FindWindowByClassName('RimkeyTray'));
-  CloseWindow(FindWindowByWindowName('Rimkey settings'));
-  Sleep(1000);
+  Exe := ExpandConstant('{app}\rimkey.exe');
+  Result := False;
+  if FileExists(Exe) then
+    try
+      { Windows refuses this while the program runs. }
+      TFileStream.Create(Exe, fmOpenReadWrite or fmShareExclusive).Free;
+    except
+      Result := True;
+    end;
+end;
+
+{ False if it still runs and the user, or a silent run, gives up. }
+function StopRimkey: Boolean;
+var
+  Waited: Integer;
+begin
+  repeat
+    CloseWindow(FindWindowByClassName('RimkeyTray'));
+    CloseWindow(FindWindowByWindowName('Rimkey settings'));
+    Waited := 0;
+    while IsRunning and (Waited < StopTime) do
+    begin
+      Sleep(100);
+      Waited := Waited + 100;
+    end;
+    Result := not IsRunning;
+  until Result or (SuppressibleMsgBox(StillOpen, mbError, MB_RETRYCANCEL, IDCANCEL) = IDCANCEL);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  StopRimkey;
+  if not StopRimkey then
+    Result := 'Rimkey is still open, so nothing was changed.';
 end;
 
 procedure CurUninstallStepChanged(Step: TUninstallStep);
 begin
   if Step = usUninstall then
   begin
-    StopRimkey;
+    if not StopRimkey then
+      Abort;
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Rimkey');
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run', 'Rimkey');
   end;
 end;
