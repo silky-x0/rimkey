@@ -1666,20 +1666,26 @@ fn links_are_level_with_the_text_beside_them() {
 #[test]
 fn a_new_selection_starts_at_the_top_of_its_settings() {
     let mut rig = Rig::new("scroll-top");
-    let path = rig.app.settings.path.clone();
-    rig.app.settings = crowded();
-    rig.app.settings.path = path;
     rig.resize(SMALLEST);
-    rig.select(Selection::Shapes);
-    let top = bounds_of(&mut rig, "tile 0").y;
-    while rig.focused() != Some(Id::new("tile 19")) {
+    for side in [Side::Right, Side::Bottom] {
+        rig.select(Selection::Edge(side));
+        for wrong in [
+            Message::SizeText("x".into()),
+            Message::SensitivityText("x".into()),
+            Message::Seek("x".into()),
+            Message::Color("x".into()),
+        ] {
+            rig.send(wrong);
+        }
+    }
+    rig.send(Message::Behavior(BehaviorKind::Seek));
+    let top = bounds_of(&mut rig, "word Seek").y;
+    while rig.focused() != Some(Id::new("Colour")) {
         rig.key(Named::Tab);
     }
-    assert!(bounds_of(&mut rig, "tile 0").y < top);
-    // Nothing takes the focus here, which would scroll too.
+    assert!(bounds_of(&mut rig, "word Seek").y < top);
     rig.select(Selection::Edge(Side::Right));
-    rig.select(Selection::Shapes);
-    assert_eq!(bounds_of(&mut rig, "tile 0").y, top);
+    assert_eq!(bounds_of(&mut rig, "word Volume").y, top);
 }
 
 #[test]
@@ -1748,4 +1754,59 @@ fn the_delay_explains_the_compact_readout() {
     assert_eq!(rig.draw().find(below, is_ink), None);
     rig.screen.pointer = Some(field.center());
     assert!(rig.draw().find(below, is_ink).is_some());
+}
+
+#[test]
+fn a_zone_never_has_two_frames() {
+    let mut rig = Rig::new("one-frame");
+    let selection = Selection::Edge(Side::Right);
+    let area = cell(&mut rig, selection);
+    let id = Id::from(format!("{selection:?}"));
+    // Where a second frame would be, and where only the thicker one for the keyboard reaches.
+    let outside = [Side::Top, Side::Right, Side::Bottom].map(|side| beside(area, side, 3.0));
+    let inside = beside(area, Side::Top, -4.0);
+    rig.click(area.center());
+    assert_eq!(rig.focused().as_ref(), Some(&id));
+    let clicked = rig.draw();
+    rig.key(Named::ArrowUp);
+    let by_key = rig.draw();
+    for picture in [&clicked, &by_key] {
+        for place in outside {
+            assert_eq!(picture.find(place, is_white), None);
+        }
+        assert!(
+            picture
+                .find(beside(area, Side::Top, -2.0), is_white)
+                .is_some()
+        );
+    }
+    assert_eq!(clicked.find(inside, is_white), None);
+    assert!(by_key.find(inside, is_white).is_some());
+    // A zone that is not selected shows the focus too.
+    let left = Selection::Edge(Side::Left);
+    let area = cell(&mut rig, left);
+    let edge = beside(area, Side::Top, -2.0);
+    assert_eq!(rig.draw().find(edge, is_white), None);
+    rig.focus(Id::from(format!("{left:?}")));
+    assert!(rig.draw().find(edge, is_white).is_some());
+}
+
+#[test]
+fn the_values_of_an_edge_end_where_the_keys_end() {
+    for size in [SMALLEST, USUAL, LARGE] {
+        let mut rig = Rig::new("value-margin");
+        rig.resize(size);
+        let end = |rig: &mut Rig, id| {
+            let bounds = bounds_of(rig, id);
+            bounds.x + bounds.width
+        };
+        let keys = end(&mut rig, "RightCtrl");
+        assert!((end(&mut rig, "Colour") - keys).abs() < 0.5, "{size:?}");
+        let look = rig.look();
+        let unit = look.texts.iter().find(|(text, ..)| text == "mm").unwrap().1;
+        assert!(
+            (unit.x + unit.width - keys).abs() < 3.0,
+            "{size:?} {unit:?}"
+        );
+    }
 }

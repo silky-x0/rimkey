@@ -13,9 +13,9 @@ pub use linux::run;
 #[cfg(windows)]
 pub use windows::{CLASS, run};
 
-use crate::config::Config;
+use crate::config::{Action, Config};
 use crate::engine::{Level, View};
-use crate::geometry::Layout;
+use crate::geometry::{Layout, Zone};
 use crate::pad_view::{self, Compact, PadView};
 
 const PAD_SIZE: Size = Size::new(480.0, 300.0);
@@ -78,6 +78,8 @@ struct State {
     /// Counts touches and lifts.
     changes: u32,
     status: Option<Status>,
+    /// The Shape that ran the Action in `status`.
+    shape: Option<String>,
     failure: Option<String>,
     failures: u32,
     missed: bool,
@@ -167,8 +169,26 @@ impl State {
                 let seconds = before.saturating_add(seconds);
                 self.status = Some(Status::Seek { seconds });
             }
+            Event::Status(Status::Ran(name)) => {
+                let action = self.action_of_shape(&name);
+                self.shape = action.is_some().then(|| name.clone());
+                self.status = Some(Status::Ran(action.map_or(name, Into::into)));
+            }
             Event::Status(status) => self.status = Some(status),
         }
+    }
+
+    /// What the Shape called `name` does, if a Shape was drawn last and that is certain. The name of
+    /// a custom command says more than the word for it.
+    fn action_of_shape(&self, name: &str) -> Option<&'static str> {
+        let (config, _) = self.pad.as_ref()?;
+        let shapes = config.shapes.iter();
+        let mut shapes = shapes.filter(|shape| shape.enabled && shape.name == name);
+        let action = &shapes.next()?.action;
+        let is_certain = shapes.all(|shape| shape.action == *action)
+            && self.touched.zone == Some(Zone::Canvas)
+            && !matches!(action, Action::Command { .. });
+        is_certain.then(|| pad_view::action_name(action))
     }
 
     fn surface(&self) -> Option<Surface> {
@@ -204,6 +224,7 @@ impl State {
                     view: &self.touched,
                     status: self.status.as_ref(),
                     failure: self.failure.as_deref(),
+                    shape: self.shape.as_deref(),
                 })
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -215,6 +236,7 @@ impl State {
                 view: self.view.clone(),
                 status: self.status.as_ref(),
                 failure: self.failure.as_deref(),
+                shape: self.shape.as_deref(),
                 hint: "No shapes yet",
                 selected: None,
                 ghost: false,
@@ -265,8 +287,9 @@ mod tests {
     use iced::Rectangle;
 
     use super::*;
-    use crate::geometry::Pad;
+    use crate::geometry::{Pad, Side};
     use crate::headless::{RIGHT_TO_LEFT, Screen};
+    use crate::words::LAUNCHER;
 
     const PAD: Pad = Pad {
         width_mm: 100.0,
@@ -410,6 +433,61 @@ mod tests {
             let starts = columns.filter(|x| has_ink(x) && !has_ink(&(x - 1)));
             assert_eq!(starts.count(), in_first_row, "{count} shapes");
         }
+    }
+
+    #[test]
+    fn a_recognised_shape_shows_what_it_ran() {
+        let ran = |name: &str| Event::Status(Status::Ran(name.into()));
+        let touch = |zone| {
+            Event::View(View {
+                zone: Some(zone),
+                touch: Some([50.0, 25.0]),
+                ..View::default()
+            })
+        };
+        let after = |zone, change: &dyn Fn(&mut Config), name: &str| {
+            let Event::Show {
+                mut config,
+                layout,
+                compact,
+            } = show()
+            else {
+                unreachable!()
+            };
+            change(&mut config);
+            let show = Event::Show {
+                config,
+                layout,
+                compact,
+            };
+            let state = state([show, touch(zone), view(None), ran(name)]);
+            let Some(Status::Ran(shown)) = state.status else {
+                unreachable!()
+            };
+            (shown, state.shape)
+        };
+        let same = |_: &mut Config| {};
+        let launcher = (LAUNCHER.to_owned(), Some("Circle".to_owned()));
+        assert_eq!(after(Zone::Canvas, &same, "Circle"), launcher);
+        // A Button can have the name of a Shape, and some Actions say what they did.
+        let top = Zone::Edge(Side::Top);
+        assert_eq!(after(top, &same, "Circle"), ("Circle".into(), None));
+        assert_eq!(after(Zone::Canvas, &same, "Muted"), ("Muted".into(), None));
+        let command = |config: &mut Config| {
+            config.shapes[0].action = Action::Command {
+                command: "kitty".into(),
+            };
+        };
+        assert_eq!(
+            after(Zone::Canvas, &command, "Circle"),
+            ("Circle".into(), None)
+        );
+        // Nothing tells which of the two it was.
+        let twice = |config: &mut Config| config.shapes[1].name = "Circle".into();
+        assert_eq!(
+            after(Zone::Canvas, &twice, "Circle"),
+            ("Circle".into(), None)
+        );
     }
 
     #[test]

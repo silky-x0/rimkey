@@ -7,12 +7,12 @@ use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
 use iced::widget::{Id, Stack, pin, space};
 use iced::{Element, Point, Rectangle, Renderer, Size, Theme, Vector, mouse};
 
-use super::focus::focus;
+use super::focus::framed_focus;
 use super::state::{Message, SIZE_STEP, Selection, Settings};
 use crate::config::Behavior;
 use crate::engine::View;
 use crate::geometry::{self, Layout, Side, Zone, ZoneArea};
-use crate::pad_view::{PadView, Projection, WHITE};
+use crate::pad_view::{CORNER, PadView, Projection, WHITE, cell_shape};
 
 /// An edge is at least this deep in the picture, so that it can be clicked even when it is off.
 const RAIL: f32 = 16.0;
@@ -79,6 +79,7 @@ pub fn touchpad(settings: &Settings, size: Size) -> Element<'_, Message> {
         view: View::default(),
         status: None,
         failure: None,
+        shape: None,
         hint: "No shapes yet",
         selected,
         ghost: false,
@@ -88,10 +89,16 @@ pub fn touchpad(settings: &Settings, size: Size) -> Element<'_, Message> {
         .height(size.height);
     let stops = stops.into_iter().map(|(selection, cell)| {
         let stop = space().width(cell.width).height(cell.height);
-        let stop = focus(place_id(selection), stop, move |key| match key {
+        let (min, inner, radius) = cell_shape(Rectangle::with_size(size), cell, CORNER);
+        let frame = (
+            Rectangle::new(min, inner) - Vector::new(cell.x, cell.y),
+            radius,
+        );
+        let on_key = move |key| match key {
             Named::Enter | Named::Space => Some(Message::Open(selection)),
             _ => nudge(settings, selection, key),
-        });
+        };
+        let stop = framed_focus(place_id(selection), stop, Some(frame), on_key);
         pin(stop).position(cell.position()).into()
     });
     Stack::with_children([picture.into()].into_iter().chain(stops))

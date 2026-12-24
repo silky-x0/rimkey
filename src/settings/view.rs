@@ -32,7 +32,7 @@ use crate::geometry::{self, Layout, Side};
 use crate::overlay::Status;
 use crate::pad_view::{
     self, ERROR, FLAT, INK, KEY, MONO, PadView, RAISED, REST, SANS, SECONDARY, TRACK, WHITE,
-    draw_fitted, draw_stroke, mix, rgb,
+    action_name, draw_fitted, draw_stroke, mix, rgb,
 };
 use crate::{shapes, words};
 
@@ -55,7 +55,6 @@ const LINE: f32 = 16.0;
 const LARGEST_WIDTH: f32 = 1280.0;
 const TITLE_SIZES: [f32; 4] = [44.0, 36.0, 28.0, 22.0];
 const TITLE_HEIGHT: f32 = 48.0;
-const FIELDS_WIDTH: f32 = 440.0;
 const FIELD_GAP: f32 = 12.0;
 const LABEL_WIDTH: f32 = 64.0;
 const UNIT_WIDTH: f32 = 24.0;
@@ -462,7 +461,7 @@ fn edge_palm<'a>(
     }
     let error = error_of(problems, Field::Color(side));
     fields = fields.push(color_field(edge, texts, error));
-    halves(width, heading, left, fields.max_width(FIELDS_WIDTH))
+    halves(width, heading, left, fields)
 }
 
 fn color_field<'a>(
@@ -764,6 +763,7 @@ fn recording_pad<'a>(
         },
         status: recording.results.last(),
         failure: recording.too_short.then_some("Too short, draw it larger"),
+        shape: None,
         hint: if recording.is_complete() {
             "The touchpad moves the pointer again"
         } else {
@@ -1489,21 +1489,6 @@ fn key_name(key: TriggerKey) -> &'static str {
         TriggerKey::LeftCtrl | TriggerKey::RightCtrl => "Ctrl",
         TriggerKey::LeftSuper | TriggerKey::RightSuper => words::SUPER,
         TriggerKey::Menu => "Menu",
-    }
-}
-
-fn action_name(action: &Action) -> &'static str {
-    match action {
-        Action::Screenshot => "Screenshot",
-        Action::PlayPause => "Play/Pause",
-        Action::NextTrack => "Next track",
-        Action::PreviousTrack => "Previous track",
-        Action::Mute => "Mute",
-        Action::MicMute => "Mic mute",
-        Action::EmptyWorkspace => words::EMPTY_WORKSPACE,
-        Action::Launcher => words::LAUNCHER,
-        Action::LockScreen => "Lock screen",
-        Action::Command { .. } => "Command",
     }
 }
 

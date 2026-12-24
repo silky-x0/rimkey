@@ -7,10 +7,11 @@ use iced::border::Radius;
 use iced::widget::canvas::{self, Frame, Geometry, LineCap, LineJoin, Path, Stroke, Text};
 use iced::{Color, Font, Point, Rectangle, Renderer, Size, Theme, Vector, mouse};
 
-use crate::config::{self, Behavior, Config};
+use crate::config::{self, Action, Behavior, Config};
 use crate::engine::{Level, View};
 use crate::geometry::{self, Layout, Pad, Rect, Side, Zone, ZoneArea};
 use crate::overlay::Status;
+use crate::words;
 
 /// Loaded by both windows, so text looks and measures the same on every system.
 pub const FONTS: [&[u8]; 3] = [
@@ -41,7 +42,7 @@ pub const BORDER: Color = Color::from_rgb8(0x6b, 0x70, 0x76);
 
 /// How much of its color a touched Zone takes on.
 const TINT: f32 = 0.22;
-const CORNER: f32 = 12.0;
+pub const CORNER: f32 = 12.0;
 /// Where the marks on the rim start, clear of the round corners.
 const RULER_START: f32 = 16.0;
 const LABEL_SIZES: [f32; 3] = [13.0, 12.0, 11.0];
@@ -69,6 +70,8 @@ pub struct PadView<'a> {
     pub view: View,
     pub status: Option<&'a Status>,
     pub failure: Option<&'a str>,
+    /// The Shape whose Action ran.
+    pub shape: Option<&'a str>,
     /// Shown on the Canvas while nothing else is, not even a Shape.
     pub hint: &'a str,
     /// An edge or one of its Buttons, filled with its color.
@@ -85,6 +88,8 @@ pub struct Compact<'a> {
     pub view: &'a View,
     pub status: Option<&'a Status>,
     pub failure: Option<&'a str>,
+    /// The Shape whose Action ran.
+    pub shape: Option<&'a str>,
 }
 
 /// The largest rectangle inside `available` with the shape of `pad`.
@@ -328,7 +333,7 @@ impl PadView<'_> {
             Some(status) if let Some(readout) = Readout::of(status) => {
                 readout.draw(frame, area_for_status);
             }
-            Some(Status::Ran(name)) => draw_title(frame, area_for_status, name),
+            Some(Status::Ran(name)) => draw_ran(frame, area_for_status, name, self.shape),
             Some(Status::ShapeUnknown) => draw_title(frame, area_for_status, NO_MATCH),
             _ => match touched_name(self.config, &self.view) {
                 Some(name) if self.view.touch.is_some() => {
@@ -393,7 +398,20 @@ impl<Message> canvas::Program<Message> for Compact<'_> {
                 let from = Point::new(area.x + area.width, area.center_y() + 28.0 * 0.65);
                 readout.draw_figure(&mut frame, from, 1.0, 28.0);
             }
-            Some(Status::Ran(done)) => name(done),
+            Some(Status::Ran(done)) => {
+                name(done);
+                if let Some(shape) = self.shape {
+                    let used = text_width(done, 16.0, SANS) + 16.0;
+                    if used + text_width(shape, 13.0, SANS) <= area.width {
+                        let at = Point::new(area.x + area.width, area.center_y());
+                        let shape = Text {
+                            align_x: text::Alignment::Right,
+                            ..label(shape.into(), at, 13.0, SECONDARY, SANS)
+                        };
+                        draw_text(&mut frame, shape);
+                    }
+                }
+            }
             Some(Status::ShapeUnknown) => name(NO_MATCH),
             _ if !self.view.stroke.is_empty() => {
                 let canvas = self.layout.canvas();
@@ -439,6 +457,38 @@ fn behavior_name(behavior: &Behavior) -> &'static str {
         Behavior::Seek { .. } => "Seek",
         Behavior::Buttons(_) => "Buttons",
     }
+}
+
+pub fn action_name(action: &Action) -> &'static str {
+    match action {
+        Action::Screenshot => "Screenshot",
+        Action::PlayPause => "Play/Pause",
+        Action::NextTrack => "Next track",
+        Action::PreviousTrack => "Previous track",
+        Action::Mute => "Mute",
+        Action::MicMute => "Mic mute",
+        Action::EmptyWorkspace => words::EMPTY_WORKSPACE,
+        Action::Launcher => words::LAUNCHER,
+        Action::LockScreen => "Lock screen",
+        Action::Command { .. } => "Command",
+    }
+}
+
+/// What ran, and below it the Shape that did it if there is room.
+fn draw_ran(frame: &mut Frame, area: Rectangle, name: &str, shape: Option<&str>) {
+    const LINE: f32 = 20.0;
+    let fits =
+        |shape: &&str| area.height >= 3.0 * LINE && text_width(shape, 13.0, SANS) <= area.width;
+    let Some(shape) = shape.filter(fits) else {
+        return draw_title(frame, area, name);
+    };
+    let above = Rectangle {
+        height: area.height - LINE,
+        ..area
+    };
+    draw_title(frame, above, name);
+    let at = Point::new(area.center_x(), above.center_y() + 1.5 * LINE);
+    draw_text(frame, label(shape.into(), at, 13.0, SECONDARY, SANS));
 }
 
 fn draw_title(frame: &mut Frame, area: Rectangle, name: &str) {
@@ -605,12 +655,18 @@ fn fill_cell(frame: &mut Frame, plate: Rectangle, cell: Rectangle, corner: f32, 
 fn draw_outline(frame: &mut Frame, plate: Rectangle, cell: Rectangle) {
     let (min, size, radius) = cell_shape(plate, cell, CORNER);
     let inner = Rectangle::new(min, size).shrink(1.0);
+    let radius = Radius {
+        top_left: radius.top_left - 1.0,
+        top_right: radius.top_right - 1.0,
+        bottom_right: radius.bottom_right - 1.0,
+        bottom_left: radius.bottom_left - 1.0,
+    };
     let outline = Path::rounded_rectangle(inner.position(), inner.size(), radius);
     let line = Stroke::default().with_width(2.0).with_color(WHITE);
     frame.stroke(&outline, line);
 }
 
-fn cell_shape(plate: Rectangle, cell: Rectangle, corner: f32) -> (Point, Size, Radius) {
+pub fn cell_shape(plate: Rectangle, cell: Rectangle, corner: f32) -> (Point, Size, Radius) {
     let left = near(cell.x, plate.x);
     let right = near(cell.x + cell.width, plate.x + plate.width);
     let top = near(cell.y, plate.y);
@@ -636,7 +692,7 @@ fn cell_shape(plate: Rectangle, cell: Rectangle, corner: f32) -> (Point, Size, R
 
 fn draw_border(frame: &mut Frame, plate: Rectangle, corner: f32) {
     let rim = plate.shrink(0.5);
-    let corner = corner.min(rim.width / 2.0).min(rim.height / 2.0);
+    let corner = (corner - 0.5).min(rim.width / 2.0).min(rim.height / 2.0);
     frame.stroke(
         &Path::rounded_rectangle(rim.position(), rim.size(), Radius::from(corner)),
         Stroke::default().with_width(1.0).with_color(BORDER),
@@ -1053,7 +1109,7 @@ mod tests {
     use iced::Element;
 
     use super::*;
-    use crate::config::{Action, Button};
+    use crate::config::Button;
     use crate::headless::{Picture, RIGHT_TO_LEFT, Screen, is_ink, load_fonts};
 
     fn over(top: Color, below: Color) -> Color {
@@ -1098,6 +1154,7 @@ mod tests {
             view,
             status,
             failure,
+            shape: None,
             hint: "",
             selected: None,
             ghost: false,
@@ -1116,6 +1173,7 @@ mod tests {
             view: &View::default(),
             status,
             failure,
+            shape: None,
         };
         let size = Size::new(260.0, 72.0);
         let compact = canvas::Canvas::new(compact)
@@ -1225,6 +1283,87 @@ mod tests {
             let marked = |view| draw(&config, view, None, None).find(mark, is_white);
             assert!(marked(view(Some(touch))).is_some());
             assert_eq!(marked(view(None)), None);
+        }
+    }
+
+    #[test]
+    fn the_rim_follows_the_round_corners() {
+        let config = Config::default();
+        let view = View {
+            zone: Some(Zone::Edge(Side::Right)),
+            ..View::default()
+        };
+        for size in [FULL, Size::new(260.0, 72.0)] {
+            let mut screen = Screen::new(size);
+            screen.background = Color::WHITE;
+            let layout = Layout::new(&config.edges, PAD);
+            let picture = if size == FULL {
+                let pad = PadView {
+                    config: &config,
+                    layout: Layout::new(&config.edges, pad_of(size)),
+                    view: view.clone(),
+                    status: None,
+                    failure: None,
+                    hint: "",
+                    selected: None,
+                    ghost: false,
+                    shape: None,
+                };
+                let pad = canvas::Canvas::new(pad)
+                    .width(size.width)
+                    .height(size.height);
+                screen.draw(Element::<()>::from(pad))
+            } else {
+                let compact = Compact {
+                    config: &config,
+                    layout: &layout,
+                    view: &view,
+                    status: None,
+                    failure: None,
+                    shape: None,
+                };
+                let compact = canvas::Canvas::new(compact)
+                    .width(size.width)
+                    .height(size.height);
+                screen.draw(Element::<()>::from(compact))
+            };
+            for x in 0..12 {
+                for y in 0..12 {
+                    let from_center = |i: i32| 12.0 - (i as f32 + 0.5);
+                    let distance = from_center(x).hypot(from_center(y));
+                    for (right, bottom) in
+                        [(false, false), (true, false), (false, true), (true, true)]
+                    {
+                        let at = |i: i32, end: bool, length: f32| {
+                            if end {
+                                length - 1.0 - i as f32
+                            } else {
+                                i as f32
+                            }
+                        };
+                        let at = Point::new(at(x, right, size.width), at(y, bottom, size.height));
+                        let pixel = Rectangle::new(at, Size::new(1.0, 1.0));
+                        let is =
+                            |wanted: fn([u8; 3]) -> bool| picture.find(pixel, wanted).is_some();
+                        if distance > 12.8 {
+                            assert!(is(|p| p == [0xff; 3]), "{size:?} {at:?}");
+                        } else if distance > 11.2 {
+                            assert!(
+                                is(|p| p.into_iter().any(|part| part > 0x48)),
+                                "{size:?} {at:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A pad with the proportions of `size`, so that it fills the picture.
+    fn pad_of(size: Size) -> Pad {
+        Pad {
+            width_mm: PAD.width_mm,
+            height_mm: PAD.width_mm * size.height / size.width,
         }
     }
 

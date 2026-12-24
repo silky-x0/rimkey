@@ -3,6 +3,7 @@
 use iced::advanced::widget::operation::{Focusable, Operation, Outcome, Scrollable, focusable};
 use iced::advanced::widget::{Tree, tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
+use iced::border::Radius;
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::{Id, operation};
 use iced::{
@@ -13,12 +14,14 @@ use iced::{
 use crate::pad_view::WHITE;
 
 const RING_GAP: f32 = 3.0;
+const FRAME: f32 = 4.0;
 const SCROLL_MARGIN: f32 = 24.0;
 
 type OnKey<'a, Message> = Box<dyn Fn(Named) -> Option<Message> + 'a>;
 
 struct Focus<'a, Message> {
     id: Id,
+    frame: Option<Frame>,
     content: Element<'a, Message>,
     on_key: OnKey<'a, Message>,
 }
@@ -26,7 +29,12 @@ struct Focus<'a, Message> {
 struct State {
     id: Id,
     focused: bool,
+    /// Whoever clicked knows where, and gets no ring until the next key.
+    clicked: bool,
 }
+
+/// A ring inside the control instead of around it. The rectangle is relative to the control.
+pub type Frame = (Rectangle, Radius);
 
 /// Tab reaches `content`, and `on_key` gets the keys pressed while it has the focus. No two
 /// controls share an `id`, so that the focus can come back to the same one.
@@ -35,8 +43,18 @@ pub fn focus<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     on_key: impl Fn(Named) -> Option<Message> + 'a,
 ) -> Element<'a, Message> {
+    framed_focus(id, content, None, on_key)
+}
+
+pub fn framed_focus<'a, Message: 'a>(
+    id: impl Into<Id>,
+    content: impl Into<Element<'a, Message>>,
+    frame: Option<Frame>,
+    on_key: impl Fn(Named) -> Option<Message> + 'a,
+) -> Element<'a, Message> {
     Element::new(Focus {
         id: id.into(),
+        frame,
         content: content.into(),
         on_key: Box::new(on_key),
     })
@@ -65,6 +83,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Focus<'_, Message> {
         tree::State::new(State {
             id: self.id.clone(),
             focused: false,
+            clicked: false,
         })
     }
 
@@ -123,6 +142,15 @@ impl<Message> Widget<Message, Theme, Renderer> for Focus<'_, Message> {
         viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_mut::<State>();
+        let clicked = match event {
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+            | Event::Touch(touch::Event::FingerPressed { .. }) => true,
+            Event::Keyboard(keyboard::Event::KeyPressed { .. }) => false,
+            _ => state.clicked,
+        };
+        if clicked != std::mem::replace(&mut state.clicked, clicked) && state.focused {
+            shell.request_redraw();
+        }
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(_))
             | Event::Touch(touch::Event::FingerPressed { .. })
@@ -176,13 +204,23 @@ impl<Message> Widget<Message, Theme, Renderer> for Focus<'_, Message> {
             cursor,
             viewport,
         );
-        if tree.state.downcast_ref::<State>().focused {
+        let state = tree.state.downcast_ref::<State>();
+        if state.focused && !state.clicked {
+            let bounds = layout.bounds();
+            let (bounds, width, radius) = match self.frame {
+                Some((frame, radius)) => {
+                    let frame = frame + Vector::new(bounds.x, bounds.y);
+                    // Leaves the text of a low Button free.
+                    (frame, (frame.height / 4.0).min(FRAME), radius)
+                }
+                None => (bounds.expand(RING_GAP), 2.0, border::radius(6.0 + RING_GAP)),
+            };
             let ring = renderer::Quad {
-                bounds: layout.bounds().expand(RING_GAP),
+                bounds,
                 border: Border {
                     color: WHITE,
-                    width: 2.0,
-                    radius: border::radius(6.0 + RING_GAP),
+                    width,
+                    radius,
                 },
                 ..renderer::Quad::default()
             };
