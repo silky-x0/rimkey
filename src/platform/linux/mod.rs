@@ -473,6 +473,9 @@ fn why_missing(what: &str, only: Option<&Path>) -> String {
         (Some(error), _) if error.kind() == io::ErrorKind::PermissionDenied => {
             NO_INPUT_PERMISSION.into()
         }
+        (Some(error), Some(path)) if error.kind() == io::ErrorKind::NotFound => {
+            format!("{} does not exist.", path.display())
+        }
         (Some(error), Some(path)) => format!("Cannot open {}: {}", path.display(), error.kind()),
         (_, Some(path)) => format!("{} is not a {what}.", path.display()),
         (_, None) => format!(
