@@ -1122,7 +1122,7 @@ fn long_and_right_to_left_names_stay_in_their_place() {
                 assert!(!is_cut(&text, bounds), "{text}");
                 assert!(visible.is_within(&Rectangle::with_size(size)), "{text}");
             }
-            let short = shorten(name, 13.0, SANS, 108.0);
+            let short = shorten(name, 13.0, view::medium(), 108.0);
             assert!(rig.look().has(&short), "{name}");
         }
     }
