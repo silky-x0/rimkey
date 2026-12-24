@@ -625,4 +625,53 @@ mod tests {
         near(axis(0, 0, 0), 69.0);
         near(axis(0, 0xe, 1010), 69.0);
     }
+
+    /// What Windows made of the descriptor of an ELAN1203 touchpad. It tells one finger with each
+    /// report.
+    const ELAN: &[u8] = include_bytes!("elan1203-preparsed.bin");
+
+    /// `flags` are, from the lowest bit: a finger and no palm, touching, and two buttons.
+    fn elan_report(id: u8, flags: u8, [x, y]: [u16; 2], count: u8) -> [u8; 14] {
+        let ([x, x_high], [y, y_high]) = (x.to_le_bytes(), y.to_le_bytes());
+        let flags = id << 4 | flags;
+        [4, flags, x, x_high, y, y_high, 0, 0, count, 0, 0, 0, 0, 0]
+    }
+
+    #[test]
+    fn the_reports_of_a_real_touchpad_are_read() {
+        let preparsed = ELAN.as_chunks::<8>().0;
+        let preparsed = preparsed.iter().map(|&bytes| u64::from_ne_bytes(bytes));
+        let name = "ELAN".to_owned();
+        let mut pad = Touchpad::new(HANDLE::default(), name, preparsed.collect()).unwrap();
+        let Pad {
+            width_mm: width,
+            height_mm: height,
+        } = pad.pad();
+        assert!((width - 102.6).abs() < 0.1 && (height - 52.6).abs() < 0.1);
+
+        let first = pad.read(&mut elan_report(0, 0b0011, [1617, 0], 2));
+        assert_eq!(first, [], "the frame is not whole");
+        let whole = pad.read(&mut elan_report(1, 0b0111, [3234, 1661], 0));
+        let [
+            Input::Touch { id: 0, at: a, .. },
+            Input::Touch { id: 1, at: b, .. },
+            Input::PadButtons { held: true },
+        ] = whole[..]
+        else {
+            panic!("{whole:?}");
+        };
+        assert!((a[0] - width / 2.0).abs() < 0.1 && a[1] == 0.0, "{a:?}");
+        assert!((b[0] - width).abs() < 0.1 && (b[1] - height).abs() < 0.1);
+
+        pad.read(&mut elan_report(0, 0b0001, [1617, 0], 2));
+        let lifted = pad.read(&mut elan_report(1, 0b0001, [3234, 1661], 0));
+        assert!(lifted.contains(&Input::PadButtons { held: false }));
+        assert!(pad.is_idle());
+        pad.read(&mut elan_report(2, 0b0010, [100, 100], 1));
+        assert!(!pad.is_idle() && pad.any_finger(), "a palm");
+        assert_eq!(
+            pad.read(&mut elan_report(2, 0, [100, 100], 1)),
+            [Input::Tick]
+        );
+    }
 }
