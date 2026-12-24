@@ -228,9 +228,9 @@ fn space_key<'a>(settings: &'a Settings, problems: &[Problem], width: f32) -> El
             vec![error, format!("Write {from} to {to}")]
         }
         None => vec![
-            format!("{hold} and touch the pad. The picture shows after"),
-            format!("{hold} and touch the pad. Picture after"),
-            format!("{hold}. Picture after"),
+            format!("{hold} and touch the pad. The Overlay shows after"),
+            format!("{hold} and touch the pad. Overlay after"),
+            format!("{hold}. Overlay after"),
         ],
     };
     let room = width - INPUT - 60.0;
@@ -864,7 +864,7 @@ fn touchpad_problem(settings: &Settings) -> Element<'_, Message> {
         })
     });
     let until_then = format!(
-        "Until then the picture is {:.0} x {:.0} mm, shapes cannot be recorded and sizes cannot be checked.",
+        "Until then Rimkey assumes a {:.0} x {:.0} mm touchpad. Shapes cannot be recorded and sizes cannot be checked.",
         settings.pad.width_mm, settings.pad.height_mm
     );
     let copy = settings
