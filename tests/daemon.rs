@@ -223,6 +223,16 @@ impl Rig {
         );
     }
 
+    /// Returns only once the daemon has stopped. Until then it could still see a part of what
+    /// happens next.
+    fn stall(&self) {
+        self.signal(libc::SIGSTOP);
+        let mut status = 0;
+        // SAFETY: `status` is valid, and `Child` has not waited for the process.
+        unsafe { libc::waitpid(self.daemon.id() as i32, &mut status, libc::WUNTRACED) };
+        assert!(libc::WIFSTOPPED(status), "{status}");
+    }
+
     fn write_config(&self, text: &str) {
         let folder = self.folder.join("config/rimkey");
         fs::create_dir_all(&folder).unwrap();
@@ -430,7 +440,7 @@ fn a_finger_that_lands_right_after_a_lift_delays_the_grab() {
     };
     rig.key(ALT, true);
     rig.expect_silence();
-    rig.signal(libc::SIGSTOP);
+    rig.stall();
     rig.up();
     rig.down(CANVAS);
     rig.signal(libc::SIGCONT);
@@ -446,7 +456,7 @@ fn a_finger_that_lands_right_after_a_lift_delays_the_grab() {
 #[test]
 fn a_tap_that_the_pointer_got_runs_nothing() {
     let Some(mut rig) = Rig::start() else { return };
-    rig.signal(libc::SIGSTOP);
+    rig.stall();
     rig.key(ALT, true);
     rig.down(PLAY_PAUSE);
     rig.up();
@@ -594,7 +604,7 @@ fn survives_dropped_events() {
     let Some(mut rig) = Rig::start() else { return };
     rig.enter();
     rig.down(RIGHT);
-    rig.signal(libc::SIGSTOP);
+    rig.stall();
     for i in 0..5000 {
         rig.slide([96.0, 20.0 + (i % 10) as f32]);
     }
@@ -606,7 +616,7 @@ fn survives_dropped_events() {
     rig.expect(&["Adjust { level: Volume, percent: 2 }"]);
     rig.up();
 
-    rig.signal(libc::SIGSTOP);
+    rig.stall();
     for _ in 0..5000 {
         rig.key(OTHER, true);
         rig.key(OTHER, false);
