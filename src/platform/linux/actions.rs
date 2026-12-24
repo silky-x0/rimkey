@@ -757,6 +757,10 @@ mod tests {
         };
         // SAFETY: `none` outlives the call.
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &none) }, 0);
+        if thread::Builder::new().spawn(|| ()).is_ok() {
+            // Root has no such limit.
+            return;
+        }
         rig.run("Lock", Action::LockScreen);
         let start = Instant::now();
         while !matches!(rig.statuses.try_recv(), Err(error) if error.is_closed()) {
