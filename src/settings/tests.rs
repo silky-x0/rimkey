@@ -1117,6 +1117,8 @@ fn long_and_right_to_left_names_stay_in_their_place() {
             rig.select(Selection::Shapes);
             rig.save(&format!("name-tile-{i}-{suffix}"));
             for (text, bounds, visible) in rig.look().texts.into_iter().chain(look.texts) {
+                let w = [SANS, MONO, view::medium()].map(|font| text_width(&text, 13.0, font));
+                eprintln!("Q {size:?} {text:?} {bounds:?} cut {} sans mono medium {w:?} at 15 {}", is_cut(&text, bounds), text_width(&text, 15.0, SANS));
                 assert!(!is_cut(&text, bounds), "{text}");
                 assert!(visible.is_within(&Rectangle::with_size(size)), "{text}");
             }
