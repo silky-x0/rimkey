@@ -57,6 +57,11 @@ begin
     PostMessage(Window, WM_CLOSE, 0, 0);
 end;
 
+function SettingsWindow: HWND;
+begin
+  Result := FindWindowByWindowName('Rimkey settings');
+end;
+
 function IsRunning: Boolean;
 var
   Exe: String;
@@ -78,11 +83,13 @@ var
   Waited: Integer;
 begin
   repeat
-    CloseWindow(FindWindowByClassName('RimkeyTray'));
-    CloseWindow(FindWindowByWindowName('Rimkey settings'));
+    CloseWindow(SettingsWindow);
     Waited := 0;
     while IsRunning and (Waited < StopTime) do
     begin
+      { Last, so that Rimkey goes on if the settings stay open. }
+      if SettingsWindow = 0 then
+        CloseWindow(FindWindowByClassName('RimkeyTray'));
       Sleep(100);
       Waited := Waited + 100;
     end;
