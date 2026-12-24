@@ -924,7 +924,8 @@ fn footer<'a>(settings: &'a Settings, problems: &[Problem]) -> Element<'a, Messa
             status(settings, problems),
             slot(show),
             slot(missing),
-            slot(Some(action_button("Reset to defaults", Tone::Bare, reset))),
+            container(action_button("Reset to defaults", Tone::Bare, reset))
+                .padding(Padding::ZERO.left(22).right(if changed { 14 } else { 0 })),
             slot(revert),
             slot(changed.then(|| action_button("Save", Tone::Main, save))),
         ]
@@ -1215,8 +1216,9 @@ fn cancel_button<'a>() -> Element<'a, Message> {
 
 fn plain_button(label: &str, tone: Tone) -> button::Button<'_, Message> {
     let font = if tone == Tone::Main { medium() } else { SANS };
+    let beside = if tone == Tone::Bare { 0 } else { 14 };
     button(line(label).font(font))
-        .padding([8, 14])
+        .padding([8, beside])
         .style(move |_, status| tone_style(tone, status))
 }
 

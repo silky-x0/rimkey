@@ -898,6 +898,28 @@ fn text_is_readable_on_every_ground() {
 }
 
 #[test]
+fn the_last_control_ends_where_the_keys_end() {
+    for size in [SMALLEST, USUAL, LARGE] {
+        let mut rig = Rig::new("margin");
+        rig.resize(size);
+        for (last, message) in [
+            ("Reset to defaults", Message::Revert),
+            ("Save", Message::Delay("300".into())),
+        ] {
+            rig.send(message);
+            let look = rig.look();
+            let end = |id: &str| {
+                let id = Id::from(id.to_owned());
+                let control = look.controls.iter().find(|control| control.id == id);
+                let bounds = control.unwrap().bounds;
+                bounds.x + bounds.width
+            };
+            assert!((end(last) - end("RightCtrl")).abs() < 0.5, "{last}");
+        }
+    }
+}
+
+#[test]
 fn action_words_break_only_between_words() {
     for size in [SMALLEST, USUAL, LARGE] {
         for selection in [Selection::Button(Side::Top, 0), Selection::Shape(0)] {
