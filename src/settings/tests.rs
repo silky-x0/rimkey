@@ -14,6 +14,7 @@ use crate::headless::{Picture, RIGHT_TO_LEFT, Screen, is_ink};
 use crate::pad_view::{
     ERROR, FLAT, INK, KEY, MONO, RAISED, REST, SANS, SECONDARY, TRACK, WHITE, shorten, text_width,
 };
+use crate::words;
 use state::{BehaviorKind, Question, SAMPLES, Take};
 
 const PAD: Pad = Pad {
@@ -539,7 +540,8 @@ fn each_selection_shows_its_own_controls() {
         "word Off",
         "Colour",
     ];
-    let actions = ["word Play/Pause", "word Launcher", "word Command"];
+    let launcher = format!("word {}", words::LAUNCHER);
+    let actions = ["word Play/Pause", &launcher, "word Command"];
     let of_buttons = ["Add", "Whole edge", "Left", "Right"];
     let of_shapes = ["Test shapes", "Record a new shape", "tile 0", "tile 2"];
     let of_shape = ["Record again", "All shapes", "Turn off", "name of Shape(1)"];
