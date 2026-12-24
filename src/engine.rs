@@ -147,7 +147,7 @@ impl Engine {
             Input::Touch { id, phase, at } => match phase {
                 Phase::Down => self.touch_down(id, at, &mut out),
                 Phase::Move => self.touch_move(id, at, &mut out),
-                Phase::Up => self.touch_up(id, at, &mut out),
+                Phase::Up => self.touch_up(id, &mut out),
                 Phase::Cancel => drop(self.touch_cancel(id)),
             },
             Input::PadButtons { held } => self.pad_button_held = held,
@@ -311,8 +311,7 @@ impl Engine {
             .and_then(|zone_mode| zone_mode.touch.take_if(|touch| touch.id == id))
     }
 
-    fn touch_up(&mut self, id: i32, at: Point, out: &mut Vec<Output>) {
-        self.touch_move(id, at, out);
+    fn touch_up(&mut self, id: i32, out: &mut Vec<Output>) {
         let Some(touch) = self.touch_cancel(id) else {
             return;
         };
@@ -944,15 +943,6 @@ mod tests {
         assert_eq!(rig.engine.config(), &config);
         assert_eq!(rig.trigger(), [Grab]);
         assert_eq!(rig.send(Input::Tick), [ShowOverlay]);
-    }
-
-    #[test]
-    fn the_position_in_up_counts() {
-        let mut rig = Rig::in_zone_mode(|_| {});
-        rig.down(1, PLAY);
-        assert_eq!(rig.up(1, CANVAS), []);
-        rig.down(1, RIGHT);
-        assert_eq!(rig.up(1, [95.0, 29.0]), [volume(2)]);
     }
 
     #[test]
