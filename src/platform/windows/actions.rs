@@ -1,4 +1,7 @@
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::channel;
 use std::thread;
@@ -9,12 +12,14 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager as SessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
 };
+use windows::Win32::Foundation::MAX_PATH;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::RemoteDesktop::*;
 use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -376,8 +381,19 @@ fn open_snipping_overlay() -> Result<(), String> {
     }
 }
 
+/// By its full path, because Windows looks for a bare name in Rimkey's own folder first.
+fn cmd() -> Result<PathBuf, String> {
+    let mut folder = [0; MAX_PATH as usize];
+    // SAFETY: takes only the buffer.
+    let length = unsafe { GetSystemDirectoryW(Some(&mut folder)) } as usize;
+    match folder.get(..length) {
+        Some(folder) if length > 0 => Ok(Path::new(&OsString::from_wide(folder)).join("cmd.exe")),
+        _ => Err("Cannot find the folder of cmd".into()),
+    }
+}
+
 fn run_command(name: String, command: &str, events: Events) -> Result<(), String> {
-    let mut child = Command::new("cmd")
+    let mut child = Command::new(cmd()?)
         // With /S only the outer quotes go, so the command keeps its own.
         .raw_arg(format!("/D /S /C \"{command}\""))
         .stdin(Stdio::null())
@@ -424,6 +440,12 @@ mod tests {
             panic!("{events:?}");
         };
         assert_eq!(*status, Status::Failed("Mine failed with code 7".into()));
+    }
+
+    #[test]
+    fn commands_run_in_the_cmd_of_windows() {
+        let cmd = cmd().unwrap();
+        assert!(cmd.is_absolute() && cmd.exists(), "{cmd:?}");
     }
 
     #[test]

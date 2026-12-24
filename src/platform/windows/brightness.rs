@@ -139,7 +139,11 @@ fn bytes(value: &VARIANT) -> Result<Vec<u8>> {
         let mut data = std::ptr::null_mut();
         SafeArrayAccessData(array, &mut data)?;
         let count = (*array).rgsabound[0].cElements as usize;
-        let bytes = std::slice::from_raw_parts(data.cast::<u8>(), count).to_vec();
+        // An empty array may have no data at all.
+        let bytes = match count {
+            0 => Vec::new(),
+            _ => std::slice::from_raw_parts(data.cast::<u8>(), count).to_vec(),
+        };
         SafeArrayUnaccessData(array)?;
         Ok(bytes)
     }
@@ -188,7 +192,27 @@ fn call(
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
+
     use super::*;
+
+    #[test]
+    fn a_list_may_be_empty() {
+        for list in [&[][..], &[0, 40, 100]] {
+            let mut value = VARIANT::default();
+            // SAFETY: `value` owns the array, and its type tag is set to match.
+            unsafe {
+                let array = SafeArrayCreateVector(VT_UI1, 0, list.len() as u32);
+                for (index, level) in (0..).zip(list) {
+                    SafeArrayPutElement(array, &index, std::ptr::from_ref(level).cast()).unwrap();
+                }
+                let inner = &mut *value.Anonymous.Anonymous;
+                inner.vt = VT_ARRAY | VT_UI1;
+                inner.Anonymous.parray = array;
+            }
+            assert_eq!(bytes(&value).unwrap(), list);
+        }
+    }
 
     #[test]
     fn a_step_goes_to_the_nearest_level_but_never_to_black() {

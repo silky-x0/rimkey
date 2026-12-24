@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::io;
+use std::mem::offset_of;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -315,7 +316,8 @@ unsafe extern "system" fn on_message(
     unsafe { DefWindowProcW(window, message, value, pointer) }
 }
 
-fn read_raw<T>(handle: HRAWINPUT, use_it: impl FnOnce(&mut RAWINPUT) -> T) -> Option<T> {
+/// `use_it` gets a `RAWINPUT` and all that follows it.
+fn read_raw<T>(handle: HRAWINPUT, use_it: impl FnOnce(&mut [u64]) -> T) -> Option<T> {
     BUFFER.with(|buffer| {
         let mut buffer = buffer.try_borrow_mut().ok()?;
         let header = size_of::<RAWINPUTHEADER>() as u32;
@@ -327,8 +329,7 @@ fn read_raw<T>(handle: HRAWINPUT, use_it: impl FnOnce(&mut RAWINPUT) -> T) -> Op
             buffer.resize((size as usize).max(size_of::<RAWINPUT>()).div_ceil(8), 0);
             let data = Some(buffer.as_mut_ptr().cast());
             let read = GetRawInputData(handle, RID_INPUT, data, &mut size, header);
-            (read != u32::MAX && read > 0)
-                .then(|| use_it(&mut *buffer.as_mut_ptr().cast::<RAWINPUT>()))
+            (read != u32::MAX && read > 0).then(|| use_it(&mut buffer))
         }
     })
 }
@@ -388,18 +389,20 @@ unsafe extern "system" fn on_menu_key(code: i32, message: WPARAM, pointer: LPARA
 
 impl State {
     /// Returns a mouse movement to repeat.
-    fn raw_input(&mut self, raw: &mut RAWINPUT) -> Option<INPUT> {
-        let device = raw.header.hDevice;
-        // SAFETY: `dwType` says which part of `data` is filled in, and `dwSizeHid * dwCount` how
-        // long the reports are.
+    fn raw_input(&mut self, buffer: &mut [u64]) -> Option<INPUT> {
+        // SAFETY: the buffer starts with a `RAWINPUT`, and `dwType` says which part of `data` is
+        // filled in. Any bit pattern is a valid `u8`.
         unsafe {
+            let raw = &*buffer.as_ptr().cast::<RAWINPUT>();
+            let device = raw.header.hDevice;
             match RID_DEVICE_INFO_TYPE(raw.header.dwType) {
                 RIM_TYPEHID => {
-                    let hid = &mut raw.data.hid;
+                    let hid = &raw.data.hid;
                     let (size, count) = (hid.dwSizeHid as usize, hid.dwCount as usize);
+                    let start = offset_of!(RAWINPUT, data) + offset_of!(RAWHID, bRawData);
+                    let bytes = buffer.align_to_mut::<u8>().1;
+                    let reports = bytes.get_mut(start..start + size * count)?;
                     if size > 0 {
-                        let data = hid.bRawData.as_mut_ptr();
-                        let reports = std::slice::from_raw_parts_mut(data, size * count);
                         reports
                             .chunks_exact_mut(size)
                             .for_each(|report| self.touch_report(device, report));

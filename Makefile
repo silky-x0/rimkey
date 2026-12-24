@@ -1,7 +1,6 @@
 PREFIX ?= $(HOME)/.local
 bindir = $(PREFIX)/bin
 datadir = $(PREFIX)/share
-target = $(or $(CARGO_TARGET_DIR),target)
 
 files = \
 	$(bindir)/rimkey \
@@ -9,10 +8,22 @@ files = \
 	$(datadir)/applications/rimkey.desktop \
 	$(datadir)/icons/hicolor/scalable/apps/rimkey.svg
 
-.PHONY: install uninstall
+.DEFAULT_GOAL = install
+
+# A release archive has the built program and no source.
+ifneq ($(wildcard Cargo.toml),)
+target = $(or $(CARGO_TARGET_DIR),target)
+install: build
+else
+target = target
+endif
+
+.PHONY: build install uninstall
+
+build:
+	cargo build --release --locked
 
 install:
-	cargo build --release --locked
 	install -Dm755 $(target)/release/rimkey $(DESTDIR)$(bindir)/rimkey
 	install -Dm644 packaging/rimkey.svg $(DESTDIR)$(datadir)/icons/hicolor/scalable/apps/rimkey.svg
 	install -d $(DESTDIR)$(datadir)/systemd/user $(DESTDIR)$(datadir)/applications
