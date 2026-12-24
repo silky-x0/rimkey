@@ -629,12 +629,15 @@ mod tests {
             .name("Rimkey test touchpad")
             .with_properties(&AttributeSet::from_iter([PropType::POINTER]))?
             .with_keys(&AttributeSet::from_iter([
+                KeyCode::BTN_TOUCH,
                 KeyCode::BTN_TOOL_FINGER,
                 KeyCode::BTN_LEFT,
             ]))?
             .with_absolute_axis(&axis(Abs::ABS_X, 1000, 10))?
             .with_absolute_axis(&axis(Abs::ABS_MT_SLOT, 1, 0))?
             .with_absolute_axis(&axis(Abs::ABS_MT_TRACKING_ID, 65535, 0))?
+            .with_absolute_axis(&axis(Abs::ABS_MT_TOOL_TYPE, 2, 0))?
+            .with_absolute_axis(&axis(Abs::ABS_MT_PRESSURE, 255, 0))?
             .with_absolute_axis(&axis(Abs::ABS_MT_POSITION_X, 1000, 10))?
             .with_absolute_axis(&axis(Abs::ABS_MT_POSITION_Y, 500, 10))?
             .build()
@@ -707,45 +710,119 @@ mod tests {
         }
     }
 
+    fn touchpad(path: &Path) -> Touchpad {
+        let mut touchpad = Touchpad::new(open(path).unwrap()).unwrap().unwrap();
+        touchpad.resync().unwrap();
+        touchpad
+    }
+
+    /// The compositor adds up the changes it gets, so after every release it must know what the
+    /// kernel knows, whatever happened during the grab.
     #[test]
-    fn the_compositor_finds_its_slot_again_after_a_grab() {
+    fn the_compositor_misses_nothing_of_a_grab() {
+        let Some((mut pad, path)) = plug_pad() else {
+            return;
+        };
+        let mut compositor = touchpad(&path);
+        let mut rimkey = touchpad(&path);
+        let mut seed = 1u32;
+        let mut random = |below: i32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as i32 % below
+        };
+        // Tracking id and palm of each slot.
+        let mut contacts = [(-1, false); 2];
+        let (mut releases, mut palms) = (0, 0);
+        for id in 1..2000 {
+            let slot = random(2) as usize;
+            let (down, palm) = contacts[slot];
+            contacts[slot] = if down < 0 {
+                (id, random(2) == 0)
+            } else if random(2) == 0 {
+                (-1, palm)
+            } else {
+                (down, palm || random(4) == 0)
+            };
+            let (tracking_id, palm) = contacts[slot];
+            let mut changes = vec![
+                (Abs::ABS_MT_SLOT, slot as i32),
+                (Abs::ABS_MT_TRACKING_ID, tracking_id),
+            ];
+            if tracking_id >= 0 {
+                changes.extend([
+                    (Abs::ABS_MT_TOOL_TYPE, if palm { 2 } else { 0 }),
+                    (Abs::ABS_MT_PRESSURE, random(255)),
+                    (Abs::ABS_MT_POSITION_X, random(1000)),
+                    (Abs::ABS_MT_POSITION_Y, random(500)),
+                ]);
+            }
+            let any = contacts.iter().any(|&(id, _)| id >= 0);
+            let changes = changes
+                .into_iter()
+                .map(|(axis, value)| InputEvent::new(EventType::ABSOLUTE.0, axis.0, value));
+            let keys = [KeyCode::BTN_TOUCH, KeyCode::BTN_TOOL_FINGER]
+                .map(|key| InputEvent::new(EventType::KEY.0, key.0, any.into()));
+            pad.emit(&changes.chain(keys).collect::<Vec<_>>()).unwrap();
+            rimkey.read().unwrap();
+
+            if random(3) == 0 {
+                let was_grabbed = rimkey.is_grabbed();
+                if random(20) == 0 {
+                    drop(rimkey);
+                    rimkey = touchpad(&path);
+                } else if !rimkey.set_grab(!was_grabbed).unwrap() {
+                    continue;
+                }
+                rimkey.read().unwrap();
+                if was_grabbed {
+                    releases += 1;
+                    palms += i32::from(any);
+                }
+            }
+            if !rimkey.is_grabbed() && random(3) == 0 {
+                compositor.read().unwrap();
+                assert_eq!(
+                    compositor.now(),
+                    touchpad(&path).now(),
+                    "{id}: {contacts:?}"
+                );
+            }
+        }
+        assert!(releases > 100 && palms > 20, "{releases} {palms}");
+    }
+
+    /// Two ids in a row without a lift between them would be one too many for the compositor.
+    #[test]
+    fn a_palm_that_takes_the_place_of_another_during_a_grab_is_a_lift_and_a_landing() {
         let Some((mut pad, path)) = plug_pad() else {
             return;
         };
         let mut compositor = open(&path).unwrap();
-        let mut slot = 0;
-        let mut landed = || {
-            let mut landed = Vec::new();
-            for event in read_events(&mut compositor).unwrap().unwrap() {
-                match (event.event_type(), Abs(event.code())) {
-                    (EventType::ABSOLUTE, Abs::ABS_MT_SLOT) => slot = event.value(),
-                    (EventType::ABSOLUTE, Abs::ABS_MT_TRACKING_ID) if event.value() >= 0 => {
-                        landed.push((slot, event.value()));
-                    }
-                    _ => {}
-                }
-            }
-            landed
+        let mut rimkey = touchpad(&path);
+        let mut set = |tracking_id| {
+            let event = |axis: Abs, value| InputEvent::new(EventType::ABSOLUTE.0, axis.0, value);
+            pad.emit(&[
+                event(Abs::ABS_MT_TRACKING_ID, tracking_id),
+                event(Abs::ABS_MT_TOOL_TYPE, 2),
+            ])
+            .unwrap();
         };
-        let new = || Touchpad::new(open(&path).unwrap()).unwrap().unwrap();
-        let mut touchpad = new();
-        touchpad.resync().unwrap();
-        for (id, dropped) in [(10, false), (20, true)] {
-            tap(&mut pad, 0, id);
-            touchpad.read().unwrap();
-            assert_eq!(landed(), [(0, id)]);
-            assert!(touchpad.set_grab(true).unwrap());
-            tap(&mut pad, 1, id + 1);
-            touchpad.read().unwrap();
-            if dropped {
-                touchpad = new();
-            } else {
-                assert!(touchpad.set_grab(false).unwrap());
-                assert_eq!(touchpad.read().unwrap(), []);
-            }
-            tap(&mut pad, 1, id + 2);
-            assert_eq!(landed(), [(1, id + 2)]);
-        }
+        set(1);
+        rimkey.read().unwrap();
+        assert!(rimkey.set_grab(true).unwrap());
+        set(-1);
+        set(2);
+        rimkey.read().unwrap();
+        assert!(rimkey.set_grab(false).unwrap());
+        set(2);
+        let ids: Vec<_> = read_events(&mut compositor)
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.code() == Abs::ABS_MT_TRACKING_ID.0)
+            .map(|event| event.value())
+            .collect();
+        assert_eq!(ids, [1, -1, 2]);
     }
 
     #[test]
