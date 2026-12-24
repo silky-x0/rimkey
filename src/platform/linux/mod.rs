@@ -2,6 +2,7 @@ mod actions;
 mod instance;
 mod keys;
 mod touchpad;
+mod wayland;
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, PipeReader, PipeWriter, Read};
@@ -20,6 +21,7 @@ use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded
 
 pub use actions::Worker;
 pub use instance::{daemon_running, lock_instance};
+pub use wayland::check_wayland;
 
 use super::RecordEvent;
 use crate::config::TriggerKey;

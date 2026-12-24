@@ -58,6 +58,10 @@ pub fn run(options: Options) -> Result<(), String> {
     platform::exit_on_signals();
     let _lock = platform::lock_instance()?;
     let dry_run = options.dry_run;
+    #[cfg(target_os = "linux")]
+    if !dry_run {
+        platform::check_wayland(true)?;
+    }
     let (events, receiver) = unbounded();
     let (daemon, touches) = Daemon::new(options, events.clone())?;
     eprintln!("ready");
