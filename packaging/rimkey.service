@@ -2,7 +2,7 @@
 Description=Rimkey touchpad zones
 PartOf=graphical-session.target
 After=graphical-session.target
-StartLimitIntervalSec=60
+StartLimitIntervalSec=20
 StartLimitBurst=5
 
 [Service]
