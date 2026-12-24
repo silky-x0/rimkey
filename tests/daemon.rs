@@ -833,7 +833,11 @@ fn says_why_it_cannot_start() {
     for (flag, path, problem) in [
         ("--touchpad", &keyboard, "is not a touchpad."),
         ("--keyboard", &pad, "is not a keyboard."),
-        ("--touchpad", &elsewhere.join("none"), "entity not found"),
+        (
+            "--touchpad",
+            &elsewhere.join("none"),
+            "elsewhere/none does not exist.",
+        ),
     ] {
         let mut command = rig.command();
         command
