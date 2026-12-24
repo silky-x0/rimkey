@@ -133,8 +133,8 @@ fn command_problem(name: &str, status: ExitStatus) -> String {
     }
 }
 
-/// Why Actions that reach beyond sound and media must not run now. Another user may be at the
-/// touchpad.
+/// Why Actions that `check_session` does not always allow must not run now. Another user may be at
+/// the touchpad.
 fn why_not_usable() -> Result<Option<&'static str>, String> {
     let session = session()?;
     if !session.contains(&"Active=yes".to_owned()) {
