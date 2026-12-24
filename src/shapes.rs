@@ -85,6 +85,8 @@ const MAX_ALLOWANCE: f32 = 0.11;
 /// Two honest drawings of one Shape differ more than this about once in a hundred.
 const UNLIKE: f32 = 0.2;
 const CORNER_SLIP: usize = 3;
+/// At most one in this many points may be cut from each end of a closed stroke.
+const MAX_TAIL: usize = 10;
 
 /// The unit direction of travel at equal distances along a stroke. Position and size are gone.
 struct Outline {
@@ -100,7 +102,19 @@ impl Outline {
         if length < MIN_LENGTH_MM {
             return None;
         }
-        let points = resample(&stroke, length / (POINTS - 1) as f32);
+        let closed = distance(first, last) < CLOSED_GAP * length;
+        if closed {
+            let ring = Self::from_path(without_tails(&stroke), closed);
+            // The tails of a cornered stroke can be all that sets its Shape apart.
+            if ring.allowance() < MAX_ALLOWANCE {
+                return Some(ring);
+            }
+        }
+        Some(Self::from_path(&stroke, closed))
+    }
+
+    fn from_path(stroke: &[Point], closed: bool) -> Self {
+        let points = resample(stroke, path_length(stroke) / (POINTS - 1) as f32);
         let directions = (0..POINTS)
             .map(|i| {
                 let (from, to) = (points[i.saturating_sub(1)], points[(i + 1).min(POINTS - 1)]);
@@ -108,10 +122,7 @@ impl Outline {
                 [0, 1].map(|axis| (to[axis] - from[axis]) / distance)
             })
             .collect();
-        Some(Self {
-            directions,
-            closed: distance(first, last) < CLOSED_GAP * length,
-        })
+        Self { directions, closed }
     }
 
     /// 0 for the same Shape, about 1 for unrelated ones.
@@ -180,6 +191,22 @@ fn without_jitter(stroke: &[Point]) -> Vec<Point> {
         }
     }
     kept
+}
+
+/// A closed stroke cut where its start and end come nearest. People draw a circle past its start, or
+/// leave a hook there, and a smooth Sample allows for neither.
+fn without_tails(stroke: &[Point]) -> &[Point] {
+    let tail = stroke.len() / MAX_TAIL;
+    let (mut ring, mut nearest) = (stroke, f32::INFINITY);
+    for from in 0..=tail {
+        for to in (stroke.len() - 1 - tail..stroke.len()).rev() {
+            let gap = distance(stroke[from], stroke[to]);
+            if gap < nearest {
+                (ring, nearest) = (&stroke[from..=to], gap);
+            }
+        }
+    }
+    ring
 }
 
 fn resample(path: &[Point], step: f32) -> Vec<Point> {
@@ -488,6 +515,21 @@ mod tests {
         }
         assert_eq!(name_of(&arc(0.0, 0.5)), None);
         assert_eq!(name_of(&arc(0.0, 2.0)), None);
+    }
+
+    #[test]
+    fn a_circle_may_overshoot_or_end_in_a_hook_but_crossed_tails_still_count() {
+        let overshot = arc(-0.3, 1.2);
+        assert_eq!(name_of(&overshot).as_deref(), Some("Circle"));
+        let mut hooked = arc(0.0, 1.0);
+        hooked.extend([[8.5, 0.5], [7.0, 1.0]]);
+        assert_eq!(name_of(&hooked).as_deref(), Some("Circle"));
+
+        let dense = |path: &[Point]| resample(path, path_length(path) / (POINTS - 1) as f32);
+        let triangle = dense(&[[10.0, 0.0], [20.0, 17.0], [0.0, 17.0], [10.0, 0.0]]);
+        let crossed = dense(&[[6.0, -6.8], [20.0, 17.0], [0.0, 17.0], [14.0, -6.8]]);
+        let [triangle, crossed] = [triangle, crossed].map(|path| Outline::new(&path).unwrap());
+        assert!(crossed.mismatch(&triangle) > 0.05);
     }
 
     #[test]
