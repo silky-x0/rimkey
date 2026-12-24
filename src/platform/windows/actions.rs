@@ -24,7 +24,7 @@ use windows_future::IAsyncOperation;
 
 use super::brightness::Brightness;
 use super::input::{MASK_KEY, key, send_input};
-use super::keys::is_down;
+use super::keys::{MODIFIERS, held_modifiers, is_down};
 use crate::config::Action;
 use crate::engine::Level;
 use crate::overlay::{self, Status};
@@ -38,23 +38,22 @@ const NO_SOUND_ANSWER: &str = "The sound system does not answer";
 const NO_PLAYER_ANSWER: &str = "The media player does not answer";
 const PLAYER_REFUSED: &str = "The media player cannot do this now";
 const TICKS_PER_SECOND: i64 = 10_000_000;
+/// How long a player may take to tell its position after a seek.
+const SEEK_TOLD: i64 = 2 * TICKS_PER_SECOND;
 /// Seconds from 1601, where Windows starts to count, to 1970.
 const UNIX_EPOCH_SECONDS: i64 = 11_644_473_600;
-const MODIFIERS: [VIRTUAL_KEY; 8] = [
-    VK_LMENU,
-    VK_RMENU,
-    VK_LCONTROL,
-    VK_RCONTROL,
-    VK_LSHIFT,
-    VK_RSHIFT,
-    VK_LWIN,
-    VK_RWIN,
-];
-
 /// What one thread keeps between its jobs.
 #[derive(Default)]
 pub struct Worker {
     brightness: Brightness,
+    last_seek: Option<Position>,
+}
+
+/// Where a player was at a time, both in Windows' ticks of 100 ns.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Position {
+    position: i64,
+    at: i64,
 }
 
 impl Worker {
@@ -73,7 +72,9 @@ impl Worker {
                 muted: false,
             },
             Job::Seek { seconds } => {
-                limited(NO_PLAYER_ANSWER, move || seek(seconds))?;
+                let last = self.last_seek.take();
+                let sought = limited(NO_PLAYER_ANSWER, move || seek(seconds, last))?;
+                self.last_seek = Some(sought);
                 Status::Seek { seconds }
             }
             Job::Run { name, action } => return act(name, action, events),
@@ -236,7 +237,8 @@ fn answered(asked: windows::core::Result<IAsyncOperation<bool>>) -> Result<(), S
     }
 }
 
-fn seek(seconds: i32) -> Result<(), String> {
+/// Returns where the player is now.
+fn seek(seconds: i32, last_seek: Option<Position>) -> Result<Position, String> {
     let player = player()?;
     let target = || {
         let timeline = player.GetTimelineProperties()?;
@@ -246,29 +248,44 @@ fn seek(seconds: i32) -> Result<(), String> {
         let now = UNIX_EPOCH_SECONDS * TICKS_PER_SECOND + (now.as_nanos() / 100) as i64;
         let info = player.GetPlaybackInfo()?;
         let playing = info.PlaybackStatus()? == PlaybackStatus::Playing;
-        // Players report where they were at a time in the past.
-        let since = if playing {
-            now - timeline.LastUpdatedTime()?.UniversalTime
-        } else {
-            0
+        // A player that does not tell its rate gives no object.
+        let rate = info.PlaybackRate().and_then(|rate| rate.Value());
+        let told = Position {
+            position: timeline.Position()?.Duration,
+            at: timeline.LastUpdatedTime()?.UniversalTime,
         };
-        Ok::<_, windows::core::Error>(seek_target(
-            timeline.Position()?.Duration,
-            since,
-            seconds,
-            (
-                timeline.MinSeekTime()?.Duration,
-                timeline.MaxSeekTime()?.Duration,
-            ),
-        ))
+        let range = (
+            timeline.MinSeekTime()?.Duration,
+            timeline.MaxSeekTime()?.Duration,
+        );
+        let rate = if playing { rate.unwrap_or(1.0) } else { 0.0 };
+        Ok::<_, windows::core::Error>(Position {
+            position: seek_target(newest(told, last_seek, now), now, rate, seconds, range),
+            at: now,
+        })
     };
     let target = target().map_err(|_| PLAYER_REFUSED)?;
-    answered(player.TryChangePlaybackPositionAsync(target))
+    answered(player.TryChangePlaybackPositionAsync(target.position))?;
+    Ok(target)
 }
 
-/// Everything but `seconds` is in Windows' ticks of 100 ns.
-fn seek_target(position: i64, since: i64, seconds: i32, (first, last): (i64, i64)) -> i64 {
-    let target = position + since.max(0) + i64::from(seconds) * TICKS_PER_SECOND;
+/// A player tells its new position some time after a seek, and until then the old one.
+fn newest(told: Position, last_seek: Option<Position>, now: i64) -> Position {
+    last_seek
+        .filter(|seek| seek.at > told.at && now - seek.at < SEEK_TOLD)
+        .unwrap_or(told)
+}
+
+/// The time is in Windows' ticks of 100 ns.
+fn seek_target(
+    from: Position,
+    now: i64,
+    rate: f64,
+    seconds: i32,
+    (first, last): (i64, i64),
+) -> i64 {
+    let since = ((now - from.at).max(0) as f64 * rate) as i64;
+    let target = from.position + since + i64::from(seconds) * TICKS_PER_SECOND;
     // A player that does not know its range reports an empty one.
     if last > first {
         target.clamp(first, last)
@@ -278,29 +295,51 @@ fn seek_target(position: i64, since: i64, seconds: i32, (first, last): (i64, i64
 }
 
 /// Presses keys together. The held Trigger Key would turn them into another shortcut, so it goes up
-/// for that moment. `State::key_event` repairs a release that falls in between.
+/// for that moment.
 fn press(keys: &[VIRTUAL_KEY]) -> Result<(), String> {
-    let held: Vec<_> = MODIFIERS
+    let by_keyboards = held_modifiers();
+    let mut held = MODIFIERS.to_vec();
+    held.retain(|modifier| is_down(modifier.0));
+    let inputs: Vec<_> = chord(&held, keys)
         .into_iter()
-        .filter(|modifier| is_down(modifier.0))
+        .map(|(pressed, down)| key(pressed, down))
         .collect();
-    let mask = [key(MASK_KEY, true), key(MASK_KEY, false)];
-    let mut inputs = Vec::new();
-    if !held.is_empty() {
-        inputs.extend(mask);
+    let sent = send_input(&inputs);
+    let released: Vec<_> = released_meanwhile(&held, &by_keyboards, &held_modifiers())
+        .map(|modifier| key(modifier, false))
+        .collect();
+    if !released.is_empty() {
+        send_input(&released);
     }
-    inputs.extend(held.iter().map(|&held| key(held, false)));
-    inputs.extend(keys.iter().map(|&pressed| key(pressed, true)));
-    inputs.extend(keys.iter().rev().map(|&pressed| key(pressed, false)));
-    inputs.extend(held.iter().map(|&held| key(held, true)));
-    if !held.is_empty() {
-        inputs.extend(mask);
-    }
-    if send_input(&inputs) {
+    if sent {
         Ok(())
     } else {
         Err("The window in front does not let Rimkey press keys".into())
     }
+}
+
+/// The mask keeps Alt and Win from opening a menu.
+fn chord(held: &[VIRTUAL_KEY], keys: &[VIRTUAL_KEY]) -> Vec<(VIRTUAL_KEY, bool)> {
+    let mask = [(MASK_KEY, true), (MASK_KEY, false)];
+    let mask = if held.is_empty() { &[][..] } else { &mask };
+    let mut inputs = mask.to_vec();
+    inputs.extend(held.iter().map(|&held| (held, false)));
+    inputs.extend(keys.iter().map(|&pressed| (pressed, true)));
+    inputs.extend(keys.iter().rev().map(|&pressed| (pressed, false)));
+    inputs.extend(held.iter().map(|&held| (held, true)));
+    inputs.extend(mask);
+    inputs
+}
+
+/// Which of the modifiers that `press` put down again have been released by hand since. The input
+/// thread repairs a release that it reads later than this.
+fn released_meanwhile(
+    pressed_again: &[VIRTUAL_KEY],
+    before: &[VIRTUAL_KEY],
+    now: &[VIRTUAL_KEY],
+) -> impl Iterator<Item = VIRTUAL_KEY> {
+    let released = |key: &VIRTUAL_KEY| before.contains(key) && !now.contains(key);
+    pressed_again.iter().copied().filter(released)
 }
 
 /// Snipping Tool copies the screen as it opens, so the Overlay must be off it.
@@ -409,9 +448,67 @@ mod tests {
     #[test]
     fn seeking_counts_from_where_the_player_is_now() {
         const S: i64 = TICKS_PER_SECOND;
-        assert_eq!(seek_target(10 * S, 3 * S, 5, (0, 100 * S)), 18 * S);
-        assert_eq!(seek_target(10 * S, 0, -15, (0, 100 * S)), 0);
-        assert_eq!(seek_target(98 * S, 0, 5, (0, 100 * S)), 100 * S);
-        assert_eq!(seek_target(98 * S, -S, 5, (0, 0)), 103 * S);
+        let target = |position, since, rate, seconds, last| {
+            let from = Position {
+                position,
+                at: 7 * S,
+            };
+            seek_target(from, 7 * S + since, rate, seconds, (0, last))
+        };
+        assert_eq!(target(10 * S, 3 * S, 1.0, 5, 100 * S), 18 * S);
+        assert_eq!(target(10 * S, 60 * S, 2.0, 5, 200 * S), 135 * S);
+        assert_eq!(target(10 * S, 60 * S, 0.0, 5, 200 * S), 15 * S, "paused");
+        assert_eq!(target(10 * S, 0, 1.0, -15, 100 * S), 0);
+        assert_eq!(target(98 * S, 0, 1.0, 5, 100 * S), 100 * S);
+        assert_eq!(target(98 * S, -S, 1.0, 5, 0), 103 * S);
+    }
+
+    #[test]
+    fn a_seek_counts_from_the_one_before_until_the_player_tells() {
+        const S: i64 = TICKS_PER_SECOND;
+        let seek = Position {
+            position: 50 * S,
+            at: 20 * S,
+        };
+        let told = |at| Position {
+            position: 10 * S,
+            at,
+        };
+        let newest = |told, now| newest(told, Some(seek), now);
+        assert_eq!(newest(told(3 * S), 20 * S + 1), seek);
+        assert_eq!(newest(told(20 * S + 1), 21 * S), told(20 * S + 1));
+        let never_told = told(3 * S);
+        assert_eq!(newest(never_told, 20 * S + SEEK_TOLD), never_told);
+    }
+
+    #[test]
+    fn a_chord_puts_held_modifiers_up_and_down_again() {
+        let alone = [(VK_LWIN, true), (VK_LWIN, false)];
+        assert_eq!(chord(&[], &[VK_LWIN]), alone);
+        let mask = [(MASK_KEY, true), (MASK_KEY, false)];
+        let pressed = [
+            (VK_LMENU, false),
+            (VK_LWIN, true),
+            (VK_D, true),
+            (VK_D, false),
+            (VK_LWIN, false),
+            (VK_LMENU, true),
+        ];
+        let expected = [&mask[..], &pressed, &mask].concat();
+        assert_eq!(chord(&[VK_LMENU], &[VK_LWIN, VK_D]), expected);
+    }
+
+    #[test]
+    fn a_modifier_released_during_a_chord_goes_up() {
+        let released = |before: &[_], now: &[_]| {
+            released_meanwhile(&[VK_LMENU, VK_LWIN], before, now).collect::<Vec<_>>()
+        };
+        assert_eq!(released(&[VK_LMENU], &[]), [VK_LMENU]);
+        assert_eq!(released(&[VK_LMENU, VK_LWIN], &[VK_LWIN]), [VK_LMENU]);
+        assert!(released(&[], &[]).is_empty(), "another program holds them");
+        assert!(
+            released(&[VK_RSHIFT], &[]).is_empty(),
+            "it was not pressed again"
+        );
     }
 }

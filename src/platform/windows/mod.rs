@@ -2,6 +2,7 @@ mod actions;
 mod brightness;
 mod input;
 mod keys;
+mod pointer;
 mod touchpad;
 mod tray;
 
@@ -13,17 +14,21 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use iced::futures::channel::mpsc::{UnboundedReceiver, unbounded};
-use windows::Win32::Foundation::{CloseHandle, ERROR_BUSY, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_BUSY, GetLastError, HANDLE, WAIT_OBJECT_0,
+};
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE,
 };
 use windows::Win32::System::Threading::*;
-use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    MB_ICONERROR, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW,
+};
 use windows::core::{HSTRING, PCWSTR, w};
 
 pub use actions::Worker;
-pub use tray::{Tray, app_icon, open_from_shell};
+pub use tray::{Tray, app_icon, open_from_shell, show_open_settings};
 
 use super::RecordEvent;
 use crate::config::TriggerKey;
@@ -227,41 +232,13 @@ impl Recorder {
         }
         let (events, receiver) = unbounded();
         let started = Instant::now();
-        let mut finger = None;
-        let mut stale = Vec::new();
+        let mut strokes = Strokes::default();
         let reader = Reader::start(false, move |message| {
-            let (id, phase, at) = match message {
-                Message::Input(Input::Touch { id, phase, at }) => (id, phase, at),
-                Message::Input(Input::PadLost) => {
-                    let gone = "The touchpad was disconnected".into();
-                    let _ = events.unbounded_send(RecordEvent::Failed(gone));
-                    return;
-                }
-                _ => return,
-            };
-            if phase == Phase::Down {
-                if started.elapsed() < LANDED_BEFORE {
-                    stale.push(id);
-                } else if finger.is_none() && stale.is_empty() {
-                    finger = Some(id);
-                }
+            if let Some(event) = strokes.take(message, started.elapsed()) {
+                let _ = events.unbounded_send(event);
             }
-            let lifted = matches!(phase, Phase::Up | Phase::Cancel);
-            if lifted {
-                stale.retain(|&other| other != id);
-            }
-            if finger != Some(id) {
-                return;
-            }
-            let event = if lifted {
-                finger = None;
-                RecordEvent::Lift
-            } else {
-                RecordEvent::Point(at)
-            };
-            let _ = events.unbounded_send(event);
         })?;
-        reader.set_grab(true).map_err(|error| error.to_string())?;
+        reader.grab_when_idle();
         let recorder = Self {
             _reader: reader,
             _recording: recording,
@@ -270,12 +247,49 @@ impl Recorder {
     }
 }
 
+/// Follows one finger at a time.
+#[derive(Default)]
+struct Strokes {
+    finger: Option<i32>,
+    /// Fingers that were down before the recording.
+    stale: Vec<i32>,
+}
+
+impl Strokes {
+    fn take(&mut self, message: Message, since_start: Duration) -> Option<RecordEvent> {
+        let (id, phase, at) = match message {
+            Message::Input(Input::Touch { id, phase, at }) => (id, phase, at),
+            Message::Input(Input::PadLost) => {
+                let gone = "The touchpad was disconnected".into();
+                return Some(RecordEvent::Failed(gone));
+            }
+            _ => return None,
+        };
+        if phase == Phase::Down {
+            if since_start < LANDED_BEFORE {
+                self.stale.push(id);
+            } else if self.finger.is_none() && self.stale.is_empty() {
+                self.finger = Some(id);
+            }
+        }
+        let lifted = matches!(phase, Phase::Up | Phase::Cancel);
+        if lifted {
+            self.stale.retain(|&other| other != id);
+        }
+        if self.finger != Some(id) {
+            return None;
+        }
+        if lifted {
+            self.finger = None;
+            return Some(RecordEvent::Lift);
+        }
+        Some(RecordEvent::Point(at))
+    }
+}
+
 /// Makes this the only daemon until the result is dropped.
 pub fn lock_instance() -> Result<impl Sized, String> {
-    if daemon_running() {
-        return Err("Rimkey is already running.".into());
-    }
-    mark(DAEMON)
+    claim(DAEMON)?.ok_or_else(|| "Rimkey is already running.".into())
 }
 
 pub fn daemon_running() -> bool {
@@ -284,10 +298,22 @@ pub fn daemon_running() -> bool {
 
 /// Windows removes the mark when the process ends.
 fn mark(name: PCWSTR) -> Result<Handle, String> {
+    create(name).map(|(mark, _)| mark)
+}
+
+/// A mark that only one can have. `None` if it exists.
+fn claim(name: PCWSTR) -> Result<Option<Handle>, String> {
+    create(name).map(|(mark, is_new)| is_new.then_some(mark))
+}
+
+/// The mark, and whether it is new.
+fn create(name: PCWSTR) -> Result<(Handle, bool), String> {
     // SAFETY: the name is static, and the handle is closed by `Handle`.
-    unsafe { CreateMutexW(None, false, name) }
-        .map(Handle)
-        .map_err(|error| error.message())
+    unsafe {
+        let mark = CreateMutexW(None, false, name).map_err(|error| error.message())?;
+        let is_new = GetLastError() != ERROR_ALREADY_EXISTS;
+        Ok((Handle(mark), is_new))
+    }
 }
 
 fn exists(name: PCWSTR) -> bool {
@@ -317,15 +343,77 @@ pub fn attach_console() {
 
 /// In a window if nobody would see it otherwise.
 pub fn show_problem(problem: &str) {
+    input::stop_readers();
     if can_print() {
         eprintln!("{problem}");
         return;
     }
     // SAFETY: the texts outlive the call.
-    unsafe { MessageBoxW(None, &HSTRING::from(problem), w!("Rimkey"), MB_ICONERROR) };
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(problem),
+            w!("Rimkey"),
+            MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND,
+        )
+    };
 }
 
 fn can_print() -> bool {
     // SAFETY: takes no pointers.
     unsafe { GetStdHandle(STD_ERROR_HANDLE) }.is_ok_and(|handle| !handle.0.is_null())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn touch(id: i32, phase: Phase) -> Message {
+        let at = [1.0, 2.0];
+        Message::Input(Input::Touch { id, phase, at })
+    }
+
+    #[test]
+    fn only_one_has_a_claimed_mark() {
+        const NAME: PCWSTR = w!("Local\\RimkeyTestClaim");
+        let first = claim(NAME).unwrap();
+        assert!(first.is_some());
+        assert!(claim(NAME).unwrap().is_none());
+        drop(first);
+        assert!(claim(NAME).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_recording_follows_the_first_finger() {
+        let mut strokes = Strokes::default();
+        let mut take = |id, phase| strokes.take(touch(id, phase), LANDED_BEFORE);
+        let point = || Some(RecordEvent::Point([1.0, 2.0]));
+        assert_eq!(take(1, Phase::Down), point());
+        assert_eq!(take(2, Phase::Down), None);
+        assert_eq!(take(1, Phase::Move), point());
+        assert_eq!(take(2, Phase::Up), None);
+        assert_eq!(take(1, Phase::Up), Some(RecordEvent::Lift));
+        assert_eq!(take(1, Phase::Move), None);
+        assert_eq!(take(3, Phase::Down), point());
+        assert_eq!(take(3, Phase::Cancel), Some(RecordEvent::Lift));
+    }
+
+    #[test]
+    fn a_recording_waits_for_older_fingers_to_lift() {
+        let mut strokes = Strokes::default();
+        assert_eq!(strokes.take(touch(1, Phase::Down), Duration::ZERO), None);
+        let mut take = |id, phase| strokes.take(touch(id, phase), LANDED_BEFORE);
+        assert_eq!(take(1, Phase::Move), None);
+        assert_eq!(take(2, Phase::Down), None);
+        assert_eq!(take(1, Phase::Up), None);
+        assert_eq!(take(2, Phase::Up), None);
+        assert!(take(1, Phase::Down).is_some());
+    }
+
+    #[test]
+    fn a_recording_tells_that_the_touchpad_went() {
+        let gone = Message::Input(Input::PadLost);
+        let event = Strokes::default().take(gone, LANDED_BEFORE);
+        assert!(matches!(event, Some(RecordEvent::Failed(_))));
+    }
 }

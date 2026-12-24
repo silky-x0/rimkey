@@ -23,7 +23,7 @@ pub struct Touchpad {
     fingers: Vec<u16>,
     has_confidence: bool,
     contacts: Contacts,
-    button_held: bool,
+    buttons: Buttons,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -39,6 +39,15 @@ struct Finger {
     at: Point,
     touching: bool,
     palm: bool,
+}
+
+/// The buttons of the touchpad. Some touchpads tell them with each finger, so they count once the
+/// frame is whole.
+#[derive(Default)]
+struct Buttons {
+    held: bool,
+    /// In the reports of this frame so far.
+    seen: bool,
 }
 
 /// Puts frames together and turns them into touches.
@@ -88,11 +97,14 @@ impl Touchpad {
         {
             return None;
         }
-        let name = device_info(device, RIDI_DEVICENAME, 2);
+        let name = device_info(device, RIDI_DEVICENAME, 2)?;
         // SAFETY: any bit pattern is a valid `u16`.
-        let name = unsafe { name.align_to::<u16>().1 };
-        let preparsed = device_info(device, RIDI_PREPARSEDDATA, 1);
+        let name = String::from_utf16_lossy(unsafe { name.align_to::<u16>().1 });
+        let preparsed = device_info(device, RIDI_PREPARSEDDATA, 1)?;
+        Self::new(device, name.trim_end_matches('\0').to_owned(), preparsed)
+    }
 
+    fn new(device: HANDLE, name: String, preparsed: Vec<u64>) -> Option<Self> {
         let values = value_caps(&preparsed);
         let axis = |usage, fallback_mm| {
             values
@@ -116,9 +128,7 @@ impl Touchpad {
         }
         Some(Self {
             device,
-            name: String::from_utf16_lossy(name)
-                .trim_end_matches('\0')
-                .to_owned(),
+            name,
             axes: [
                 axis(HID_USAGE_GENERIC_X, FALLBACK_SIZE_MM[0])?,
                 axis(HID_USAGE_GENERIC_Y, FALLBACK_SIZE_MM[1])?,
@@ -127,7 +137,7 @@ impl Touchpad {
             preparsed,
             fingers,
             contacts: Contacts::default(),
-            button_held: false,
+            buttons: Buttons::default(),
         })
     }
 
@@ -153,13 +163,18 @@ impl Touchpad {
         let read = fingers
             .filter_map(|&finger| self.finger(finger, report))
             .collect();
-        let mut inputs = self.contacts.end_report(read);
-        let held = self
+        let pressed = self
             .pressed(0, HID_USAGE_PAGE_BUTTON, report)
             .is_some_and(|buttons| !buttons.is_empty());
-        if std::mem::replace(&mut self.button_held, held) != held {
-            inputs.push(Input::PadButtons { held });
-        }
+        let mut inputs = self.contacts.end_report(read);
+        inputs.extend(self.buttons.report(pressed, self.contacts.is_whole()));
+        inputs
+    }
+
+    /// Cancels every touch and lets go of the buttons, because the reports stopped.
+    pub fn lose_touches(&mut self) -> Vec<Input> {
+        let mut inputs = self.contacts.lose();
+        inputs.extend(self.buttons.report(false, true));
         inputs
     }
 
@@ -168,7 +183,7 @@ impl Touchpad {
     }
 
     pub fn is_idle(&self) -> bool {
-        !self.any_finger() && !self.button_held
+        !self.any_finger() && !self.buttons.held
     }
 
     fn finger(&self, collection: u16, report: &mut [u8]) -> Option<Finger> {
@@ -254,6 +269,17 @@ fn unit_mm(units: u32, exponent: u32) -> Option<f32> {
     Some(base_mm * 10f32.powi(exponent))
 }
 
+impl Buttons {
+    fn report(&mut self, pressed: bool, whole_frame: bool) -> Option<Input> {
+        self.seen |= pressed;
+        if !whole_frame {
+            return None;
+        }
+        let held = std::mem::take(&mut self.seen);
+        (std::mem::replace(&mut self.held, held) != held).then_some(Input::PadButtons { held })
+    }
+}
+
 impl Contacts {
     /// Returns how many fingers are still to come. Only the first report of a frame has a count.
     fn begin_report(&mut self, count: usize) -> usize {
@@ -275,7 +301,28 @@ impl Contacts {
         self.frame(&frame)
     }
 
+    /// Whether the last report was the end of its frame.
+    fn is_whole(&self) -> bool {
+        self.expected == 0
+    }
+
+    fn lose(&mut self) -> Vec<Input> {
+        self.partial.clear();
+        self.expected = 0;
+        let lost = std::mem::take(&mut self.down).into_iter();
+        let touches: Vec<_> = lost
+            .filter(|finger| !finger.palm)
+            .map(|finger| Input::Touch {
+                id: finger.id,
+                phase: Phase::Cancel,
+                at: finger.at,
+            })
+            .collect();
+        or_tick(touches)
+    }
+
     fn frame(&mut self, frame: &[Finger]) -> Vec<Input> {
+        let was_touched = !self.down.is_empty();
         let mut touches = Vec::new();
         let mut report = |finger: &Finger, phase| {
             touches.push(Input::Touch {
@@ -312,8 +359,19 @@ impl Contacts {
                 Some(_) => {}
             }
         }
+        if was_touched && self.down.is_empty() {
+            return or_tick(touches);
+        }
         touches
     }
+}
+
+/// The touchpad became idle, so whoever waits for that must hear of it even if only a palm lifted.
+fn or_tick(mut touches: Vec<Input>) -> Vec<Input> {
+    if touches.is_empty() {
+        touches.push(Input::Tick);
+    }
+    touches
 }
 
 fn is(value: &HIDP_VALUE_CAPS, page: u16, usage: u16) -> bool {
@@ -321,20 +379,24 @@ fn is(value: &HIDP_VALUE_CAPS, page: u16, usage: u16) -> bool {
     value.UsagePage == page && unsafe { value.Anonymous.NotRange.Usage } == usage
 }
 
-/// `unit` is the size in bytes of what Windows counts in.
-fn device_info(device: HANDLE, what: RAW_INPUT_DEVICE_INFO_COMMAND, unit: usize) -> Vec<u64> {
+/// `unit` is the size in bytes of what Windows counts in. `None` if the device is gone, which can
+/// happen between the two calls.
+fn device_info(
+    device: HANDLE,
+    what: RAW_INPUT_DEVICE_INFO_COMMAND,
+    unit: usize,
+) -> Option<Vec<u64>> {
     let mut size = 0;
     // SAFETY: the second call writes at most `size` units, which the buffer holds.
     unsafe {
-        GetRawInputDeviceInfoW(Some(device), what, None, &mut size);
+        let asked = GetRawInputDeviceInfoW(Some(device), what, None, &mut size);
+        if asked != 0 || size == 0 {
+            return None;
+        }
         let mut buffer = vec![0u64; (size as usize * unit).div_ceil(8)];
-        GetRawInputDeviceInfoW(
-            Some(device),
-            what,
-            Some(buffer.as_mut_ptr().cast()),
-            &mut size,
-        );
-        buffer
+        let data = Some(buffer.as_mut_ptr().cast());
+        let written = GetRawInputDeviceInfoW(Some(device), what, data, &mut size);
+        (written != u32::MAX && written > 0).then_some(buffer)
     }
 }
 
@@ -494,8 +556,53 @@ mod tests {
             [touch(1, Phase::Cancel, 1.0)]
         );
         assert_eq!(report(&mut contacts, 1, &[finger(1, 4.0)]), []);
-        assert_eq!(report(&mut contacts, 1, &[lifted(1, 4.0)]), []);
+        assert_eq!(report(&mut contacts, 1, &[lifted(1, 4.0)]), [Input::Tick]);
         assert_eq!(report(&mut contacts, 1, &[palm(2, 1.0)]), []);
+    }
+
+    #[test]
+    fn a_palm_that_lifts_last_is_told() {
+        let mut contacts = Contacts::default();
+        assert_eq!(report(&mut contacts, 1, &[palm(1, 1.0)]), []);
+        let both = report(&mut contacts, 2, &[palm(1, 1.0), finger(2, 2.0)]);
+        assert_eq!(both, [touch(2, Phase::Down, 2.0)]);
+        let palm_stays = report(&mut contacts, 2, &[palm(1, 1.0), lifted(2, 2.0)]);
+        assert_eq!(palm_stays, [touch(2, Phase::Up, 2.0)]);
+        assert_eq!(report(&mut contacts, 1, &[lifted(1, 1.0)]), [Input::Tick]);
+        assert_eq!(report(&mut contacts, 0, &[]), [], "still idle");
+    }
+
+    #[test]
+    fn touches_without_a_lift_are_cancelled() {
+        let mut contacts = Contacts::default();
+        report(&mut contacts, 2, &[finger(1, 1.0), palm(2, 2.0)]);
+        report(&mut contacts, 3, &[finger(1, 1.5)]);
+        assert_eq!(contacts.lose(), [touch(1, Phase::Cancel, 1.0)]);
+        let same_id = report(&mut contacts, 1, &[finger(1, 9.0)]);
+        assert_eq!(same_id, [touch(1, Phase::Down, 9.0)]);
+        contacts.lose();
+        report(&mut contacts, 1, &[palm(1, 1.0)]);
+        assert_eq!(contacts.lose(), [Input::Tick]);
+    }
+
+    #[test]
+    fn a_button_counts_once_its_frame_is_whole() {
+        let mut buttons = Buttons::default();
+        let pressed = Some(Input::PadButtons { held: true });
+        let released = Some(Input::PadButtons { held: false });
+        assert_eq!(buttons.report(true, false), None);
+        assert_eq!(buttons.report(false, true), pressed);
+        assert_eq!(buttons.report(false, false), None);
+        assert_eq!(buttons.report(true, true), None, "still held");
+        assert_eq!(buttons.report(false, true), released);
+    }
+
+    #[test]
+    fn a_device_that_is_gone_is_no_touchpad() {
+        let gone = HANDLE(0x7fff_fff0 as _);
+        assert_eq!(device_info(gone, RIDI_PREPARSEDDATA, 1), None);
+        assert!(Touchpad::open(gone).is_none());
+        assert!(Touchpad::new(gone, String::new(), vec![0; 64]).is_none());
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use rimkey::daemon::{self, Options};
 #[cfg(windows)]
-use rimkey::platform::{attach_console, open_from_shell, show_problem};
+use rimkey::platform::{attach_console, open_from_shell, show_open_settings, show_problem};
 use rimkey::settings;
 
 const USAGE: &str = "usage: rimkey daemon [--dry-run] [--touchpad PATH] [--keyboard PATH]
@@ -21,6 +21,8 @@ fn main() -> ExitCode {
             Some(options) => daemon::run(options),
             None => return usage(),
         },
+        #[cfg(windows)]
+        Some("settings") if show_open_settings() => Ok(()),
         Some("settings") => {
             settings::run().map_err(|problem| format!("rimkey settings: {problem}"))
         }

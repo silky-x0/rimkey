@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::RAWKEYBOARD;
 use windows::Win32::UI::WindowsAndMessaging::{RI_KEY_BREAK, RI_KEY_E0};
@@ -7,6 +9,18 @@ use crate::engine::Input;
 
 /// Keyboards send this around some keys. It is not a key.
 const FAKE_KEY: u16 = 0xff;
+pub const MODIFIERS: [VIRTUAL_KEY; 8] = [
+    VK_LMENU,
+    VK_RMENU,
+    VK_LCONTROL,
+    VK_RCONTROL,
+    VK_LSHIFT,
+    VK_RSHIFT,
+    VK_LWIN,
+    VK_RWIN,
+];
+/// What `Keys::publish` last told, as bits in the order of `MODIFIERS`.
+static HELD: AtomicU8 = AtomicU8::new(0);
 
 /// Which keys are held on which keyboard.
 #[derive(Default)]
@@ -21,7 +35,7 @@ impl Keys {
     }
 
     pub fn trigger_held(&self) -> bool {
-        self.held.iter().any(|&(_, held)| held == self.trigger)
+        self.is_held(self.trigger)
     }
 
     /// `is_down` asks Windows, because a key may be released unseen while a password prompt or a
@@ -52,11 +66,25 @@ impl Keys {
         (trigger_held && !self.trigger_held()).then_some(Input::TriggerUp)
     }
 
-    /// The Trigger Key if Windows takes it for held and no keyboard does. The Menu key is left out
-    /// because its release is kept from Windows on purpose.
-    pub fn trigger_stuck(&self) -> Option<VIRTUAL_KEY> {
-        let stuck = !self.trigger_held() && self.trigger != VK_APPS.0 && is_down(self.trigger);
-        stuck.then_some(VIRTUAL_KEY(self.trigger))
+    /// The Menu key's release is kept from Windows on purpose.
+    pub fn menu_held(&self) -> bool {
+        self.trigger == VK_APPS.0 && self.trigger_held()
+    }
+
+    /// Whether Windows takes a modifier for held that no keyboard holds.
+    pub fn is_stuck(&self, key: u16, is_down: impl Fn(u16) -> bool) -> bool {
+        MODIFIERS.contains(&VIRTUAL_KEY(key)) && !self.is_held(key) && is_down(key)
+    }
+
+    /// Tells `held_modifiers`.
+    pub fn publish(&self) {
+        let bits = (0..).zip(MODIFIERS).filter(|(_, key)| self.is_held(key.0));
+        let bits = bits.fold(0, |bits, (index, _)| bits | 1 << index);
+        HELD.store(bits, Ordering::SeqCst);
+    }
+
+    fn is_held(&self, key: u16) -> bool {
+        self.held.iter().any(|&(_, held)| held == key)
     }
 
     /// Notices a Trigger Key that was released unseen.
@@ -67,6 +95,15 @@ impl Keys {
         self.held.retain(|&(_, held)| held != self.trigger);
         Some(Input::TriggerUp)
     }
+}
+
+/// The modifiers that keyboards hold, whatever programs pressed or released.
+pub fn held_modifiers() -> Vec<VIRTUAL_KEY> {
+    let bits = HELD.load(Ordering::SeqCst);
+    let held = (0..)
+        .zip(MODIFIERS)
+        .filter(|(index, _)| bits & 1 << index != 0);
+    held.map(|(_, key)| key).collect()
 }
 
 /// Which key it is, telling left from right, and whether it went down.
@@ -153,6 +190,33 @@ mod tests {
         assert_eq!(keys.check_trigger(|_| false), Some(Input::TriggerUp));
         assert_eq!(keys.check_trigger(|_| false), None);
         assert_eq!(keys.change(1, ALT, true, |_| true), DOWN);
+    }
+
+    #[test]
+    fn a_modifier_is_stuck_if_only_windows_holds_it() {
+        const MENU: u16 = VK_APPS.0;
+        let mut keys = keys();
+        assert!(keys.is_stuck(ALT, |_| true));
+        assert!(!keys.is_stuck(ALT, |_| false));
+        assert!(!keys.is_stuck(A, |_| true), "may be another program's");
+        assert!(!keys.is_stuck(MENU, |_| true), "kept back on purpose");
+        keys.change(1, ALT, true, |_| true);
+        keys.change(2, ALT, true, |_| true);
+        keys.change(1, ALT, false, |_| true);
+        assert!(!keys.is_stuck(ALT, |_| true), "the other keyboard holds it");
+    }
+
+    #[test]
+    fn held_modifiers_are_told_to_other_threads() {
+        let mut keys = keys();
+        keys.change(1, VK_RWIN.0, true, |_| true);
+        keys.change(1, A, true, |_| true);
+        keys.change(1, ALT, true, |_| true);
+        keys.publish();
+        assert_eq!(held_modifiers(), [VK_LMENU, VK_RWIN]);
+        keys.change(1, ALT, false, |_| true);
+        keys.publish();
+        assert_eq!(held_modifiers(), [VK_RWIN]);
     }
 
     #[test]
