@@ -845,8 +845,10 @@ fn is_cut(text: &str, bounds: Rectangle) -> bool {
     let line = if size == 13.0 { 16.0 } else { 20.0 };
     let lines = (bounds.height / line).round();
     // Lines that break between words leave some room.
-    let width = text_width(text, size, SANS).min(text_width(text, size, MONO));
-    width > lines * bounds.width + 1.0
+    // Windows may take each weight of a name in another script from another font.
+    let widths = [SANS, MONO, view::medium()].map(|font| text_width(text, size, font));
+    let room = lines * bounds.width + 1.0;
+    widths.iter().all(|width| *width > room)
 }
 
 #[test]
