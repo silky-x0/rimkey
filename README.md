@@ -1,20 +1,22 @@
 # Rimkey
 
-Hold a key, and your laptop's touchpad becomes a set of sliders, buttons and drawn shortcuts. Let go, and it is a touchpad again.
+Hold a key, and your laptop's touchpad becomes a set of sliders, buttons and drawn shortcuts. Let go, and it is a touchpad again. Rimkey runs on Linux and Windows.
 
 <p align="center">
-  <img src="docs/images/overlay.gif" width="640" alt="The Rimkey overlay, a picture of the touchpad. A finger slides up the right edge and the volume rises from 42 to 70%. It slides along the bottom and playback jumps 15 seconds forward. Then it draws a circle in the middle and the overlay answers with the name Circle.">
+  <img src="docs/images/overlay.gif" width="640" alt="The Rimkey overlay, a picture of the touchpad. A finger slides up the right edge and the volume rises from 42 to 70%. It slides along the bottom and playback jumps 15 seconds forward. Then it draws a circle on the canvas in the middle and the overlay answers with the name Circle.">
 </p>
 
-The key is left Alt unless you choose another one, and Rimkey calls it the trigger key. While you hold it, a picture of the touchpad shows on the screen, so you can see which part your finger is on.
+The key is left Alt unless you choose another one. Rimkey calls it the trigger key. While you hold it, the overlay shows a picture of the touchpad on the screen, so you can see which part your finger is on.
 
 - [What each part of the touchpad does](#what-each-part-of-the-touchpad-does)
+- [What has been tested](#what-has-been-tested)
 - [Install on Linux](#install-on-linux)
 - [Install on Windows](#install-on-windows)
 - [First use](#first-use)
 - [Customise it](#customise-it)
 - [Shapes](#shapes)
 - [Configuration file](#configuration-file)
+- [Commands](#commands)
 - [Troubleshooting](#troubleshooting)
 - [How it works, and what it does with your keys](#how-it-works-and-what-it-does-with-your-keys)
 - [Build and test](#build-and-test)
@@ -22,34 +24,48 @@ The key is left Alt unless you choose another one, and Rimkey calls it the trigg
 
 ## What each part of the touchpad does
 
-These are the defaults. You can change all of them.
+The touchpad has five zones: four edges, and the canvas in the middle. These are the defaults, and you can change all of them.
 
-| Part | What you do | What happens |
+| Zone | What you do | What happens |
 | --- | --- | --- |
 | Left edge | Slide up or down | Screen brightness, 1% for every 0.5 mm |
 | Right edge | Slide up or down | Volume, 1% for every 0.5 mm |
 | Bottom edge | Slide right or left | Playback jumps 5 seconds forward or back for every 8 mm |
 | Top edge | Tap one of five buttons | Screenshot, Play/Pause, Mute, Mic mute, Empty workspace |
-| Middle | Draw a shape | A circle opens the launcher, a tick takes a screenshot, a Z locks the screen |
+| Canvas | Draw a shape | A circle opens the launcher, a tick takes a screenshot, a Z locks the screen |
 
 <p align="center">
-  <img src="docs/images/overlay-volume.png" width="49%" alt="The overlay during a slide on the right edge. The edge is blue and the middle reads Volume 63%.">
-  <img src="docs/images/overlay-drawing.png" width="49%" alt="The overlay while a circle is drawn in the middle. The line so far is orange.">
+  <img src="docs/images/overlay-volume.png" width="49%" alt="The overlay during a slide on the right edge. The edge has a blue tint and the canvas reads Volume 63%.">
+  <img src="docs/images/overlay-drawing.png" width="49%" alt="The overlay while a circle is drawn on the canvas. The line so far is white.">
 </p>
 
 - A slider moves by how far your finger slides, not by where it lands. Touching the right edge does not make the volume jump.
-- Volume stops at 100% and brightness at 1%, so the screen never goes black.
-- A finger belongs to the part where it landed until you lift it. You can slide past the end of an edge.
+- Volume stops at 100%. Brightness stops at 1%, so the screen does not go black.
+- A finger belongs to the zone where it landed until you lift it. You can slide past the end of an edge.
 - A button runs when you lift your finger. To change your mind, slide off the button before you lift.
 - Only the first finger counts. The others are ignored.
-- Screenshot waits until you release the trigger key, then lets you select a part of the screen. The picture goes to the clipboard and to the `Screenshots` folder in your Pictures folder.
+- Screenshot waits until you release the trigger key. On Linux you then select a part of the screen, and the picture goes to the clipboard and to the `Screenshots` folder in your Pictures folder. On Windows it opens the screen selection of the Snipping Tool.
+
+## What has been tested
+
+| System | State |
+| --- | --- |
+| Linux with Hyprland | Works |
+| Linux with Sway or KDE Plasma | Should work, because they have the `wlr-layer-shell` protocol. Not tested |
+| Linux with GNOME, or with X11 | Does not work |
+| Windows 11 | Worked in a virtual machine with a virtual precision touchpad: touches and keys, overlay, settings, tray icon, actions and installer. Not tested on a real laptop |
+| Windows 10 | Not tested |
+
+On Windows, brightness on a real laptop screen and the use of two monitors are not tested either.
 
 ## Install on Linux
+
+No version has been released yet, so you build Rimkey yourself.
 
 ### What you need
 
 - A laptop touchpad that reports each finger separately. Mice do not work.
-- A Wayland compositor with the `wlr-layer-shell` protocol. Rimkey has only been tried on Hyprland. Sway and KDE Plasma have the protocol and should work, but nobody has tested them. GNOME does not have it, so Rimkey does not work there. It does not work on X11 either.
+- A Wayland compositor with the `wlr-layer-shell` protocol. See [what has been tested](#what-has-been-tested).
 - systemd. Rimkey uses it to start at login and to check whether the screen is locked.
 - The tools for the actions you want to use:
 
@@ -61,7 +77,7 @@ These are the defaults. You can change all of them.
 | Screenshot | `slurp`, `grim`, and `wl-copy` from wl-clipboard |
 | Launcher | `rofi`, `fuzzel` or `wofi`. The first one found is used, in that order |
 | Lock screen | `hypridle` or `swayidle` if one of them is running, otherwise `hyprlock` |
-| Empty workspace | Hyprland with a Lua config |
+| Empty workspace | Hyprland, with a Lua config or with the classic `hyprland.conf` |
 
 A missing tool only affects its own action. Rimkey then shows a message such as "playerctl is not installed".
 
@@ -85,18 +101,18 @@ The second command may not be needed. If `ls -l /dev/uinput` already shows `crw-
 
 ### 2. Build and install
 
-You need a current stable [Rust](https://rustup.rs) (1.89 is the oldest its dependencies accept, 1.100 is what it was built with), `git`, `make`, a C compiler, `pkg-config`, and the development files of xkbcommon. Those are in `libxkbcommon-dev` on Debian and Ubuntu, `libxkbcommon-devel` on Fedora and `libxkbcommon` on Arch.
+You need a current stable [Rust](https://rustup.rs) (1.89 is the oldest its dependencies accept, 1.100 is what it was built with), `make`, a C compiler, `pkg-config`, and the development files of xkbcommon. Those are in `libxkbcommon-dev` on Debian and Ubuntu, `libxkbcommon-devel` on Fedora and `libxkbcommon` on Arch.
+
+Clone this repository with `git`. Then run this in its folder:
 
 ```sh
-git clone https://github.com/silky-x0/rimkey.git
-cd rimkey
 make install
 systemctl --user enable --now rimkey.service
 ```
 
 `make install` puts everything under `~/.local` and does not need `sudo`. To type `rimkey` in a terminal, you need `~/.local/bin` in your `PATH`.
 
-Rimkey is not on crates.io. It needs patched copies of two libraries, which are in [`vendor/`](vendor), and an installation from crates.io would leave the patches out.
+Do not install Rimkey with `cargo install` from crates.io. It needs patched copies of two libraries, which are in [`vendor/`](vendor), and such an installation would leave the patches out.
 
 The service starts together with `graphical-session.target`. It also needs `WAYLAND_DISPLAY` in the environment of your systemd user session. If your compositor does not take care of both, skip the `systemctl` command and let your compositor run `~/.local/bin/rimkey daemon` at login.
 
@@ -108,7 +124,7 @@ Hyprland fades the overlay in, which makes it look slow. With a Lua config, add 
 hl.layer_rule({ match = { namespace = "rimkey" }, no_anim = true })
 ```
 
-With the older `hyprland.conf`, use one of these lines. They follow [Hyprland's documentation](https://wiki.hypr.land/0.54.0/Configuring/Window-Rules/) and have not been tested with Rimkey:
+With the classic `hyprland.conf`, use one of these lines. They follow Hyprland's documentation for [0.54](https://wiki.hypr.land/0.54.0/Configuring/Window-Rules/) and [0.52](https://wiki.hypr.land/0.52.0/Configuring/Window-Rules/) and have not been tested with Rimkey:
 
 ```ini
 # Hyprland 0.53 and 0.54
@@ -120,7 +136,7 @@ layerrule = noanim, rimkey
 
 ### Update or uninstall
 
-To update, run this in the `rimkey` folder:
+To update, run this in the folder of the repository:
 
 ```sh
 git pull
@@ -140,13 +156,20 @@ Leave the `input` group alone if another program needs it.
 
 ## Install on Windows
 
-TODO(windows): the oldest Windows version that works, and which touchpads (precision touchpads only?).
+You need:
 
-1. Download the installer. TODO(windows): file name and link.
-2. Run it. TODO(windows): what SmartScreen shows, what to click, and whether administrator rights are needed.
-3. Start Rimkey. TODO(windows): whether it starts by itself after the installation and at login, and how to change that.
+- 64-bit Windows. The installer refuses anything older than Windows 10 version 1809. See [what has been tested](#what-has-been-tested).
+- A precision touchpad, the kind that Windows reads with its own driver. Rimkey does not see other touchpads, because their drivers show them to Windows as a mouse. If Rimkey finds no precision touchpad, it says so when it starts.
 
-You do not need to install any other tools. TODO(windows): confirm this for every action.
+You do not need to install any other tools. Every action uses parts of Windows itself.
+
+1. Get the installer. No version has been released yet, so there is nothing to download. [Build it yourself](#on-windows), which gives you `rimkey-0.1.0-setup.exe`.
+2. Run it. It does not need administrator rights and installs Rimkey only for you. It asks whether to start Rimkey at login.
+3. Leave **Start Rimkey** ticked on the last page. Rimkey then starts and its settings window opens.
+
+The installer is not signed. SmartScreen, the part of Windows that checks downloaded programs, may therefore show "Windows protected your PC". Nobody has seen this in testing so far. If it appears and you trust where your copy came from, click **More info**, then **Run anyway**.
+
+While Rimkey runs, it has an icon beside the clock. Windows may keep it behind the small arrow there. Click the icon to open the settings. Right-click it for **Settings**, **Start at login** and **Quit**. After you quit, open Rimkey from the Start menu to start it again.
 
 Some names are different on Windows:
 
@@ -154,11 +177,11 @@ Some names are different on Windows:
 | --- | --- |
 | Empty workspace | New desktop |
 | Launcher | Start menu |
-| Left Super, Right Super | Left Win, Right Win |
+| Super | Win |
 
-To update, TODO(windows): whether to run the newer installer over the old one.
+To update, run the newer installer. It closes Rimkey, replaces it and keeps your settings. If the settings window has changes you have not saved, the installer asks you to save or discard them first.
 
-To uninstall, TODO(windows): where to find Rimkey in the Windows settings, and whether your configuration file stays.
+To uninstall, open **Apps** in the Windows settings and remove Rimkey from the list of installed apps. Your configuration file stays in `%APPDATA%\rimkey`. Delete that folder if you do not want it any more.
 
 ## First use
 
