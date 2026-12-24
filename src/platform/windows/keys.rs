@@ -9,6 +9,7 @@ use crate::engine::Input;
 
 /// Keyboards send this around some keys. It is not a key.
 const FAKE_KEY: u16 = 0xff;
+const ALT_SCAN_CODE: u16 = 0x38;
 pub const MODIFIERS: [VIRTUAL_KEY; 8] = [
     VK_LMENU,
     VK_RMENU,
@@ -108,7 +109,9 @@ pub fn held_modifiers() -> Vec<VIRTUAL_KEY> {
 
 /// Which key it is, telling left from right, and whether it went down.
 pub fn decode(keyboard: &RAWKEYBOARD) -> Option<(u16, bool)> {
-    if keyboard.VKey == FAKE_KEY {
+    // On layouts with AltGr, Windows puts a Ctrl key before Right Alt.
+    let is_alt_gr = keyboard.VKey == VK_CONTROL.0 && keyboard.MakeCode == ALT_SCAN_CODE;
+    if keyboard.VKey == FAKE_KEY || is_alt_gr {
         return None;
     }
     let flags = u32::from(keyboard.Flags);
@@ -235,5 +238,18 @@ mod tests {
         );
         assert_eq!(raw(VK_CONTROL, RI_KEY_E0), Some((VK_RCONTROL.0, true)));
         assert_eq!(raw(VIRTUAL_KEY(FAKE_KEY), RI_KEY_E0), None);
+    }
+
+    #[test]
+    fn the_ctrl_of_alt_gr_is_no_key() {
+        let mut alt_gr = RAWKEYBOARD {
+            VKey: VK_CONTROL.0,
+            MakeCode: 0x38,
+            Flags: RI_KEY_E0 as u16,
+            ..Default::default()
+        };
+        assert_eq!(decode(&alt_gr), None);
+        alt_gr.VKey = VK_MENU.0;
+        assert_eq!(decode(&alt_gr), Some((VK_RMENU.0, true)));
     }
 }
