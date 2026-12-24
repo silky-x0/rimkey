@@ -3,7 +3,7 @@
 Hold a key, and your laptop's touchpad becomes a set of sliders, buttons and drawn shortcuts. Let go, and it is a touchpad again. Rimkey runs on Linux and Windows.
 
 <p align="center">
-  <img src="docs/images/overlay.gif" width="640" alt="The Rimkey overlay, a picture of the touchpad. A finger slides up the right edge and the volume rises from 42 to 70%. It slides along the bottom and playback jumps 15 seconds forward. Then it draws a circle on the canvas in the middle and the overlay answers with the name Circle.">
+  <img src="docs/images/overlay.gif" width="640" alt="The Rimkey overlay, a picture of the touchpad. At first the canvas in the middle shows a circle, a tick and a Z. A finger slides up the right edge and the volume rises from 43 to 70%. It slides along the bottom and playback jumps 15 seconds forward. Then it draws a circle on the canvas and the overlay answers with Launcher, and with the name Circle in smaller text below it.">
 </p>
 
 The key is left Alt unless you choose another one. Rimkey calls it the trigger key. While you hold it, the overlay shows a picture of the touchpad on the screen, so you can see which part your finger is on.
@@ -35,8 +35,8 @@ The touchpad has five zones: four edges, and the canvas in the middle. These are
 | Canvas | Draw a shape | A circle opens the launcher, a tick takes a screenshot, a Z locks the screen |
 
 <p align="center">
-  <img src="docs/images/overlay-volume.png" width="49%" alt="The overlay during a slide on the right edge. The edge has a blue tint and the canvas reads Volume 63%.">
-  <img src="docs/images/overlay-drawing.png" width="49%" alt="The overlay while a circle is drawn on the canvas. The line so far is white.">
+  <img src="docs/images/overlay-volume.png" width="49%" alt="The overlay during a slide on the right edge. The edge has a blue tint, a white mark shows where the finger is, and the canvas reads Volume 63% above a scale.">
+  <img src="docs/images/overlay-drawing.png" width="49%" alt="The overlay while a circle is drawn on the canvas. The line so far is white, with a dot where the finger is.">
 </p>
 
 - A slider moves by how far your finger slides, not by where it lands. Touching the right edge does not make the volume jump.
@@ -193,7 +193,7 @@ To uninstall, open **Apps** in the Windows settings and remove Rimkey from the l
 You do not have to wait for the picture. If you touch the touchpad right after pressing the key, you get a small readout instead. It turns into the whole picture when no finger has touched for a moment.
 
 <p align="center">
-  <img src="docs/images/overlay-compact.png" width="340" alt="The small readout: Volume on the left and 63% in large figures on the right.">
+  <img src="docs/images/overlay-compact.png" width="340" alt="The small readout: a blue line at its left end, then Volume, and 63% in large figures on the right.">
 </p>
 
 Your keyboard shortcuts still work. If you press another key while you hold left Alt, as in Alt+Tab, Rimkey steps back until you press left Alt again.
@@ -203,7 +203,7 @@ Your keyboard shortcuts still work. If you press another key while you hold left
 Open **Rimkey** from your application launcher or the Start menu, or run `rimkey settings`.
 
 <p align="center">
-  <img src="docs/images/settings-zones.png" width="760" alt="The settings window. A row of keys at the top, with left Alt lit and the delay of 200 ms on the space bar. Below it a picture of the touchpad with the right edge selected in blue. At the bottom the settings of the right edge: Volume, Brightness, Seek, Buttons or Off, then width, speed and colour.">
+  <img src="docs/images/settings-zones.png" width="760" alt="The settings window. A row of keys at the top, with left Alt lit and the delay of 200 ms on the space bar. Below it a picture of the touchpad with the right edge selected, in blue with a white frame. Under that the settings of the right edge: Volume, Brightness, Seek, Buttons or Off, then width, speed and colour. The last line says that Rimkey is running.">
 </p>
 
 The window looks like the lower half of a laptop. The keyboard row is at the top, the touchpad is in the middle, and the settings of what you selected are below it.
@@ -232,7 +232,7 @@ A shape is something you draw on the canvas with one finger, without lifting it.
 Click the canvas in the settings window to see all shapes. Click a shape to rename it, choose its action, record it again, turn it off or remove it.
 
 <p align="center">
-  <img src="docs/images/settings-shapes.png" width="760" alt="The settings window with the canvas selected. Below the touchpad are the circle, the tick and the Z, each with its name and action, and the buttons Test shapes and Record a new shape.">
+  <img src="docs/images/settings-shapes.png" width="760" alt="The settings window with the canvas selected, in a white frame. Below the touchpad are the circle, the tick and the Z, each with its name and action, and the buttons Test shapes and Record a new shape.">
 </p>
 
 To add your own:
@@ -243,7 +243,7 @@ To add your own:
 4. Type a name, choose an action, then press **Save**.
 
 <p align="center">
-  <img src="docs/images/settings-recording.png" width="760" alt="Recording a shape. The second circle is being drawn in the picture of the touchpad. Below it the window says Draw it, 2 of 3, that the touchpad does not move the pointer now, that Esc cancels and Backspace undoes, and that recording stops in 20 seconds without a touch.">
+  <img src="docs/images/settings-recording.png" width="760" alt="Recording a shape. The second circle is being drawn in the picture of the touchpad. Below it are the first circle, the second so far and an empty place for the third. The window says Draw it, 2 of 3, that the touchpad does not move the pointer now, that Esc cancels and Backspace undoes, and that recording stops in 20 seconds without a touch.">
 </p>
 
 **Test shapes** lets you draw as often as you like and shows what each drawing matches, without running anything.
