@@ -691,12 +691,43 @@ mod tests {
             assert!(!is_free(&path));
 
             pad.emit(&[down]).unwrap();
+            assert!(!touchpad.set_grab(false).unwrap());
             touchpad.read().unwrap();
             assert!(!touchpad.set_grab(false).unwrap());
             pad.emit(&[up]).unwrap();
             touchpad.read().unwrap();
             assert!(touchpad.set_grab(false).unwrap());
         }
+    }
+
+    /// Clicks arrive all the time, so some fall between the grab and the check after it.
+    #[test]
+    fn a_refused_grab_is_undone() {
+        let Some((mut pad, path)) = plug_pad() else {
+            return;
+        };
+        let mut touchpad = touchpad(&path);
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let clicks = thread::spawn(move || {
+            while stopped.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
+                for value in [1, 0] {
+                    let button = InputEvent::new(EventType::KEY.0, KeyCode::BTN_LEFT.0, value);
+                    pad.emit(&[button]).unwrap();
+                }
+            }
+            pad
+        });
+        for _ in 0..20_000 {
+            touchpad.read().unwrap();
+            let grabbed = touchpad.set_grab(true).unwrap();
+            assert_eq!(touchpad.is_grabbed(), grabbed);
+            while !touchpad.set_grab(false).unwrap() {
+                touchpad.read().unwrap();
+            }
+        }
+        drop(stop);
+        let _pad = clicks.join().unwrap();
+        assert!(is_free(&path));
     }
 
     fn tap(pad: &mut VirtualDevice, slot: i32, id: i32) {
