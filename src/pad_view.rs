@@ -1347,9 +1347,10 @@ mod tests {
                             |wanted: fn([u8; 3]) -> bool| picture.find(pixel, wanted).is_some();
                         if distance > 12.8 {
                             assert!(is(|p| p == [0xff; 3]), "{size:?} {at:?}");
-                        } else if distance > 11.2 {
+                        } else if distance > 11.5 && x.min(y) >= 2 {
+                            // `PLATE` is darker than `BORDER`, and shows where the two part.
                             assert!(
-                                is(|p| p.into_iter().any(|part| part > 0x48)),
+                                is(|p| p.into_iter().any(|part| part >= 98)),
                                 "{size:?} {at:?}"
                             );
                         }
