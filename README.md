@@ -78,14 +78,14 @@ No version has been released yet, so you build Rimkey yourself.
 | Seek, Play/Pause, Next track, Previous track | `playerctl` |
 | Screenshot | `slurp`, `grim`, `wl-copy` from wl-clipboard, and `xdg-user-dirs`. Run `xdg-user-dirs-update` once, so that your Pictures folder is set |
 | Launcher | `rofi`, `fuzzel` or `wofi`. The first one found is used, in that order |
-| Lock screen | `hypridle` or `swayidle` with a lock command, or `hyprlock` |
+| Lock screen | `hypridle` or `swayidle` with a lock command, or `hyprlock`. On Sway without swayidle, `swaylock` |
 | Empty workspace | Hyprland, with a Lua config or with the classic `hyprland.conf`. Elsewhere, use a custom command that does the same in your compositor |
 
 On Arch, these packages give you all the tools: `wireplumber brightnessctl playerctl slurp grim wl-clipboard fuzzel hyprlock hypridle xdg-user-dirs`. You can take `rofi` or `wofi` instead of `fuzzel`.
 
 A missing tool only affects its own action. Rimkey then shows a message such as "playerctl is not installed".
 
-Lock screen asks a running `hypridle` or `swayidle` to lock, through `loginctl lock-session`. That works only if it has a lock command: `lock_cmd` in hypridle, or `lock` in swayidle. If neither runs, or the screen does not lock within three seconds, Rimkey starts `hyprlock`. If the screen still does not lock, the overlay says so. On KDE Plasma, which has its own lock screen, use a custom command instead: `{ command = "loginctl lock-session" }`.
+Lock screen asks a running `hypridle` or `swayidle` to lock, through `loginctl lock-session`. That works only if it has a lock command: `lock_cmd` in hypridle, or `lock` in swayidle. If neither runs, or the screen does not lock within three seconds, Rimkey starts `hyprlock`. If the screen still does not lock, the overlay says so. On Sway, swayidle with a `lock` command already makes the built-in Lock screen work. Without swayidle, use a custom command instead: `{ command = "swaylock -f" }`. On KDE Plasma, which has its own lock screen, use `{ command = "loginctl lock-session" }`.
 
 ### 1. Allow Rimkey to use the touchpad
 
