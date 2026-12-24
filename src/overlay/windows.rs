@@ -71,6 +71,15 @@ thread_local! {
     static OVERLAY: RefCell<Option<Overlay>> = const { RefCell::new(None) };
 }
 
+/// The mouse and the keyboard go to the windows below.
+const SURFACE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(
+    WS_EX_LAYERED.0
+        | WS_EX_TRANSPARENT.0
+        | WS_EX_NOACTIVATE.0
+        | WS_EX_TOOLWINDOW.0
+        | WS_EX_TOPMOST.0,
+);
+
 /// Blocks the calling thread until `events` closes. Also shows the tray icon.
 pub fn run(mut events: UnboundedReceiver<Event>) -> Result<(), String> {
     let window = register().map_err(|error| error.message())?;
@@ -173,8 +182,10 @@ unsafe extern "system" fn on_message(
                 if let Ok(mut overlay) = overlay.try_borrow_mut()
                     && let Some(overlay) = overlay.as_mut()
                 {
-                    overlay.take_messages();
-                    overlay.refresh();
+                    // Each message is posted once, but the first takes all that wait.
+                    if overlay.take_messages() {
+                        overlay.refresh();
+                    }
                 }
             });
             LRESULT(0)
@@ -190,8 +201,11 @@ unsafe extern "system" fn on_message(
 }
 
 impl Overlay {
-    fn take_messages(&mut self) {
+    /// `false` if there were none.
+    fn take_messages(&mut self) -> bool {
+        let mut took = false;
         while let Ok(message) = self.messages.try_recv() {
+            took = true;
             match message {
                 Message::Event(event) => {
                     if matches!(*event, Event::Show { .. }) {
@@ -210,6 +224,7 @@ impl Overlay {
                 Message::Waited(waited) => self.state.finish(waited),
             }
         }
+        took
     }
 
     fn refresh(&mut self) {
@@ -235,14 +250,9 @@ impl Overlay {
         let index = match self.shown.iter().position(|shown| shown.surface == surface) {
             Some(index) => index,
             None => {
-                let style = WS_EX_LAYERED
-                    | WS_EX_TRANSPARENT
-                    | WS_EX_NOACTIVATE
-                    | WS_EX_TOOLWINDOW
-                    | WS_EX_TOPMOST;
                 self.shown.push(Shown {
                     surface,
-                    window: create(style, None)?,
+                    window: create(SURFACE, None)?,
                     cache: Cache::default(),
                 });
                 self.shown.len() - 1
@@ -405,6 +415,27 @@ fn paint(window: HWND, image: &Image, position: POINT) -> windows::core::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_surface_floats_above_all_and_takes_no_input() {
+        register().unwrap();
+        let window = create(SURFACE, None).unwrap();
+        // SAFETY: the window was made on this thread, and is destroyed once.
+        let style = unsafe {
+            let style = GetWindowLongW(window, GWL_EXSTYLE) as u32;
+            DestroyWindow(window).unwrap();
+            style
+        };
+        for needed in [
+            WS_EX_LAYERED,
+            WS_EX_TRANSPARENT,
+            WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST,
+        ] {
+            assert!(style & needed.0 != 0, "{needed:?}");
+        }
+    }
 
     #[test]
     fn surfaces_keep_their_distance_from_the_borders_of_the_free_part() {
