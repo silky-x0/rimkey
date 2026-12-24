@@ -78,7 +78,7 @@ No version has been released yet, so you build Rimkey yourself.
 | Seek, Play/Pause, Next track, Previous track | `playerctl` |
 | Screenshot | `slurp`, `grim`, `wl-copy` from wl-clipboard, and `xdg-user-dirs`. Run `xdg-user-dirs-update` once, so that your Pictures folder is set |
 | Launcher | `rofi`, `fuzzel` or `wofi`. The first one found is used, in that order |
-| Lock screen | `hypridle` or `swayidle` with a lock command, or `hyprlock`. On Sway without swayidle, `swaylock` |
+| Lock screen | `hypridle` or `swayidle` with a lock command, or `hyprlock` |
 | Empty workspace | Hyprland, with a Lua config or with the classic `hyprland.conf`. Elsewhere, use a custom command that does the same in your compositor |
 
 On Arch, these packages give you all the tools: `wireplumber brightnessctl playerctl slurp grim wl-clipboard fuzzel hyprlock hypridle xdg-user-dirs`. You can take `rofi` or `wofi` instead of `fuzzel`.
@@ -132,7 +132,7 @@ sudo apt install build-essential pkg-config libxkbcommon-dev git curl
 sudo dnf install make gcc pkgconf-pkg-config libxkbcommon-devel git
 ```
 
-On Ubuntu and Fedora, then install Rust with the command on [rustup.rs](https://rustup.rs).
+On Ubuntu and Fedora, install Rust with the command on [rustup.rs](https://rustup.rs). Then open a new terminal, or run `. "$HOME/.cargo/env"`.
 
 When it runs, Rimkey also needs the libraries of Wayland and xkbcommon: `wayland libxkbcommon` on Arch, `libwayland-client0 libxkbcommon0` on Ubuntu, and `libwayland-client libxkbcommon` on Fedora.
 
@@ -140,7 +140,6 @@ Clone this repository with `git`. Then run this in its folder:
 
 ```sh
 make && make install
-systemctl --user enable --now rimkey.service
 ```
 
 `make` builds Rimkey. `make install` puts everything under `~/.local` and does not need `sudo`. A release archive, once there is one, holds the built program, so there you run only `make install`. To type `rimkey` in a terminal, you need `~/.local/bin` in your `PATH`.
@@ -156,7 +155,19 @@ systemctl --user is-active graphical-session.target
 systemctl --user show-environment | grep WAYLAND
 ```
 
-The first command must print `active`, and the second a line with `WAYLAND_DISPLAY`. If not, skip the `systemctl --user enable` command and let your compositor start Rimkey. On Hyprland with a Lua config, add this to `~/.config/hypr/hyprland.lua`. It follows the default config of Hyprland 0.57 and has not been tested with Rimkey:
+If the first command prints `active`, and the second a line with `WAYLAND_DISPLAY`, start Rimkey now and at every login:
+
+```sh
+systemctl --user enable --now rimkey.service
+```
+
+If not, let your compositor start Rimkey instead. Only one Rimkey can run at a time. So if you already enabled the service, turn it off first:
+
+```sh
+systemctl --user disable --now rimkey.service
+```
+
+On Hyprland with a Lua config, add this to `~/.config/hypr/hyprland.lua`. It follows the default config of Hyprland 0.57 and has not been tested with Rimkey:
 
 ```lua
 hl.on("hyprland.start", function()
@@ -169,6 +180,8 @@ With the classic `hyprland.conf`, add this line:
 ```ini
 exec-once = ~/.local/bin/rimkey daemon
 ```
+
+On Sway, add `exec ~/.local/bin/rimkey daemon` to `~/.config/sway/config`.
 
 If you install with another `PREFIX`, such as `/opt`, or your `XDG_DATA_HOME` is not `~/.local/share`, systemd does not find the service, so let your compositor start Rimkey then too.
 
@@ -309,7 +322,7 @@ What counts, and what does not:
 - If nothing is close enough, the overlay says "No match" and nothing runs.
 - A shape that is turned off is still compared. If your drawing is closest to it, you get "No match". Remove the shape if it gets in the way.
 
-If Rimkey often misses a shape, record it again in your own hand: select the shape and press **Record again**. Then draw it a few times under **Test shapes**, which shows the name of the shape it finds and runs nothing. A stroke that looks like none of your shapes runs nothing either.
+If Rimkey often misses a shape, select it and press **Record again** to record it in your own hand.
 
 How close is close enough has so far been tuned on simulated strokes, not on drawings by real people.
 
@@ -399,7 +412,7 @@ Each `[[shapes]]` is one shape. If you write any, they replace the circle, the t
 | `name` | Any text that is not empty | Required |
 | `action` | See below | Required |
 | `enabled` | `true`, `false` | `true` |
-| `samples` | Exactly three drawings. Each is a list of up to 1000 `[x, y]` points in millimetres, from -1000 to 1000, with y growing downwards, and at least 5 mm long | Required |
+| `samples` | Exactly three drawings. Each is a list of up to 1000 `[x, y]` points in millimetres, from -1000 to 1000. y grows downwards. Each drawing is at least 5 mm long | Required |
 
 It is easier to record the samples in the settings window than to write them.
 
@@ -420,7 +433,7 @@ It is easier to record the samples in the settings window than to write them.
 
 On Linux a custom command runs with `sh -c`. On Windows it runs as `cmd.exe /D /S /C "<command>"`, without a console window. Put a command with backslashes in single quotes, as in `{ command = 'start C:\Windows' }`. If a command fails within its first five seconds, the overlay says so.
 
-While the screen is locked, or another user's session is on it, Rimkey still changes volume, brightness and the playback position, and still runs Mute, Play/Pause, Next track, Previous track and Lock screen. It refuses Mic mute, Screenshot, Launcher, Empty workspace and custom commands. If Rimkey cannot tell whether the screen is locked, it refuses them too.
+While the screen is locked, or another user's session is on it, Rimkey still changes volume, brightness and the playback position. It also still runs Mute, Play/Pause, Next track, Previous track and Lock screen. It refuses Mic mute, Screenshot, Launcher, Empty workspace and custom commands. If Rimkey cannot tell whether the screen is locked, it refuses them too.
 
 ## Commands
 
@@ -449,7 +462,9 @@ The log usually says what is wrong:
 journalctl --user -u rimkey.service -e
 ```
 
-**"Rimkey may not read the touchpad and keyboard" or "Rimkey may not use /dev/uinput".** Do [step 1 of the installation](#1-allow-rimkey-to-use-the-touchpad), restart the computer, and check that `id -nG` lists `input`.
+If your compositor starts Rimkey, this shows nothing. Run `rimkey daemon` in a terminal to see the log.
+
+**"Rimkey may not read the touchpad and keyboard" or "Rimkey may not use /dev/uinput".** Do [step 1 of the installation](#1-allow-rimkey-to-use-the-touchpad) and restart the computer. Then check that `id -nG` lists `input`.
 
 **"The kernel module uinput is not loaded".** Run the two commands that come with the message.
 
@@ -494,6 +509,8 @@ If Rimkey cannot start, it says why in a message box. Later problems appear in t
 
 **"The screen is locked".** Some actions are refused while the screen is locked. [Actions](#actions) says which.
 
+**"This screen has no brightness control".** Brightness works on built-in screens only. See [Limits](#limits).
+
 **"Another program is using the touchpad".** Something else has taken it. A Rimkey settings window that is recording a shape does that too.
 
 **A message that starts with "Config".** The configuration file has a mistake, and the message gives the line if it can. A running Rimkey keeps the old settings until you correct it. Rimkey does not start with a broken file. The settings window shows the full message and can replace the file with the defaults.
@@ -504,7 +521,7 @@ Rimkey is one program with two parts. `rimkey daemon` runs in the background, ha
 
 Rimkey has to notice when you hold the trigger key, and when you press any other key. So the background part receives every key press while it runs. This is what it does with them:
 
-- It reads key presses and releases from every keyboard. It does not take them away, so your programs get them as usual. There is one exception, on Windows with Menu as the trigger key: if you touched the touchpad while you held it, Rimkey keeps the release of the Menu key from other programs, so that no context menu opens.
+- It reads key presses and releases from every keyboard. It does not take them away, so your programs get them as usual. There is one exception, on Windows with Menu as the trigger key. If you touched the touchpad while you held Menu, Rimkey keeps its release from other programs. That way no context menu opens.
 - It remembers only which keys are held at this moment, and forgets each one when you release it.
 - It uses this for three questions: did the trigger key go down, did it come up, and is any other key pressed or held.
 - It never writes keys to a file or to the log, never shows them and never sends them anywhere. The keys that Rimkey presses itself are listed below.
@@ -521,7 +538,7 @@ It takes the touchpad from the pointer only while the trigger key is held, and g
 
 Rimkey presses one key itself, through `/dev/uinput`. The first time you touch the touchpad while you hold the trigger key, it taps Muhenkan, a key from Japanese keyboards. Without that, a program could take the press of Alt alone as a command to open its menu.
 
-It also writes into the touchpad device itself, so that your compositor does not lose track of your fingers. It writes no keys there.
+It also writes into the touchpad device itself, so that your compositor does not lose track of your fingers. It writes no keyboard keys there.
 
 - Before it takes the touchpad, it lifts a palm that rests on it. The palm counts as a new touch the next time the touchpad reports it.
 - When it gives the touchpad back, it first sets the touchpad back to the state your compositor last saw. The next report of the touchpad then tells the compositor where every finger is now, including fingers that landed or lifted in the meantime.
@@ -536,10 +553,10 @@ Windows does not let a program take the touchpad. Instead, while the trigger key
 Rimkey presses keys in these cases:
 
 - The first time you touch the touchpad while you hold the trigger key, it taps the key code 0xE8, which no keyboard has. It does what Muhenkan does on Linux.
-- For Start menu it presses Win, and for New desktop Ctrl+Win+D. Around that shortcut it lifts every Alt, Ctrl, Shift and Win key you hold, and presses it again afterwards, so that the held keys do not turn it into another shortcut. If it lifts any, it also taps 0xE8 before and after, so that no menu opens.
-- When you release a key and Windows still takes Alt, Ctrl, Shift or Win for held although no keyboard holds it, Rimkey sends the release of that key, so that it does not stay stuck.
+- For Start menu it presses Win, and for New desktop Ctrl+Win+D. Around that shortcut it lifts every Alt, Ctrl, Shift and Win key you hold, and presses it again afterwards. Otherwise the held keys would turn it into another shortcut. If it lifts any, it also taps 0xE8 before and after, so that no menu opens.
+- When you release Alt, Ctrl, Shift or Win, Rimkey checks that key. If Windows still takes it for held, although no keyboard holds it, Rimkey sends its release. When you release AltGr, it also checks left Ctrl.
 
-[GLOSSARY.md](GLOSSARY.md) explains the names used in the code. [docs/adr](docs/adr) records the main decisions: Rust and iced, the settings layout, the patched softbuffer and iced_tiny_skia, the dual licence and CI-built releases, evdev and the input group, and strict shape matching.
+[GLOSSARY.md](GLOSSARY.md) explains the names used in the code. [docs/adr](docs/adr) records the main decisions. They cover Rust and iced, the settings layout, and the patched softbuffer and iced_tiny_skia. They also cover the dual licence and CI-built releases, evdev and the input group, and strict shape matching.
 
 ## Build and test
 
@@ -564,7 +581,7 @@ cargo run --example overlay -- demo
 
 ### Build on Windows
 
-You need [Rust](https://rustup.rs), the Visual Studio Build Tools with the C++ workload, which the Rust installer offers, and [Inno Setup](https://jrsoftware.org/isinfo.php) 6.3 or newer for the installer.
+You need [Rust](https://rustup.rs), the C++ build tools of Visual Studio, which the Rust installer can install for you, and [Inno Setup](https://jrsoftware.org/isinfo.php) 6.3 or newer for the installer.
 
 Git is not part of Windows. Clone this repository with Git if you have it, or download it from GitHub as a ZIP file and unpack it. Then run this in its folder, in PowerShell:
 
