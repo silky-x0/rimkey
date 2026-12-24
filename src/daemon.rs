@@ -320,6 +320,7 @@ fn short_config_problem(problem: &str) -> String {
             "u8" | "u16" | "u32" | "u64" | "usize" => "a whole number of 0 or more",
             "a boolean" => "true or false",
             "a string" => "text in quotes",
+            "a sequence" => "a list in [ ]",
             other => other,
         };
         format!("expected {expected}")
@@ -402,6 +403,46 @@ mod tests {
             (
                 "[edges.top]\ncolor = 'red'",
                 "Config line 2: color \"red\" is not #rrggbb",
+            ),
+            (
+                "[edges.top]\nbehavior = 'buttons'",
+                r#"Config line 2: write { buttons = [{ label = "Mute", action = "mute" }] }"#,
+            ),
+            (
+                "[edges.top.behavior]\nbuttons = 5",
+                "Config line 2: expected a list in [ ]",
+            ),
+            (
+                "[edges.top.behavior]\nseek = 5",
+                "Config line 2: expected a table such as { seconds = 5 }",
+            ),
+            (
+                "[edges.top.behavior]\nvolume = 5",
+                "Config line 2: expected only the name in quotes",
+            ),
+            (
+                "[edges.top]\nbehavior = 5",
+                "Config line 2: expected a name in quotes or a table",
+            ),
+            (
+                "[edges.top.behavior]\nseek = {}\nvolume = {}",
+                "Config line 3: an edge has only one behavior, remove this one",
+            ),
+            (
+                "[edges.top.behavior]\nbuttons = [\n{ label = 'a', action = 'command' }]",
+                "Config line 3: write { command = \"kitty\" }, with your command",
+            ),
+            (
+                "[edges.top.behavior]\nbuttons = [\n{ label = 'a', action = { command = { command = 'b' } } }]",
+                "Config line 3: expected text in quotes, as in { command = \"kitty\" }",
+            ),
+            (
+                "[[shapes]]\n[shapes.action]\ncommand = 'b'\nmute = 1",
+                "Config line 4: only one action is possible, remove this one",
+            ),
+            (
+                "[edges.top]\nbehavior = {}",
+                "Config line 2: expected a name in quotes or in { }",
             ),
             (
                 "edges.left.size_mm = 200",

@@ -7,7 +7,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{Error, IgnoredAny, IntoDeserializer, MapAccess, Visitor};
+use serde::de::{DeserializeOwned, DeserializeSeed, Error, IntoDeserializer, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::geometry::{Layout, Pad, Point, Side};
@@ -73,8 +73,8 @@ pub struct Edge {
 pub enum Behavior {
     Volume,
     Brightness,
+    #[serde(deserialize_with = "seek_seconds")]
     Seek {
-        #[serde(default = "default_seek_seconds")]
         seconds: u16,
     },
     Buttons(Vec<Button>),
@@ -84,6 +84,7 @@ pub enum Behavior {
 #[serde(deny_unknown_fields, expecting = "a table")]
 pub struct Button {
     pub label: String,
+    #[serde(deserialize_with = "action")]
     pub action: Action,
 }
 
@@ -101,7 +102,7 @@ pub enum Action {
     LockScreen,
     #[serde(
         serialize_with = "String::serialize",
-        deserialize_with = "String::deserialize"
+        deserialize_with = "command_text"
     )]
     Command {
         command: String,
@@ -112,6 +113,7 @@ pub enum Action {
 #[serde(deny_unknown_fields, expecting = "a table")]
 pub struct Shape {
     pub name: String,
+    #[serde(deserialize_with = "action")]
     pub action: Action,
     #[serde(default = "enabled")]
     pub enabled: bool,
@@ -163,36 +165,96 @@ pub struct ConfigError {
     pub problem: String,
 }
 
-/// Also takes `"seek"` for `{ seek = {} }`.
-fn behavior<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Behavior>, D::Error> {
-    struct NameOrTable;
+/// A variant written as its name, or as a table with the name and a value.
+struct NameOrTable<T> {
+    /// What the name of a variant with a value means, or what is missing.
+    without_value: fn(&str) -> Option<Result<T, &'static str>>,
+    second: &'static str,
+}
 
-    impl<'de> Visitor<'de> for NameOrTable {
-        type Value = Behavior;
+impl<'de, T: DeserializeOwned> Visitor<'de> for NameOrTable<T> {
+    type Value = T;
 
-        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            f.write_str("a name or a table")
-        }
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a name in quotes or a table")
+    }
 
-        fn visit_str<E: Error>(self, name: &str) -> Result<Behavior, E> {
-            match name {
-                "seek" => Ok(Behavior::Seek {
-                    seconds: default_seek_seconds(),
-                }),
-                _ => Behavior::deserialize(name.into_deserializer()),
-            }
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut table: A) -> Result<Behavior, A::Error> {
-            let behavior = Behavior::deserialize(MapAccessDeserializer::new(&mut table))?;
-            match table.next_key::<IgnoredAny>()? {
-                Some(_) => Err(A::Error::custom("an edge has only one behavior")),
-                None => Ok(behavior),
-            }
+    fn visit_str<E: Error>(self, name: &str) -> Result<T, E> {
+        match (self.without_value)(name) {
+            Some(result) => result.map_err(E::custom),
+            None => T::deserialize(name.into_deserializer()),
         }
     }
 
-    from.deserialize_any(NameOrTable).map(Some)
+    fn visit_map<A: MapAccess<'de>>(self, mut table: A) -> Result<T, A::Error> {
+        let value = T::deserialize(MapAccessDeserializer::new(&mut table))?;
+        table.next_key_seed(Refuse(self.second))?;
+        Ok(value)
+    }
+}
+
+/// An error that points at whatever comes next.
+struct Refuse(&'static str);
+
+impl<'de> DeserializeSeed<'de> for Refuse {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, _: D) -> Result<(), D::Error> {
+        Err(D::Error::custom(self.0))
+    }
+}
+
+fn behavior<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Behavior>, D::Error> {
+    from.deserialize_any(NameOrTable {
+        without_value: |name| match name {
+            "seek" => Some(Ok(Behavior::Seek {
+                seconds: default_seek_seconds(),
+            })),
+            "buttons" => Some(Err(
+                r#"write { buttons = [{ label = "Mute", action = "mute" }] }"#,
+            )),
+            _ => None,
+        },
+        second: "an edge has only one behavior, remove this one",
+    })
+    .map(Some)
+}
+
+fn action<'de, D: Deserializer<'de>>(from: D) -> Result<Action, D::Error> {
+    from.deserialize_any(NameOrTable {
+        without_value: |name| {
+            (name == "command").then_some(Err(r#"write { command = "kitty" }, with your command"#))
+        },
+        second: "only one action is possible, remove this one",
+    })
+}
+
+fn seek_seconds<'de, D: Deserializer<'de>>(from: D) -> Result<u16, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, expecting = "a table such as { seconds = 5 }")]
+    struct Seek {
+        #[serde(default = "default_seek_seconds")]
+        seconds: u16,
+    }
+    Seek::deserialize(from).map(|seek| seek.seconds)
+}
+
+fn command_text<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Error> {
+    struct Text;
+
+    impl Visitor<'_> for Text {
+        type Value = String;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str(r#"text in quotes, as in { command = "kitty" }"#)
+        }
+
+        fn visit_str<E: Error>(self, text: &str) -> Result<String, E> {
+            Ok(text.into())
+        }
+    }
+
+    from.deserialize_str(Text)
 }
 
 fn default_seek_seconds() -> u16 {
@@ -355,9 +417,14 @@ impl Config {
     pub fn load(path: &Path, pad: Pad) -> Result<Self, ConfigError> {
         let read = || {
             let partial: PartialConfig = match fs::read_to_string(path) {
-                Ok(text) => {
-                    toml::from_str(&text).map_err(|e| e.to_string().trim_end().to_owned())?
-                }
+                Ok(text) => toml::from_str(&text).map_err(|e| {
+                    let problem = e.to_string();
+                    // The parser's words for a value where a name stands alone, and for `{}`.
+                    let plain = problem
+                        .replace("expected unit", "expected only the name in quotes")
+                        .replace("expected enum", "expected a name in quotes or in { }");
+                    plain.trim_end().to_owned()
+                })?,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => PartialConfig::default(),
                 Err(e) => return Err(e.to_string()),
             };
@@ -756,13 +823,6 @@ mod tests {
             ("[edges.top]\nbehavior = { seek = { secs = 1 } }", "secs"),
             ("[edges.top]\n\nbehavior = \"scroll\"", "line 3"),
             ("[edges.top.behavior.seek]\nseconds = -1", "line 2"),
-            ("[edges.top]\nbehavior = \"buttons\"", "buttons"),
-            ("[edges.top]\nbehavior = 5", "expected a name or a table"),
-            ("[edges.top]\nbehavior = {}", "line 2"),
-            (
-                "[edges.top.behavior]\nseek = {}\nbuttons = []",
-                "only one behavior",
-            ),
             (
                 "[edges.top]\nbehavior = { buttons = [{ label = \"a\", action = \"mute\", icon = 1 }] }",
                 "unknown field `icon`",
