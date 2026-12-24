@@ -146,6 +146,10 @@ impl Devices {
         }
     }
 
+    pub fn is_grabbed(&self) -> bool {
+        self.touchpad.as_ref().is_some_and(Touchpad::is_grabbed)
+    }
+
     pub fn press_mask_key(&mut self) -> io::Result<()> {
         let Some(mask) = &mut self.mask else {
             return Ok(());

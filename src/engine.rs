@@ -178,10 +178,10 @@ impl Engine {
         out
     }
 
-    /// The last `Grab` or `Release` did not happen, because the touchpad is in use after all. The
+    /// Whether the touchpad really is taken, after a `Grab` or `Release`. If that did not happen, the
     /// next input asks again.
-    pub fn grab_refused(&mut self) {
-        self.grabbed = !self.grabbed;
+    pub fn set_grabbed(&mut self, grabbed: bool) {
+        self.grabbed = grabbed;
     }
 
     /// When to send the next `Tick`.
@@ -518,13 +518,13 @@ mod tests {
     fn a_refused_grab_is_asked_again_and_its_touch_does_nothing() {
         let mut rig = Rig::new();
         assert_eq!(rig.trigger(), [Grab]);
-        rig.engine.grab_refused();
+        rig.engine.set_grabbed(false);
         assert_eq!(rig.engine.deadline(), None);
         assert_eq!(rig.at_ms(200).down(1, PLAY), []);
         assert_eq!(rig.up(1, PLAY), [Grab]);
         assert_eq!(rig.send(Input::Tick), [ShowOverlay]);
         assert_eq!(rig.send(Input::TriggerUp), [HideOverlay, Release]);
-        rig.engine.grab_refused();
+        rig.engine.set_grabbed(true);
         assert_eq!(rig.send(Input::Tick), [Release]);
     }
 

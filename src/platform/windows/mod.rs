@@ -64,6 +64,7 @@ pub struct Devices {
     next: Option<Event>,
     pad: Option<Pad>,
     trigger_key: Option<TriggerKey>,
+    grabbed: bool,
     mask: bool,
 }
 
@@ -111,6 +112,7 @@ impl Devices {
             next: None,
             pad: None,
             trigger_key: None,
+            grabbed: false,
             mask,
         };
         let inputs = devices
@@ -136,13 +138,21 @@ impl Devices {
 
     /// `false` if the touchpad is in use, so nothing changed.
     pub fn set_grab(&mut self, wanted: bool) -> io::Result<bool> {
-        if self.pad.is_none() {
-            return Ok(!wanted);
+        if wanted && self.pad.is_none() {
+            return Ok(false);
         }
         if wanted && exists(RECORDING) {
             return Err(io::Error::from_raw_os_error(ERROR_BUSY.0 as i32));
         }
-        self.reader.set_grab(wanted)
+        let changed = self.reader.set_grab(wanted)?;
+        if changed {
+            self.grabbed = wanted;
+        }
+        Ok(changed)
+    }
+
+    pub fn is_grabbed(&self) -> bool {
+        self.grabbed
     }
 
     pub fn press_mask_key(&mut self) -> io::Result<()> {

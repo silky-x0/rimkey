@@ -206,17 +206,18 @@ impl Daemon {
     }
 
     fn set_grab(&mut self, wanted: bool) {
-        match self.devices.set_grab(wanted) {
+        let result = self.devices.set_grab(wanted);
+        self.engine.set_grabbed(self.devices.is_grabbed());
+        match result {
             Ok(true) => {
                 self.just_grabbed = wanted;
                 if !wanted && let Some(job) = self.screenshot.take() {
                     self.send_job(job);
                 }
             }
-            Ok(false) => self.engine.grab_refused(),
+            Ok(false) => {}
             Err(error) => {
                 eprintln!("cannot take or release the touchpad: {error}");
-                self.engine.grab_refused();
                 if wanted {
                     self.fail("Another program is using the touchpad".into());
                     // Trying again for as long as the Trigger Key is held would repeat the message.
