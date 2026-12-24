@@ -550,6 +550,49 @@ fn the_touchpad_is_free_after_every_kind_of_exit() {
     }
 }
 
+/// The kernel names a slot only when it changes, so another program must not lose track of it.
+#[test]
+fn a_signal_in_zone_mode_leaves_the_touchpad_as_it_was() {
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let Some(mut rig) = Rig::start() else { return };
+        let mut other = retry(|| RawDevice::open(rig.folder.join("pad"))).unwrap();
+        rig.enter();
+        rig.frame(&[(Abs::ABS_MT_SLOT, 1)]);
+        rig.down(CANVAS);
+        rig.up();
+        rig.signal(signal);
+        assert!(rig.daemon.wait().unwrap().success());
+        rig.frame(&[(Abs::ABS_MT_SLOT, 1)]);
+        rig.down(PLAY_PAUSE);
+        let events: Vec<_> = other.fetch_events().unwrap().collect();
+        let first = events
+            .iter()
+            .find(|event| event.event_type() == EventType::ABSOLUTE)
+            .unwrap();
+        assert_eq!((first.code(), first.value()), (Abs::ABS_MT_SLOT.0, 1));
+    }
+}
+
+#[test]
+fn only_the_touchpad_is_opened_for_writing() {
+    let Some(rig) = Rig::start() else { return };
+    let process = PathBuf::from(format!("/proc/{}", rig.daemon.id()));
+    let writable = |link: &str| {
+        let node = fs::canonicalize(rig.folder.join(link)).unwrap();
+        let open: Vec<_> = fs::read_dir(process.join("fd"))
+            .unwrap()
+            .map(|fd| fd.unwrap())
+            .filter(|fd| fs::read_link(fd.path()).is_ok_and(|to| to == node))
+            .map(|fd| fs::read_to_string(process.join("fdinfo").join(fd.file_name())).unwrap())
+            .collect();
+        assert_eq!(open.len(), 1, "{link}");
+        let flags = open[0].lines().find_map(|line| line.strip_prefix("flags:"));
+        !flags.unwrap().trim().ends_with('0')
+    };
+    assert!(writable("pad"));
+    assert!(!writable("keyboard"));
+}
+
 #[test]
 fn survives_unplugging() {
     let Some(mut rig) = Rig::start() else { return };

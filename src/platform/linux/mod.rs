@@ -3,12 +3,13 @@ mod instance;
 mod keys;
 mod touchpad;
 
-use std::fs::File;
-use std::io::{self, PipeWriter, Read};
+use std::fs::{File, OpenOptions};
+use std::io::{self, PipeReader, PipeWriter, Read};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -28,6 +29,8 @@ use keys::Keys;
 use touchpad::Touchpad;
 
 const INPUT_FOLDER: &str = "/dev/input";
+/// Readable once a signal asks Rimkey to end.
+static STOP: OnceLock<(PipeReader, PipeWriter)> = OnceLock::new();
 /// Codes below this are keys, not buttons.
 const BUTTONS_START: u16 = 0x100;
 /// Does nothing outside Japanese input methods. A key without a symbol does not work: GTK hides it
@@ -188,8 +191,15 @@ impl Devices {
         ];
         fds.extend(self.keyboards.iter().map(|k| k.device.as_raw_fd()));
         fds.extend(self.touchpad.iter().map(|t| t.device.as_raw_fd()));
+        let stop = STOP.get().map(|(stop, _)| stop.as_raw_fd());
+        fds.extend(stop);
         let ready = poll(&fds, deadline)?;
         let is_ready = |fd: RawFd| ready.contains(&fd);
+        if stop.is_some_and(is_ready) {
+            self.touchpad = None;
+            // SAFETY: nothing else needs to be cleaned up, and other threads keep running until then.
+            unsafe { libc::_exit(0) };
+        }
 
         let mut timed = Vec::new();
         let lost = |inputs: Vec<Input>| {
@@ -412,19 +422,25 @@ pub fn pad() -> Result<Pad, String> {
     find_touchpad(None).map(|(_, touchpad)| touchpad.pad())
 }
 
-/// Ends the process at once on SIGTERM and SIGINT. The kernel then releases the touchpad.
+/// Lets `Devices::wait` end the process on SIGTERM and SIGINT, after it has released the touchpad.
+/// A second signal ends it at once.
 pub fn exit_on_signals() {
-    extern "C" fn exit(_: libc::c_int) {
-        // SAFETY: `_exit` is allowed in a signal handler.
-        unsafe { libc::_exit(0) }
+    extern "C" fn stop(_: libc::c_int) {
+        if let Some((_, stop)) = STOP.get() {
+            // SAFETY: `write` is allowed in a signal handler, and the byte outlives the call.
+            unsafe { libc::write(stop.as_raw_fd(), [0u8].as_ptr().cast(), 1) };
+        }
     }
-    for signal in [libc::SIGTERM, libc::SIGINT] {
-        // SAFETY: the handler only calls `_exit`.
-        unsafe {
-            libc::signal(
-                signal,
-                exit as extern "C" fn(libc::c_int) as libc::sighandler_t,
-            );
+    if let Ok(pipe) = io::pipe() {
+        let _ = STOP.set(pipe);
+    }
+    // SAFETY: all zeros is valid for `sigaction`, and the handler only calls `write`.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = stop as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART | libc::SA_RESETHAND;
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            libc::sigaction(signal, &action, std::ptr::null_mut());
         }
     }
 }
@@ -434,7 +450,10 @@ fn find_touchpad(only: Option<&Path>) -> Result<(PathBuf, Touchpad), String> {
         .into_iter()
         .find_map(|path| {
             let touchpad = open(&path).and_then(Touchpad::new).ok()??;
-            Some((path, touchpad))
+            // Only the touchpad is ever written to, see `Touchpad::release`.
+            let writable = open_with(&path, File::options().read(true).write(true));
+            let writable = writable.and_then(Touchpad::new).ok().flatten();
+            Some((path, writable.unwrap_or(touchpad)))
         })
         .ok_or_else(|| why_missing("touchpad", only))
 }
@@ -476,20 +495,12 @@ fn nodes(only: Option<&Path>) -> Vec<PathBuf> {
 }
 
 fn open(path: &Path) -> io::Result<RawDevice> {
-    let file = |write| {
-        File::options()
-            .read(true)
-            .write(write)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(path)
-    };
-    retry(|| {
-        let file = match file(true) {
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => file(false),
-            result => result,
-        }?;
-        RawDevice::from_fd(file.into())
-    })
+    open_with(path, File::options().read(true))
+}
+
+fn open_with(path: &Path, options: &mut OpenOptions) -> io::Result<RawDevice> {
+    options.custom_flags(libc::O_NONBLOCK);
+    retry(|| RawDevice::from_fd(options.open(path)?.into()))
 }
 
 /// The kernel may interrupt any request to an input device, even without a signal handler.
@@ -742,7 +753,7 @@ mod tests {
     }
 
     fn touchpad(path: &Path) -> Touchpad {
-        let mut touchpad = Touchpad::new(open(path).unwrap()).unwrap().unwrap();
+        let (_, mut touchpad) = find_touchpad(Some(path)).unwrap();
         touchpad.resync().unwrap();
         touchpad
     }
@@ -861,13 +872,7 @@ mod tests {
         let Some((mut pad, path)) = plug_pad() else {
             return;
         };
-        let file = File::options()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&path)
-            .unwrap();
-        let device = retry(|| RawDevice::from_fd(file.try_clone()?.into())).unwrap();
-        let mut touchpad = Touchpad::new(device).unwrap().unwrap();
+        let mut touchpad = Touchpad::new(open(&path).unwrap()).unwrap().unwrap();
         touchpad.resync().unwrap();
         assert!(touchpad.set_grab(true).unwrap());
         tap(&mut pad, 1, 5);
