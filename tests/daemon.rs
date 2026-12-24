@@ -565,11 +565,15 @@ fn a_signal_in_zone_mode_leaves_the_touchpad_as_it_was() {
         rig.frame(&[(Abs::ABS_MT_SLOT, 1)]);
         rig.down(PLAY_PAUSE);
         let events: Vec<_> = other.fetch_events().unwrap().collect();
-        let first = events
-            .iter()
-            .find(|event| event.event_type() == EventType::ABSOLUTE)
-            .unwrap();
-        assert_eq!((first.code(), first.value()), (Abs::ABS_MT_SLOT.0, 1));
+        let of = |axis: Abs| {
+            let events = events.iter().enumerate();
+            events.filter(move |(_, event)| {
+                event.event_type() == EventType::ABSOLUTE && event.code() == axis.0
+            })
+        };
+        let (landed, _) = of(Abs::ABS_MT_TRACKING_ID).next().unwrap();
+        let slot = of(Abs::ABS_MT_SLOT).take_while(|(at, _)| *at < landed);
+        assert_eq!(slot.last().map(|(_, event)| event.value()), Some(1));
     }
 }
 
