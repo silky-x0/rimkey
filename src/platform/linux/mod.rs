@@ -17,7 +17,7 @@ use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, EventType, InputEvent, KeyCode, SynchronizationCode};
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
-pub use actions::Actions;
+pub use actions::Worker;
 pub use instance::{daemon_running, lock_instance};
 
 use super::RecordEvent;
@@ -262,18 +262,10 @@ impl Devices {
 
     fn watch_config_folders(&self) {
         for path in link_chain(&self.config_path) {
-            loop {
-                let nearest = || path.ancestors().skip(1).find(|folder| folder.is_dir());
-                let Some(folder) = nearest() else { break };
+            // From the top, so the parent reports a folder that is still missing.
+            let folders: Vec<_> = path.ancestors().skip(1).collect();
+            for folder in folders.into_iter().rev() {
                 self.config.add(folder);
-                if path.parent() == Some(folder) {
-                    // It may be replaced as a whole.
-                    folder.parent().inspect(|above| self.config.add(above));
-                }
-                // One that was missing may have been created before its parent was watched.
-                if nearest() == Some(folder) {
-                    break;
-                }
             }
         }
     }
@@ -484,11 +476,18 @@ fn nodes(only: Option<&Path>) -> Vec<PathBuf> {
 }
 
 fn open(path: &Path) -> io::Result<RawDevice> {
-    retry(|| {
-        let file = File::options()
+    let file = |write| {
+        File::options()
             .read(true)
+            .write(write)
             .custom_flags(libc::O_NONBLOCK)
-            .open(path)?;
+            .open(path)
+    };
+    retry(|| {
+        let file = match file(true) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => file(false),
+            result => result,
+        }?;
         RawDevice::from_fd(file.into())
     })
 }
@@ -695,6 +694,78 @@ mod tests {
             touchpad.read().unwrap();
             assert!(touchpad.set_grab(false).unwrap());
         }
+    }
+
+    fn tap(pad: &mut VirtualDevice, slot: i32, id: i32) {
+        let event = |axis: Abs, value| InputEvent::new(EventType::ABSOLUTE.0, axis.0, value);
+        for id in [id, -1] {
+            pad.emit(&[
+                event(Abs::ABS_MT_SLOT, slot),
+                event(Abs::ABS_MT_TRACKING_ID, id),
+            ])
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn the_compositor_finds_its_slot_again_after_a_grab() {
+        let Some((mut pad, path)) = plug_pad() else {
+            return;
+        };
+        let mut compositor = open(&path).unwrap();
+        let mut slot = 0;
+        let mut landed = || {
+            let mut landed = Vec::new();
+            for event in read_events(&mut compositor).unwrap().unwrap() {
+                match (event.event_type(), Abs(event.code())) {
+                    (EventType::ABSOLUTE, Abs::ABS_MT_SLOT) => slot = event.value(),
+                    (EventType::ABSOLUTE, Abs::ABS_MT_TRACKING_ID) if event.value() >= 0 => {
+                        landed.push((slot, event.value()));
+                    }
+                    _ => {}
+                }
+            }
+            landed
+        };
+        let new = || Touchpad::new(open(&path).unwrap()).unwrap().unwrap();
+        let mut touchpad = new();
+        touchpad.resync().unwrap();
+        for (id, dropped) in [(10, false), (20, true)] {
+            tap(&mut pad, 0, id);
+            touchpad.read().unwrap();
+            assert_eq!(landed(), [(0, id)]);
+            assert!(touchpad.set_grab(true).unwrap());
+            tap(&mut pad, 1, id + 1);
+            touchpad.read().unwrap();
+            if dropped {
+                touchpad = new();
+            } else {
+                assert!(touchpad.set_grab(false).unwrap());
+                assert_eq!(touchpad.read().unwrap(), []);
+            }
+            tap(&mut pad, 1, id + 2);
+            assert_eq!(landed(), [(1, id + 2)]);
+        }
+    }
+
+    #[test]
+    fn a_touchpad_without_write_access_can_be_taken_and_released() {
+        let Some((mut pad, path)) = plug_pad() else {
+            return;
+        };
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+        let device = retry(|| RawDevice::from_fd(file.try_clone()?.into())).unwrap();
+        let mut touchpad = Touchpad::new(device).unwrap().unwrap();
+        touchpad.resync().unwrap();
+        assert!(touchpad.set_grab(true).unwrap());
+        tap(&mut pad, 1, 5);
+        touchpad.read().unwrap();
+        assert!(touchpad.set_grab(false).unwrap());
+        assert!(is_free(&path));
     }
 
     #[test]

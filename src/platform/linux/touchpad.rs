@@ -3,7 +3,9 @@ use std::os::fd::AsRawFd;
 use std::time::{Instant, SystemTime};
 
 use evdev::raw_stream::RawDevice;
-use evdev::{AbsoluteAxisCode as Abs, EventType, KeyCode, PropType, SynchronizationCode};
+use evdev::{
+    AbsoluteAxisCode as Abs, EventType, InputEvent, KeyCode, PropType, SynchronizationCode,
+};
 
 use super::{Timed, poll, read_events, retry};
 use crate::engine::{Input, Phase};
@@ -20,6 +22,9 @@ pub struct Touchpad {
     contacts: Contacts,
     held_buttons: Vec<u16>,
     reported_held: bool,
+    /// The kernel names a slot only when it changes, so the compositor must find its last one again
+    /// after a grab.
+    slot_at_grab: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -90,6 +95,7 @@ impl Touchpad {
             contacts,
             held_buttons: Vec::new(),
             reported_held: false,
+            slot_at_grab: None,
         }))
     }
 
@@ -138,7 +144,7 @@ impl Touchpad {
 
     /// Reads the fingers and buttons that are down now. A finger that lifted unseen is cancelled.
     pub fn resync(&mut self) -> io::Result<Vec<Input>> {
-        let slot = retry(|| self.device.get_abs_state())?[usize::from(Abs::ABS_MT_SLOT.0)].value;
+        let slot = self.kernel_slot()?;
         for axis in [
             Abs::ABS_MT_TRACKING_ID,
             Abs::ABS_MT_POSITION_X,
@@ -173,16 +179,64 @@ impl Touchpad {
             return Ok(false);
         }
         if !wanted {
+            if !self.restore_slot()? {
+                return Ok(false);
+            }
             retry(|| self.device.ungrab())?;
+            self.slot_at_grab = None;
             return Ok(true);
         }
-        retry(|| self.device.grab())?;
-        // Whatever happened since the last read also went to the compositor.
-        let nothing_unread = poll(&[self.device.as_raw_fd()], Some(Instant::now()))?.is_empty();
-        if !nothing_unread {
-            retry(|| self.device.ungrab())?;
+        // Whatever happened since the last read also went to the compositor, but what happens
+        // between a grab and its undoing does not.
+        if self.has_unread()? {
+            return Ok(false);
         }
-        Ok(nothing_unread)
+        retry(|| self.device.grab())?;
+        // An event that the kernel was delivering during the grab still went to the compositor.
+        // This request waits until it can be read here too.
+        retry(|| self.device.get_led_state())?;
+        if self.has_unread()? {
+            retry(|| self.device.ungrab())?;
+            return Ok(false);
+        }
+        self.slot_at_grab = Some(self.contacts.slot);
+        Ok(true)
+    }
+
+    fn has_unread(&self) -> io::Result<bool> {
+        Ok(!poll(&[self.device.as_raw_fd()], Some(Instant::now()))?.is_empty())
+    }
+
+    /// `false` if a finger landed meanwhile. Without write access the slot stays as it is.
+    fn restore_slot(&mut self) -> io::Result<bool> {
+        let Some(wanted) = self.slot_at_grab else {
+            return Ok(true);
+        };
+        if self.kernel_slot()? as usize == wanted {
+            return Ok(true);
+        }
+        // The kernel passes the slot on only together with a value that changes in it.
+        let x = self.read_slots(Abs::ABS_MT_POSITION_X)?[wanted];
+        let other_x = self.contacts.axes[0].far_from(x);
+        let absolute = |axis: Abs, value| InputEvent::new(EventType::ABSOLUTE.0, axis.0, value);
+        let events = [
+            absolute(Abs::ABS_MT_SLOT, wanted as i32),
+            absolute(Abs::ABS_MT_POSITION_X, other_x),
+            InputEvent::new(
+                EventType::SYNCHRONIZATION.0,
+                SynchronizationCode::SYN_REPORT.0,
+                0,
+            ),
+        ];
+        match retry(|| self.device.send_events(&events)) {
+            Ok(()) => Ok(self.kernel_slot()? as usize == wanted),
+            Err(error) if error.raw_os_error() == Some(libc::EBADF) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn kernel_slot(&self) -> io::Result<i32> {
+        Ok(retry(|| self.device.get_abs_state())?[usize::from(Abs::ABS_MT_SLOT.0)].value)
     }
 
     fn read_slots(&self, axis: Abs) -> io::Result<Vec<i32>> {
@@ -208,6 +262,12 @@ impl Touchpad {
     }
 }
 
+impl Drop for Touchpad {
+    fn drop(&mut self) {
+        let _ = self.restore_slot();
+    }
+}
+
 impl Axis {
     fn new(min: i32, max: i32, units_per_mm: i32, fallback_mm: f32) -> Self {
         let (min, max) = (min as f32, max as f32);
@@ -224,6 +284,17 @@ impl Axis {
 
     fn mm(&self, value: f32) -> f32 {
         (value - self.min) / self.units_per_mm
+    }
+
+    /// Half the axis away from `value`, so the kernel cannot take it for noise.
+    fn far_from(&self, value: i32) -> i32 {
+        let half = (self.max - self.min) / 2.0;
+        let value = value as f32;
+        (if value < self.min + half {
+            value + half
+        } else {
+            value - half
+        }) as i32
     }
 }
 

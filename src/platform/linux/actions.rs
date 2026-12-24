@@ -1,22 +1,19 @@
-use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{Receiver, SendError, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
-
-use iced::futures::channel::mpsc::UnboundedSender;
 
 use super::poll;
 use crate::config::Action;
 use crate::daemon::CloseOnPanic;
 use crate::engine::Level;
-use crate::overlay::{Event, Status};
+use crate::overlay::Status;
 use crate::platform::Job;
+use crate::platform::jobs::{ANSWER_TIME, Done, Events, NO_ANSWER, check_session, report};
 
 const SPEAKERS: &str = "@DEFAULT_AUDIO_SINK@";
 const MICROPHONE: &str = "@DEFAULT_AUDIO_SOURCE@";
@@ -27,146 +24,50 @@ const LAUNCHERS: [&[&str]; 3] = [
 ];
 /// A command that fails later than this did start, so its exit status says little.
 const START_TIME: Duration = Duration::from_secs(5);
-/// How long a tool that only asks something of another program may take.
-const ANSWER_TIME: Duration = Duration::from_secs(2);
+/// Lockers that do not tell logind that the screen is locked.
+const LOCKERS: [&str; 5] = ["hyprlock", "swaylock", "waylock", "gtklock", "i3lock"];
 
-type Events = UnboundedSender<Event>;
-
-/// Runs jobs on one thread per tool, so that a stuck tool holds up no other.
-pub struct Actions {
-    volume: Sender<Job>,
-    brightness: Sender<Job>,
-    media: Sender<Job>,
-    others: Sender<Job>,
+/// What one thread keeps between its jobs.
+#[derive(Default)]
+pub struct Worker {
+    brightness_carry: i64,
 }
 
-impl Actions {
-    pub fn start(events: &Events) -> Self {
-        let worker = || {
-            let (sender, jobs) = channel();
-            let events = events.clone();
-            thread::spawn(move || {
-                let _close = CloseOnPanic(events.clone());
-                work(&jobs, &events);
-            });
-            sender
-        };
-        Self {
-            volume: worker(),
-            brightness: worker(),
-            media: worker(),
-            others: worker(),
-        }
-    }
-
-    /// Fails if the thread for this job has died.
-    pub fn run(&self, job: Job) -> Result<(), SendError<Job>> {
-        let worker = match &job {
-            Job::Adjust { level, .. } => match level {
-                Level::Volume => &self.volume,
-                Level::Brightness => &self.brightness,
-            },
-            Job::Seek { .. } => &self.media,
-            Job::Run { action, .. } => match action {
-                Action::Mute | Action::MicMute => &self.volume,
-                Action::PlayPause | Action::NextTrack | Action::PreviousTrack => &self.media,
-                _ => &self.others,
-            },
-        };
-        worker.send(job)
-    }
-}
-
-fn work(jobs: &Receiver<Job>, events: &Events) {
-    let mut queue = VecDeque::new();
-    let mut brightness_carry = 0;
-    while let Ok(job) = jobs.recv() {
-        enqueue(&mut queue, job);
-        loop {
-            jobs.try_iter().for_each(|job| enqueue(&mut queue, job));
-            let Some(job) = queue.pop_front() else {
-                break;
-            };
-            let started = Instant::now();
-            report(events, perform(job, events, &mut brightness_carry));
-            if started.elapsed() >= ANSWER_TIME {
-                // What waited behind a stuck tool would come as a surprise now.
-                queue.clear();
-                jobs.try_iter().for_each(drop);
-            }
-        }
-    }
-}
-
-/// Merges steps that wait behind a slow command, so the level keeps up with the finger.
-fn enqueue(queue: &mut VecDeque<Job>, job: Job) {
-    match (queue.back_mut(), &job) {
-        (
-            Some(Job::Adjust { level, percent }),
+impl Worker {
+    pub fn perform(&mut self, job: Job, events: &Events) -> Done {
+        let status = match job {
             Job::Adjust {
-                level: same,
-                percent: more,
-            },
-        ) if level == same => *percent += more,
-        (Some(Job::Seek { seconds }), Job::Seek { seconds: more }) => *seconds += more,
-        _ => queue.push_back(job),
+                level: Level::Volume,
+                percent,
+            } => {
+                // The limit would pull a louder volume down to it at once.
+                if percent > 0
+                    && let louder @ Status::Level { percent: 101.., .. } = volume()?
+                {
+                    return Ok(Some(louder));
+                }
+                let step = step(percent, "%");
+                let limit: &[&str] = if percent > 0 { &["-l", "1.0"] } else { &[] };
+                let args = [&["set-volume"], limit, &[SPEAKERS, &step]].concat();
+                run("wpctl", &args, no_sound_output)?;
+                volume()?
+            }
+            Job::Adjust {
+                level: Level::Brightness,
+                percent,
+            } => brightness(percent, &mut self.brightness_carry)?,
+            Job::Seek { seconds } => {
+                media(&["position", &step(seconds, "")])?;
+                Status::Seek { seconds }
+            }
+            Job::Run { name, action } => return act(name, action, events),
+        };
+        Ok(Some(status))
     }
 }
 
-fn report(events: &Events, result: Result<Option<Status>, String>) {
-    if let Some(status) = result.unwrap_or_else(|problem| Some(Status::Failed(problem))) {
-        let _ = events.unbounded_send(Event::Status(status));
-    }
-}
-
-fn perform(
-    job: Job,
-    events: &Events,
-    brightness_carry: &mut i64,
-) -> Result<Option<Status>, String> {
-    let status = match job {
-        Job::Adjust {
-            level: Level::Volume,
-            percent,
-        } => {
-            let step = step(percent, "%");
-            // The limit would also pull a louder volume down to it at once.
-            let limit: &[&str] = if percent > 0 { &["-l", "1.0"] } else { &[] };
-            let args = [&["set-volume"], limit, &[SPEAKERS, &step]].concat();
-            run("wpctl", &args, no_sound_output)?;
-            volume()?
-        }
-        Job::Adjust {
-            level: Level::Brightness,
-            percent,
-        } => brightness(percent, brightness_carry)?,
-        Job::Seek { seconds } => {
-            media(&["position", &step(seconds, "")])?;
-            Status::Seek { seconds }
-        }
-        Job::Run { name, action } => return act(name, action, events),
-    };
-    Ok(Some(status))
-}
-
-fn act(name: String, action: Action, events: &Events) -> Result<Option<Status>, String> {
-    let harmless_when_locked = matches!(
-        action,
-        Action::Mute
-            | Action::MicMute
-            | Action::PlayPause
-            | Action::NextTrack
-            | Action::PreviousTrack
-    );
-    if !harmless_when_locked {
-        match why_not_usable() {
-            Ok(None) => {}
-            Ok(Some(problem)) => return Err(problem.into()),
-            // Better to lock once too often.
-            Err(_) if action == Action::LockScreen => {}
-            Err(problem) => return Err(problem),
-        }
-    }
+fn act(name: String, action: Action, events: &Events) -> Done {
+    check_session(&action, why_not_usable)?;
     match action {
         Action::PlayPause => media(&["play-pause"])?,
         Action::NextTrack => media(&["next"])?,
@@ -186,12 +87,7 @@ fn act(name: String, action: Action, events: &Events) -> Result<Option<Status>, 
             };
             return Ok(Some(Status::Ran(state.into())));
         }
-        Action::EmptyWorkspace => {
-            let focus = r#"hl.dsp.focus({ workspace = "empty" })"#;
-            run("hyprctl", &["dispatch", focus], |_| {
-                "Cannot switch the workspace".into()
-            })?;
-        }
+        Action::EmptyWorkspace => empty_workspace()?,
         Action::LockScreen => lock_screen()?,
         Action::Launcher => open_launcher()?,
         Action::Command { command } => {
@@ -238,10 +134,56 @@ fn why_not_usable() -> Result<Option<&'static str>, String> {
     if !says("Active=yes") {
         return Ok(Some("Another session is on the screen"));
     }
-    let locked = !says("LockedHint=no")
-        || std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
-            && run("hyprctl", &["locked"], unknown)? != "false";
+    let compositor_locked = || match hyprland()? {
+        Some(instance) => {
+            run("hyprctl", &["-i", &instance, "locked"], unknown).map(|a| a != "false")
+        }
+        None => Ok(false),
+    };
+    let locked = !says("LockedHint=no") || compositor_locked()? || is_running(&LOCKERS)?;
     Ok(locked.then_some("The screen is locked"))
+}
+
+/// The running Hyprland, even if Rimkey was not started by it.
+fn hyprland() -> Result<Option<String>, String> {
+    let listed = match run("hyprctl", &["instances"], |_| "Cannot ask Hyprland".into()) {
+        Err(problem) if problem == not_installed("hyprctl") => return Ok(None),
+        listed => listed?,
+    };
+    let mut instances = listed
+        .lines()
+        .filter_map(|line| line.strip_prefix("instance ")?.strip_suffix(':'));
+    let own = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap_or_default();
+    Ok(instances
+        .clone()
+        .find(|instance| *instance == own)
+        .or_else(|| instances.next())
+        .map(Into::into))
+}
+
+/// Whether this user runs one of `programs`.
+fn is_running(programs: &[&str]) -> Result<bool, String> {
+    // SAFETY: the call has no requirements.
+    let user = unsafe { libc::getuid() }.to_string();
+    let running = run("ps", &["-U", &user, "-o", "comm="], |_| {
+        "Cannot list the running programs".into()
+    })?;
+    Ok(running.lines().any(|name| programs.contains(&name.trim())))
+}
+
+/// The dispatchers are called in one way with a Lua config and in another with the classic one.
+fn empty_workspace() -> Result<(), String> {
+    let instance = hyprland()?.ok_or("Empty workspace works only on Hyprland")?;
+    let problem = |_: &str| "Cannot switch the workspace".to_owned();
+    let dispatch = |call: &[&str]| {
+        let args = [&["-i", &instance, "dispatch"], call].concat();
+        let answer = run("hyprctl", &args, problem)?;
+        (answer == "ok")
+            .then_some(())
+            .ok_or_else(|| problem(&answer))
+    };
+    dispatch(&[r#"hl.dsp.focus({ workspace = "empty" })"#])
+        .or_else(|_| dispatch(&["workspace", "empty"]))
 }
 
 fn media(args: &[&str]) -> Result<(), String> {
@@ -338,7 +280,7 @@ fn step(amount: i32, unit: &str) -> String {
 /// `loginctl` only asks: without a daemon that listens, nothing would lock.
 fn lock_screen() -> Result<(), String> {
     let problem = |_: &str| "Cannot lock the screen".to_owned();
-    if run("pgrep", &["-x", "hypridle|swayidle"], problem).is_ok() {
+    if is_running(&["hypridle", "swayidle"]).unwrap_or(false) {
         return run("loginctl", &["lock-session"], problem).map(drop);
     }
     launch(Command::new("hyprlock"), |_, _| {}).map_err(|error| cannot_start("hyprlock", &error))
@@ -442,7 +384,7 @@ fn finish(
     let problems = child.stderr.take().map(read_ready).unwrap_or_default();
     eprintln!("{program} failed: {}", (problems.clone() + &printed).trim());
     Err(match ended {
-        Ok(false) => format!("{program} does not answer"),
+        Ok(false) => format!("{program} {NO_ANSWER}"),
         _ => explain(&(problems + &printed)),
     })
 }
@@ -512,6 +454,8 @@ mod tests {
     use iced::futures::{StreamExt, executor::block_on};
 
     use super::*;
+    use crate::overlay::Event;
+    use crate::platform::Actions;
 
     fn volume(percent: i32) -> Job {
         Job::Adjust {
@@ -525,45 +469,6 @@ mod tests {
             level: Level::Brightness,
             percent,
         }
-    }
-
-    fn play() -> Job {
-        Job::Run {
-            name: "Play".into(),
-            action: Action::PlayPause,
-        }
-    }
-
-    #[test]
-    fn waiting_steps_merge_but_never_past_another_job() {
-        let seek = |seconds| Job::Seek { seconds };
-        let mut queue = VecDeque::new();
-        for job in [
-            volume(1),
-            volume(2),
-            volume(-1),
-            brightness(4),
-            volume(5),
-            play(),
-            play(),
-            volume(1),
-            seek(5),
-            seek(-10),
-        ] {
-            enqueue(&mut queue, job);
-        }
-        assert_eq!(
-            queue,
-            [
-                volume(2),
-                brightness(4),
-                volume(5),
-                play(),
-                play(),
-                volume(1),
-                seek(-5)
-            ]
-        );
     }
 
     #[test]
@@ -643,9 +548,13 @@ mod tests {
         None
     }
 
-    const UNLOCKED: [(&str, &str); 2] = [
+    const UNLOCKED: [(&str, &str); 3] = [
         ("loginctl", "echo Active=yes; echo LockedHint=no"),
-        ("hyprctl", "[ $1 = locked ] && echo false"),
+        (
+            "hyprctl",
+            "[ $1 = instances ] && echo instance test: || { [ $3 = locked ] && echo false; }",
+        ),
+        ("ps", ""),
     ];
 
     struct Rig {
@@ -719,11 +628,13 @@ mod tests {
         let mut rig = Rig::new();
         let start = Instant::now();
         (0..5).for_each(|_| rig.run("Play", Action::PlayPause));
+        rig.send(Job::Seek { seconds: 5 });
         rig.run("Slow", command("/bin/sleep 3; echo done > slow"));
         assert_eq!(rig.status(), Status::Ran("Slow".into()));
         rig.send(volume(1));
         assert!(matches!(rig.status(), Status::Level { percent: 40, .. }));
-        assert_eq!(rig.status(), failed("playerctl does not answer"));
+        let problem = "playerctl does not answer, dropped Play, seek";
+        assert_eq!(rig.status(), failed(problem));
         assert!(start.elapsed() < ANSWER_TIME + Duration::from_secs(5));
         assert_eq!(rig.rest(), [], "the other taps must not come late");
 
@@ -738,20 +649,175 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_job_drops_nothing_and_a_stuck_one_never_a_lock() {
+        let slow = "/bin/sleep 0.8;";
+        let loginctl =
+            format!("[ -e stuck ] && /bin/sleep 60; {slow} echo Active=yes; echo LockedHint=no");
+        let hyprctl =
+            format!("{slow} [ $1 = instances ] && echo instance test: || echo false; exit 0");
+        let programs = [
+            ("loginctl", loginctl.as_str()),
+            ("hyprctl", &hyprctl),
+            ("ps", ""),
+            ("sh", ""),
+            ("hyprlock", ""),
+        ];
+        let test = "a_slow_job_drops_nothing_and_a_stuck_one_never_a_lock";
+        let Some(folder) = with_programs(test, &programs) else {
+            return;
+        };
+        let mut rig = Rig::new();
+        let start = Instant::now();
+        rig.run("Apps", Action::Launcher);
+        rig.run("Two", command("true"));
+        let problem = "rofi, fuzzel or wofi is not installed";
+        assert_eq!(rig.status(), failed(problem));
+        assert!(start.elapsed() > ANSWER_TIME);
+        assert_eq!(rig.status(), Status::Ran("Two".into()));
+
+        std::fs::write(folder.join("stuck"), "").unwrap();
+        rig.run("One", command("true"));
+        rig.run("Two", command("true"));
+        rig.run("Lock", Action::LockScreen);
+        rig.run("Apps", Action::Launcher);
+        let problem = "loginctl does not answer, dropped Two, Apps";
+        assert_eq!(rig.status(), failed(problem));
+        assert_eq!(rig.status(), Status::Ran("Lock".into()));
+        assert_eq!(rig.rest(), []);
+    }
+
+    #[test]
+    fn a_panic_in_a_worker_ends_the_overlay() {
+        let too_much = format!("echo x,backlight,1,1%,{}", i64::MAX);
+        let programs = [("brightnessctl", too_much.as_str())];
+        let Some(_) = with_programs("a_panic_in_a_worker_ends_the_overlay", &programs) else {
+            return;
+        };
+        let mut rig = Rig::new();
+        rig.send(brightness(2));
+        let start = Instant::now();
+        while !matches!(rig.statuses.try_recv(), Err(error) if error.is_closed()) {
+            assert!(start.elapsed() < Duration::from_secs(20), "still open");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn jobs_for_one_tool_never_overlap() {
+        let log = "echo start >> calls; /bin/sleep 0.1; echo end >> calls;";
+        let wpctl = format!("{log} echo Volume: 0.40");
+        let programs = [("wpctl", wpctl.as_str()), ("playerctl", log)];
+        let Some(folder) = with_programs("jobs_for_one_tool_never_overlap", &programs) else {
+            return;
+        };
+        let run = |action| Job::Run {
+            name: "Tap".into(),
+            action,
+        };
+        for jobs in [
+            [volume(-1), run(Action::Mute), run(Action::MicMute)],
+            [
+                Job::Seek { seconds: 5 },
+                run(Action::PlayPause),
+                run(Action::NextTrack),
+            ],
+        ] {
+            let rig = Rig::new();
+            jobs.into_iter().for_each(|job| rig.send(job));
+            assert_eq!(rig.rest().len(), 3);
+        }
+        let calls = std::fs::read_to_string(folder.join("calls")).unwrap();
+        assert_eq!(calls, "start\nend\n".repeat(9));
+    }
+
+    #[test]
+    fn a_slow_brightness_slide_adds_up() {
+        let programs = [(
+            "brightnessctl",
+            "[ $4 = set ] && echo $5 > now; read now < now; echo x,backlight,$now,0%,7",
+        )];
+        let Some(folder) = with_programs("a_slow_brightness_slide_adds_up", &programs) else {
+            return;
+        };
+        std::fs::write(folder.join("now"), "3\n").unwrap();
+        let mut rig = Rig::new();
+        for _ in 0..15 {
+            rig.send(brightness(1));
+            rig.status();
+        }
+        assert_eq!(std::fs::read_to_string(folder.join("now")).unwrap(), "4\n");
+    }
+
+    #[test]
+    fn an_empty_workspace_needs_hyprland_with_either_config() {
+        let programs = [
+            UNLOCKED[0],
+            UNLOCKED[2],
+            (
+                "hyprctl",
+                "[ $1 = instances ] && { echo \"$instances\"; exit; }
+                 [ $3 = locked ] && { echo false; exit; }
+                 shift 3; echo \"$@\" >> calls
+                 case $config$1 in luahl.*|classicworkspace) echo ok;; *) echo Invalid; exit $code;; esac",
+            ),
+        ];
+        let test = "an_empty_workspace_needs_hyprland_with_either_config";
+        let Some(folder) = with_programs(test, &programs) else {
+            return;
+        };
+        let lua = "hl.dsp.focus({ workspace = \"empty\" })\n";
+        let both = format!("{lua}workspace empty\n");
+        let done = Status::Ran("Tap".into());
+        let none = failed("Empty workspace works only on Hyprland");
+        for (instances, config, code, status, called) in [
+            ("instance test:", "lua", "7", &done, lua),
+            ("instance test:", "classic", "0", &done, &both),
+            ("instance test:", "classic", "1", &done, &both),
+            (
+                "instance test:",
+                "broken",
+                "1",
+                &failed("Cannot switch the workspace"),
+                &both,
+            ),
+            ("", "lua", "7", &none, ""),
+        ] {
+            let calls = folder.join("calls");
+            std::fs::write(&calls, "").unwrap();
+            let script = std::fs::read_to_string(folder.join("hyprctl")).unwrap();
+            let settings =
+                format!("#!/bin/sh\ninstances='{instances}' config={config} code={code}\n");
+            std::fs::write(folder.join("hyprctl"), settings + &script).unwrap();
+            let mut rig = Rig::new();
+            rig.run("Tap", Action::EmptyWorkspace);
+            assert_eq!(rig.status(), *status, "{config}");
+            assert_eq!(std::fs::read_to_string(&calls).unwrap(), called);
+            std::fs::write(folder.join("hyprctl"), script).unwrap();
+        }
+        std::fs::remove_file(folder.join("hyprctl")).unwrap();
+        let mut rig = Rig::new();
+        rig.run("Tap", Action::EmptyWorkspace);
+        assert_eq!(rig.status(), none);
+    }
+
+    #[test]
     fn a_locked_or_inactive_session_allows_only_sound_and_media() {
         let programs = [
             (
                 "loginctl",
-                "read answer < session; echo \"$answer\" | /usr/bin/tr , '\\n'",
+                "[ $1 = lock-session ] && echo lock-session >> calls
+                 read answer < session; echo \"$answer\" | /usr/bin/tr , '\\n'",
             ),
             (
                 "hyprctl",
-                "echo \"$@\" >> calls; read answer < hyprland; echo $answer",
+                "[ $1 = instances ] && { /bin/cat instances; exit; }
+                 echo \"$@\" >> calls; read answer < hyprland; echo $answer",
             ),
+            ("ps", "[ $1 = -U ] && /bin/cat programs"),
+            ("hyprlock", "echo hyprlock >> calls"),
             ("sh", "echo sh >> calls"),
             ("slurp", "echo slurp >> calls; exit 1"),
             ("rofi", "echo rofi >> calls"),
-            ("pgrep", "exit 0"),
             ("wpctl", "echo Volume: 0.40"),
             ("playerctl", ""),
         ];
@@ -761,18 +827,26 @@ mod tests {
         };
         let locked = "The screen is locked";
         let unlocked = "Active=yes,LockedHint=no";
-        for (session, hyprland, problem) in [
-            ("Active=yes,LockedHint=yes", "false", locked),
-            (unlocked, "true", locked),
+        let write = |name: &str, text: &str| {
+            std::fs::write(folder.join(name), format!("{text}\n")).unwrap();
+        };
+        // Not the one in the environment, which may be missing or out of date.
+        write("instances", "instance other:\n\tpid: 1");
+        for (session, hyprland, programs, problem) in [
+            ("Active=yes,LockedHint=yes", "false", "", locked),
+            (unlocked, "true", "", locked),
+            (unlocked, "false", "bash\nswaylock", locked),
             (
                 "Active=no,LockedHint=no",
                 "false",
+                "",
                 "Another session is on the screen",
             ),
-            ("", "false", "Another session is on the screen"),
+            ("", "false", "", "Another session is on the screen"),
         ] {
-            std::fs::write(folder.join("session"), format!("{session}\n")).unwrap();
-            std::fs::write(folder.join("hyprland"), format!("{hyprland}\n")).unwrap();
+            write("session", session);
+            write("hyprland", hyprland);
+            write("programs", programs);
             let mut rig = Rig::new();
             for action in [
                 command("true"),
@@ -791,34 +865,66 @@ mod tests {
             assert_eq!(rig.rest(), []);
         }
         let calls = std::fs::read_to_string(folder.join("calls")).unwrap();
-        assert!(calls.lines().all(|call| call == "locked"), "{calls}");
+        assert!(
+            calls.lines().all(|call| call == "-i other locked"),
+            "{calls}"
+        );
 
-        std::fs::write(folder.join("session"), format!("{unlocked}\n")).unwrap();
+        write("calls", "");
+        write("session", unlocked);
+        write("instances", "");
+        write("programs", "swaylockish\nhypridle");
         let mut rig = Rig::new();
         rig.run("Tap", command("true"));
         assert_eq!(rig.status(), Status::Ran("Tap".into()));
+        rig.run("Tap", Action::LockScreen);
+        assert_eq!(rig.status(), Status::Ran("Tap".into()));
+        write("programs", "");
         std::fs::remove_file(folder.join("loginctl")).unwrap();
         rig.run("Tap", command("true"));
         assert_eq!(rig.status(), failed("loginctl is not installed"));
+        rig.run("Tap", Action::LockScreen);
+        assert_eq!(rig.status(), Status::Ran("Tap".into()));
         assert_eq!(rig.rest(), []);
+        let start = Instant::now();
+        while !std::fs::read_to_string(folder.join("calls"))
+            .unwrap()
+            .ends_with("lock-session\nhyprlock\n")
+        {
+            assert!(start.elapsed() < Duration::from_secs(20), "not locked");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
-    fn only_raising_the_volume_is_limited() {
-        let programs = [("wpctl", "echo \"$@\" >> calls; echo Volume: 1.20")];
-        let Some(folder) = with_programs("only_raising_the_volume_is_limited", &programs) else {
+    fn raising_the_volume_stops_at_100_and_leaves_a_louder_one_alone() {
+        let programs = [(
+            "wpctl",
+            "[ $1 = set-volume ] && echo \"$@\" >> calls; read now < now; echo Volume: $now",
+        )];
+        let test = "raising_the_volume_stops_at_100_and_leaves_a_louder_one_alone";
+        let Some(folder) = with_programs(test, &programs) else {
             return;
         };
         let mut rig = Rig::new();
-        for percent in [-2, 3] {
-            rig.send(volume(percent));
-            assert!(matches!(rig.status(), Status::Level { percent: 120, .. }));
+        for (now, change, call) in [
+            ("1.20", 3, ""),
+            ("1.20", -2, "set-volume @DEFAULT_AUDIO_SINK@ 2%-\n"),
+            ("1.00", 3, "set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 3%+\n"),
+        ] {
+            std::fs::write(folder.join("now"), format!("{now}\n")).unwrap();
+            std::fs::write(folder.join("calls"), "").unwrap();
+            rig.send(volume(change));
+            let level = |percent| Status::Level {
+                level: Level::Volume,
+                percent,
+                muted: false,
+            };
+            let percent = if now == "1.20" { 120 } else { 100 };
+            assert_eq!(rig.status(), level(percent));
+            let calls = std::fs::read_to_string(folder.join("calls")).unwrap();
+            assert_eq!(calls, call, "{change} at {now}");
         }
-        assert_eq!(
-            std::fs::read_to_string(folder.join("calls")).unwrap(),
-            "set-volume @DEFAULT_AUDIO_SINK@ 2%-\nget-volume @DEFAULT_AUDIO_SINK@\n\
-             set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 3%+\nget-volume @DEFAULT_AUDIO_SINK@\n"
-        );
     }
 
     #[test]

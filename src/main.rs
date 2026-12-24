@@ -1,13 +1,22 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::process::ExitCode;
 
 use rimkey::daemon::{self, Options};
+#[cfg(windows)]
+use rimkey::platform::{attach_console, open_from_shell, show_problem};
 use rimkey::settings;
 
 const USAGE: &str = "usage: rimkey daemon [--dry-run] [--touchpad PATH] [--keyboard PATH]
-       rimkey settings";
+       rimkey settings
+       rimkey --help | --version";
 
 fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    #[cfg(windows)]
+    if args.peek().is_some() {
+        attach_console();
+    }
     let result = match args.next().as_deref() {
         Some("daemon") => match daemon_options(args) {
             Some(options) => daemon::run(options),
@@ -16,12 +25,22 @@ fn main() -> ExitCode {
         Some("settings") => {
             settings::run().map_err(|problem| format!("rimkey settings: {problem}"))
         }
+        Some("--help" | "-h") => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        Some("--version") => {
+            println!("rimkey {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        #[cfg(windows)]
+        None => open_from_shell(),
         _ => return usage(),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(problem) => {
-            eprintln!("{problem}");
+            show_problem(&problem);
             ExitCode::FAILURE
         }
     }
@@ -43,4 +62,9 @@ fn daemon_options(mut args: impl Iterator<Item = String>) -> Option<Options> {
 fn usage() -> ExitCode {
     eprintln!("{USAGE}");
     ExitCode::from(2)
+}
+
+#[cfg(not(windows))]
+fn show_problem(problem: &str) {
+    eprintln!("{problem}");
 }

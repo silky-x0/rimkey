@@ -6,7 +6,9 @@ use std::ops::RangeInclusive;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Error, IgnoredAny, IntoDeserializer, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::geometry::{Layout, Pad, Point, Side};
 use crate::shapes;
@@ -79,7 +81,7 @@ pub enum Behavior {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, expecting = "a table")]
 pub struct Button {
     pub label: String,
     pub action: Action,
@@ -97,11 +99,17 @@ pub enum Action {
     EmptyWorkspace,
     Launcher,
     LockScreen,
-    Command { command: String },
+    #[serde(
+        serialize_with = "String::serialize",
+        deserialize_with = "String::deserialize"
+    )]
+    Command {
+        command: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, expecting = "a table")]
 pub struct Shape {
     pub name: String,
     pub action: Action,
@@ -130,7 +138,7 @@ struct PartialConfig {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default, deny_unknown_fields, expecting = "a table")]
 struct PartialEdges {
     left: PartialEdge,
     right: PartialEdge,
@@ -139,12 +147,13 @@ struct PartialEdges {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default, deny_unknown_fields, expecting = "a table")]
 struct PartialEdge {
     enabled: Option<bool>,
     size_mm: Option<f32>,
     color: Option<Color>,
     sensitivity: Option<f32>,
+    #[serde(deserialize_with = "behavior")]
     behavior: Option<Behavior>,
 }
 
@@ -152,6 +161,38 @@ struct PartialEdge {
 pub struct ConfigError {
     pub path: PathBuf,
     pub problem: String,
+}
+
+/// Also takes `"seek"` for `{ seek = {} }`.
+fn behavior<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Behavior>, D::Error> {
+    struct NameOrTable;
+
+    impl<'de> Visitor<'de> for NameOrTable {
+        type Value = Behavior;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a name or a table")
+        }
+
+        fn visit_str<E: Error>(self, name: &str) -> Result<Behavior, E> {
+            match name {
+                "seek" => Ok(Behavior::Seek {
+                    seconds: default_seek_seconds(),
+                }),
+                _ => Behavior::deserialize(name.into_deserializer()),
+            }
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut table: A) -> Result<Behavior, A::Error> {
+            let behavior = Behavior::deserialize(MapAccessDeserializer::new(&mut table))?;
+            match table.next_key::<IgnoredAny>()? {
+                Some(_) => Err(A::Error::custom("an edge has only one behavior")),
+                None => Ok(behavior),
+            }
+        }
+    }
+
+    from.deserialize_any(NameOrTable).map(Some)
 }
 
 fn default_seek_seconds() -> u16 {
@@ -291,7 +332,7 @@ impl std::error::Error for ConfigError {}
 
 impl Config {
     pub fn default_path() -> Option<PathBuf> {
-        Some(dirs::config_dir()?.join("rimkey/config.toml"))
+        Some(dirs::config_dir()?.join("rimkey").join("config.toml"))
     }
 
     /// The defaults, with thinner edges on a pad smaller than `FULL_SIZE_PAD`.
@@ -633,13 +674,16 @@ mod tests {
                 color = "#A0b1c2"
                 behavior = { buttons = [
                     { label = "Next", action = "next_track" },
-                    { label = "Term", action = { command = { command = "kitty" } } },
+                    { label = "Term", action = { command = "kitty" } },
                 ] }
 
                 [edges.top]
                 behavior = "volume"
 
                 [edges.right]
+                behavior = "seek"
+
+                [edges.bottom]
                 behavior = { seek = {} }
 
                 [[shapes]]
@@ -669,7 +713,9 @@ mod tests {
             }
         );
         assert_eq!(config.edges.top.behavior, Behavior::Volume);
-        assert_eq!(config.edges.right.behavior, Behavior::Seek { seconds: 5 });
+        for edge in [config.edges.right, config.edges.bottom] {
+            assert_eq!(edge.behavior, Behavior::Seek { seconds: 5 });
+        }
         assert_eq!(config.shapes.len(), 1);
         assert!(config.shapes[0].enabled);
         assert_eq!(config.shapes[0].samples[1], [[0.0, 0.0], [11.5, 0.0]]);
@@ -700,12 +746,23 @@ mod tests {
             ("[edges.left]\nsize_mm = nan", "edges.left.size_mm"),
             ("[edges.left]\nsensitivty = 2.0", "sensitivty"),
             ("[edges.middle]\nenabled = true", "middle"),
+            ("edges = 5", "expected a table"),
+            ("edges = { left = 5 }", "expected a table"),
             ("[edges.top]\ncolor = \"red\"", "#rrggbb"),
             ("[edges.top]\ncolor = \"#12345\"", "#rrggbb"),
             ("[edges.top]\ncolor = \"#+1+2+3\"", "#rrggbb"),
             ("[edges.top]\ncolor = \"#aé123\"", "#rrggbb"),
             ("[edges.top]\nbehavior = \"scroll\"", "scroll"),
             ("[edges.top]\nbehavior = { seek = { secs = 1 } }", "secs"),
+            ("[edges.top]\n\nbehavior = \"scroll\"", "line 3"),
+            ("[edges.top.behavior.seek]\nseconds = -1", "line 2"),
+            ("[edges.top]\nbehavior = \"buttons\"", "buttons"),
+            ("[edges.top]\nbehavior = 5", "expected a name or a table"),
+            ("[edges.top]\nbehavior = {}", "line 2"),
+            (
+                "[edges.top.behavior]\nseek = {}\nbuttons = []",
+                "only one behavior",
+            ),
             (
                 "[edges.top]\nbehavior = { buttons = [{ label = \"a\", action = \"mute\", icon = 1 }] }",
                 "unknown field `icon`",

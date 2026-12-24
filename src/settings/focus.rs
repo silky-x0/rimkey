@@ -17,6 +17,7 @@ const SCROLL_MARGIN: f32 = 24.0;
 type OnKey<'a, Message> = Box<dyn Fn(Named) -> Option<Message> + 'a>;
 
 struct Focus<'a, Message> {
+    id: Option<Id>,
     content: Element<'a, Message>,
     on_key: OnKey<'a, Message>,
 }
@@ -32,6 +33,20 @@ pub fn focus<'a, Message: 'a>(
     on_key: impl Fn(Named) -> Option<Message> + 'a,
 ) -> Element<'a, Message> {
     Element::new(Focus {
+        id: None,
+        content: content.into(),
+        on_key: Box::new(on_key),
+    })
+}
+
+/// `focus` that `operation::focus` finds by `id`.
+pub fn focus_as<'a, Message: 'a>(
+    id: impl Into<Id>,
+    content: impl Into<Element<'a, Message>>,
+    on_key: impl Fn(Named) -> Option<Message> + 'a,
+) -> Element<'a, Message> {
+    Element::new(Focus {
+        id: Some(id.into()),
         content: content.into(),
         on_key: Box::new(on_key),
     })
@@ -90,7 +105,8 @@ impl<Message> Widget<Message, Theme, Renderer> for Focus<'_, Message> {
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        operation.focusable(None, layout.bounds(), tree.state.downcast_mut::<State>());
+        let state = tree.state.downcast_mut::<State>();
+        operation.focusable(self.id.as_ref(), layout.bounds(), state);
         let content = self.content.as_widget_mut();
         operation.traverse(&mut |operation| {
             let layout = layout.children().next().unwrap();

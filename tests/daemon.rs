@@ -250,6 +250,11 @@ fn lines(stream: impl Read + Send + 'static) -> Receiver<(String, Instant)> {
     receiver
 }
 
+/// A config with one Button on the top edge.
+fn button(action: &str) -> String {
+    format!("[edges.top.behavior]\nbuttons = [{{ label = \"B\", action = \"{action}\" }}]\n")
+}
+
 /// Points `link` at the device once it may be opened.
 fn link(device: &mut VirtualDevice, link: &Path) {
     let node = device
@@ -439,6 +444,22 @@ fn a_finger_that_lands_right_after_a_lift_delays_the_grab() {
 }
 
 #[test]
+fn a_tap_that_the_pointer_got_runs_nothing() {
+    let Some(mut rig) = Rig::start() else { return };
+    rig.signal(libc::SIGSTOP);
+    rig.key(ALT, true);
+    rig.down(PLAY_PAUSE);
+    rig.up();
+    rig.signal(libc::SIGCONT);
+    rig.expect(&["Grab", "ShowOverlay"]);
+    rig.expect_silence();
+    rig.down(PLAY_PAUSE);
+    rig.up();
+    rig.expect(&["MaskKey", "Run(PlayPause)"]);
+    rig.leave();
+}
+
+#[test]
 fn a_held_pad_button_delays_grab_and_release() {
     let Some(mut rig) = Rig::start() else { return };
     rig.button(LEFT_BUTTON, true);
@@ -599,9 +620,6 @@ fn survives_dropped_events() {
 
 #[test]
 fn follows_the_config_file() {
-    let button = |action| {
-        format!("[edges.top.behavior]\nbuttons = [{{ label = \"B\", action = \"{action}\" }}]\n")
-    };
     let Some(mut rig) = Rig::start() else { return };
     let press = |rig: &mut Rig, output: &str| {
         rig.enter();
@@ -639,9 +657,6 @@ fn follows_the_config_file() {
 
 #[test]
 fn follows_a_linked_config_whose_folder_is_replaced() {
-    let button = |action| {
-        format!("[edges.top.behavior]\nbuttons = [{{ label = \"B\", action = \"{action}\" }}]\n")
-    };
     let Some(mut rig) = Rig::with(|rig| {
         let target = rig.folder.join("dotfiles/deep/rimkey");
         fs::create_dir_all(&target).unwrap();
@@ -665,8 +680,15 @@ fn follows_a_linked_config_whose_folder_is_replaced() {
         rig.leave();
     };
     press(&mut rig, "Run(NextTrack)");
-    for action in ["previous_track", "mute"] {
-        fs::remove_dir_all(rig.folder.join("dotfiles/deep")).unwrap();
+    for (i, (folder, action)) in [
+        ("dotfiles/deep/rimkey", "previous_track"),
+        ("dotfiles", "mute"),
+        ("dotfiles/deep", "mic_mute"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fs::rename(rig.folder.join(folder), rig.folder.join(format!("old{i}"))).unwrap();
         rig.expect_log("config reloaded");
         let target = rig.folder.join("dotfiles/deep/rimkey");
         fs::create_dir_all(&target).unwrap();
@@ -674,7 +696,42 @@ fn follows_a_linked_config_whose_folder_is_replaced() {
         fs::write(target.join("config.toml"), button(action)).unwrap();
         rig.expect_log("config reloaded");
     }
-    press(&mut rig, "Run(Mute)");
+    press(&mut rig, "Run(MicMute)");
+}
+
+#[test]
+fn follows_a_config_whose_folders_are_replaced() {
+    let Some(rig) = Rig::with(|rig| rig.write_config(&button("next_track"))) else {
+        return;
+    };
+    for (i, folder) in ["config", "config/rimkey", "config"]
+        .into_iter()
+        .enumerate()
+    {
+        fs::rename(rig.folder.join(folder), rig.folder.join(format!("old{i}"))).unwrap();
+        rig.expect_log("config reloaded");
+        fs::create_dir_all(rig.folder.join("config/rimkey")).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        rig.write_config(&button("mute"));
+        rig.expect_log("config reloaded");
+    }
+}
+
+#[test]
+fn follows_the_config_beside_a_busy_file() {
+    let Some(rig) = Rig::start() else { return };
+    let noise = rig.folder.join("config/noise");
+    let written = (0..100).find(|i| {
+        fs::write(&noise, "x").unwrap();
+        thread::sleep(Duration::from_millis(30));
+        if *i == 0 {
+            rig.write_config(&button("mute"));
+        }
+        rig.log
+            .try_iter()
+            .any(|(line, _)| line == "config reloaded")
+    });
+    assert!(written.is_some());
 }
 
 #[test]
@@ -690,13 +747,13 @@ fn a_running_rimkey_does_not_use_the_test_keyboard() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // Up to "ready", or to the message that there is no keyboard at all.
     let log = lines(rig.daemon.stderr.take().unwrap());
-    while let Ok((line, _)) = log.recv_timeout(TIMEOUT) {
+    // A computer without a keyboard gives a message instead of "ready".
+    let is_last = |line: &str| line == "ready" || line.starts_with("No keyboard found.");
+    let mut line = String::new();
+    while !is_last(&line) {
+        line = log.recv_timeout(TIMEOUT).unwrap().0;
         assert!(!line.contains("Rimkey test keyboard"), "{line}");
-        if line == "ready" {
-            break;
-        }
     }
 }
 

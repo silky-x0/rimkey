@@ -13,6 +13,8 @@ use crate::platform::{self, Actions, Devices, Job, Only};
 
 /// Editors write a file in several steps. Wait this long after the last one.
 const RELOAD_DELAY: Duration = Duration::from_millis(100);
+/// Something else may change files near the config without a pause.
+const MAX_RELOAD_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -34,6 +36,10 @@ struct Daemon {
     /// The last result of reading the config file.
     loaded: Result<Config, String>,
     reload_at: Option<Instant>,
+    /// The first change that has not been loaded.
+    touched_at: Option<Instant>,
+    /// The touchpad was taken after the inputs being handled were read.
+    just_grabbed: bool,
 }
 
 /// Ends the Overlay, and with it Rimkey, when a thread that must not die panics.
@@ -99,6 +105,8 @@ impl Daemon {
             config_path,
             loaded: Ok(config),
             reload_at: None,
+            touched_at: None,
+            just_grabbed: false,
         };
         Ok((daemon, touches))
     }
@@ -114,16 +122,23 @@ impl Daemon {
                 .wait(deadline.min())
                 .map_err(|error| format!("Waiting for input failed: {error}"))?;
             self.follow_pad()?;
+            self.just_grabbed = false;
             for input in wake.inputs {
+                // These touches went to the pointer.
+                if self.just_grabbed && matches!(input, Input::Touch { .. }) {
+                    continue;
+                }
                 self.handle(input);
             }
             // Shows a due Overlay, and asks again for a refused Grab.
             self.handle(Input::Tick);
             let now = Instant::now();
             if wake.config_touched {
-                self.reload_at = Some(now + RELOAD_DELAY);
+                let latest = *self.touched_at.get_or_insert(now) + MAX_RELOAD_DELAY;
+                self.reload_at = Some(latest.min(now + RELOAD_DELAY));
             }
             if self.reload_at.take_if(|at| *at <= now).is_some() {
+                self.touched_at = None;
                 self.reload();
             }
         }
@@ -193,6 +208,7 @@ impl Daemon {
     fn set_grab(&mut self, wanted: bool) {
         match self.devices.set_grab(wanted) {
             Ok(true) => {
+                self.just_grabbed = wanted;
                 if !wanted && let Some(job) = self.screenshot.take() {
                     self.send_job(job);
                 }
@@ -399,7 +415,14 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         let problem = Config::load(&path, pad).unwrap_err().problem;
-        assert_eq!(short_config_problem(&problem), "Config: Is a directory");
+        assert_eq!(
+            short_config_problem(&problem),
+            if cfg!(windows) {
+                "Config: Access is denied"
+            } else {
+                "Config: Is a directory"
+            }
+        );
         std::fs::remove_dir(&path).unwrap();
     }
 
