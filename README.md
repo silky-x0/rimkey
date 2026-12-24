@@ -480,7 +480,7 @@ If your compositor starts Rimkey, this shows nothing. Stop that copy with `pkill
 
 **"Rimkey may not change the brightness".** Run `brightnessctl -c backlight set 5%-` in a terminal. If that fails too, the problem is in the setup of `brightnessctl`.
 
-**The wrong touchpad is used.** Rimkey takes the first one it finds. Start it with `rimkey daemon --touchpad /dev/input/eventN` to choose. The log names the touchpad and keyboards in use.
+**The wrong touchpad is used.** Rimkey takes the first one it finds. To choose, stop the running copy with `systemctl --user stop rimkey.service` if the service started it, or `pkill -f 'rimkey daemon'` if your compositor did. Then start it with `rimkey daemon --touchpad /dev/input/eventN`. The log names the touchpad and keyboards in use.
 
 To see what Rimkey makes of your touches without running any action, stop the service and start a dry run. If your compositor starts Rimkey, run `pkill -f 'rimkey daemon'` instead of the `systemctl` command. Ctrl+C ends the dry run.
 
