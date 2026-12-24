@@ -188,8 +188,8 @@ impl Touchpad {
     }
 
     /// `false` if the touchpad is in use. The compositor must see every finger and button both go
-    /// down and up, so the grab only changes while none is down. A palm may rest: it moves no
-    /// pointer, and `release` tells the compositor when it left.
+    /// down and up, so the grab only changes while none is down. A palm may rest, but it gets
+    /// lifted for the compositor first. Its next report gives it a new id.
     pub fn set_grab(&mut self, wanted: bool) -> io::Result<bool> {
         if self.is_grabbed() == wanted {
             return Ok(true);
@@ -203,28 +203,51 @@ impl Touchpad {
             self.release()?;
             return Ok(true);
         }
+        let lifted = self.now().lifted();
+        if self.now() != lifted && self.write(self.now().changes_to(&lifted)).is_ok() {
+            // Asked again once this has been read.
+            return Ok(false);
+        }
         retry(|| self.device.grab())?;
         // An event that the kernel was delivering during the grab still went to the compositor.
         // This request waits until it can be read here too.
         retry(|| self.device.get_led_state())?;
         if self.has_unread()? {
-            retry(|| self.device.ungrab())?;
+            self.release()?;
             return Ok(false);
         }
         self.at_grab = Some(self.now());
         Ok(true)
     }
 
-    /// First the kernel goes back to what the compositor knows, while only Rimkey hears of it. Then
-    /// the compositor hears which palms left. Without write access both are skipped.
+    /// The kernel goes back to what the compositor knows, while only Rimkey hears of it. Without
+    /// write access this fails, but the touchpad must be released in any case.
     fn release(&mut self) -> io::Result<()> {
-        let seen = self.at_grab.take();
-        let restored = seen.as_ref().map(|seen| self.write(self.back_to(seen)));
-        retry(|| self.device.ungrab())?;
-        if let (Some(seen), Some(Ok(()))) = (seen, restored) {
-            let _ = self.write(seen.changes_to(&self.lifted_since(&seen)));
+        if let Some(seen) = self.at_grab.take() {
+            let _ = self.write(self.back_to(&seen));
         }
+        retry(|| self.device.ungrab())?;
+        let _ = self.repeat_tool_types();
         Ok(())
+    }
+
+    /// A finger that lands just before the ungrab stays hidden. If it also turned a slot from palm to
+    /// finger, the compositor would take every later finger there for a palm.
+    fn repeat_tool_types(&mut self) -> io::Result<()> {
+        let axis = Abs::ABS_MT_TOOL_TYPE;
+        let axes = self.device.supported_absolute_axes();
+        if !axes.is_some_and(|axes| axes.contains(axis)) {
+            return Ok(());
+        }
+        let slots = self.read_slots(axis)?.into_iter().enumerate();
+        let events = slots.flat_map(|(slot, tool)| {
+            [
+                absolute(Abs::ABS_MT_SLOT, slot as i32),
+                absolute(axis, if tool == 0 { TOOL_PALM } else { 0 }),
+                absolute(axis, tool),
+            ]
+        });
+        self.write(events.collect())
     }
 
     pub(super) fn now(&self) -> Seen {
@@ -247,20 +270,6 @@ impl Touchpad {
             ]);
         }
         events
-    }
-
-    /// Without the palms that left. All else stays as `seen`, and the kernel reports the difference
-    /// with the next touch. A palm that came gets a new id in its next report.
-    fn lifted_since(&self, seen: &Seen) -> Seen {
-        let mut lifted = seen.clone();
-        let now = self.now();
-        for (lifted, now) in lifted.values.iter_mut().zip(&now.values) {
-            if lifted[TRACKING_ID] != now[TRACKING_ID] {
-                lifted[TRACKING_ID] = -1;
-            }
-        }
-        lifted.keys = now.keys;
-        lifted
     }
 
     fn write(&mut self, mut events: Vec<InputEvent>) -> io::Result<()> {
@@ -312,6 +321,14 @@ impl Drop for Touchpad {
 }
 
 impl Seen {
+    fn lifted(mut self) -> Self {
+        for values in &mut self.values {
+            values[TRACKING_ID] = -1;
+        }
+        self.keys.clear();
+        self
+    }
+
     fn changes_to(&self, other: &Self) -> Vec<InputEvent> {
         let mut events = Vec::new();
         for (slot, (from, to)) in self.values.iter().zip(&other.values).enumerate() {

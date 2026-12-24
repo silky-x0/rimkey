@@ -813,7 +813,11 @@ mod tests {
                     drop(rimkey);
                     rimkey = touchpad(&path);
                 } else if !rimkey.set_grab(!was_grabbed).unwrap() {
-                    continue;
+                    // A palm is lifted first.
+                    rimkey.read().unwrap();
+                    if !rimkey.set_grab(!was_grabbed).unwrap() {
+                        continue;
+                    }
                 }
                 rimkey.read().unwrap();
                 if was_grabbed {
@@ -833,6 +837,44 @@ mod tests {
         assert!(releases > 100 && palms > 20, "{releases} {palms}");
     }
 
+    #[test]
+    fn a_slot_does_not_stay_a_palm_because_of_a_finger_nobody_read() {
+        let Some((mut pad, path)) = plug_pad() else {
+            return;
+        };
+        let mut compositor = touchpad(&path);
+        let mut rimkey = touchpad(&path);
+        let mut touch = |tracking_id, tool| {
+            for tracking_id in [tracking_id, -1] {
+                pad.emit(&[
+                    InputEvent::new(
+                        EventType::ABSOLUTE.0,
+                        Abs::ABS_MT_TRACKING_ID.0,
+                        tracking_id,
+                    ),
+                    InputEvent::new(EventType::ABSOLUTE.0, Abs::ABS_MT_TOOL_TYPE.0, tool),
+                ])
+                .unwrap();
+            }
+        };
+        touch(1, 2);
+        rimkey.read().unwrap();
+        assert!(rimkey.set_grab(true).unwrap());
+        touch(2, 0);
+        drop(rimkey);
+        touch(3, 0);
+        let phases: Vec<_> = compositor
+            .read()
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, input)| match input {
+                Input::Touch { id: 3, phase, .. } => Some(phase),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(phases, [Phase::Down, Phase::Up]);
+    }
+
     /// Two ids in a row without a lift between them would be one too many for the compositor.
     #[test]
     fn a_palm_that_takes_the_place_of_another_during_a_grab_is_a_lift_and_a_landing() {
@@ -850,6 +892,8 @@ mod tests {
             .unwrap();
         };
         set(1);
+        rimkey.read().unwrap();
+        assert!(!rimkey.set_grab(true).unwrap(), "the palm is lifted first");
         rimkey.read().unwrap();
         assert!(rimkey.set_grab(true).unwrap());
         set(-1);
