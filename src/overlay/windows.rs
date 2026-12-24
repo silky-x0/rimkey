@@ -12,6 +12,7 @@ use iced::{Color, Renderer, Size, Theme, mouse};
 use iced_runtime::UserInterface;
 use iced_runtime::user_interface::Cache;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::*;
@@ -185,6 +186,8 @@ unsafe extern "system" fn on_message(
                     // Each message is posted once, but the first takes all that wait.
                     if overlay.take_messages() {
                         overlay.refresh();
+                        // SAFETY: takes no pointers. What comes before the next frame shares a draw.
+                        let _ = unsafe { DwmFlush() };
                     }
                 }
             });
