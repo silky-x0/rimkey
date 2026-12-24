@@ -85,7 +85,7 @@ A missing tool only affects its own action. Rimkey then shows a message such as 
 
 Rimkey reads the touchpad and keyboard directly from the kernel, and uses `/dev/uinput` to [press one key](#how-it-works-and-what-it-does-with-your-keys). By default, Linux allows a normal user neither.
 
-**Know this first:** after the change, every program you run, not only Rimkey, can read everything typed on this computer, passwords included, and can press keys itself.
+**Know this first:** this permission is not limited to Rimkey. After the change, every program you run can read all your keys, passwords included, and can press keys itself. You can [undo it](#undo-the-permission) at any time.
 
 These commands allow both:
 
@@ -98,6 +98,15 @@ echo 'KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput
 Then restart the computer.
 
 The second command may not be needed. If `ls -l /dev/uinput` already shows `crw-rw----` and the group `input`, another package has set it up.
+
+#### Undo the permission
+
+```sh
+sudo gpasswd -d $USER input
+sudo rm /etc/udev/rules.d/60-rimkey.rules
+```
+
+Then log out and back in. Rimkey does not work after this. Stay in the `input` group if another program needs it.
 
 ### 2. Build and install
 
@@ -145,14 +154,7 @@ systemctl --user daemon-reload
 systemctl --user restart rimkey.service
 ```
 
-`make uninstall` stops Rimkey and removes what `make install` added. It leaves your settings in `~/.config/rimkey`. To take back the permissions as well:
-
-```sh
-sudo rm /etc/udev/rules.d/60-rimkey.rules
-sudo gpasswd -d $USER input
-```
-
-Leave the `input` group alone if another program needs it.
+`make uninstall` stops Rimkey and removes what `make install` added. It leaves your settings in `~/.config/rimkey`. The permission from step 1 also stays until you [undo it](#undo-the-permission).
 
 ## Install on Windows
 
