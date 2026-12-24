@@ -31,7 +31,7 @@ install:
 	sed 's|^ExecStart=rimkey|ExecStart=$(bindir)/rimkey|' packaging/rimkey.service > $(DESTDIR)$(datadir)/systemd/user/rimkey.service
 	sed 's|^Exec=rimkey|Exec=$(bindir)/rimkey|' packaging/rimkey.desktop > $(DESTDIR)$(datadir)/applications/rimkey.desktop
 	chmod 644 $(DESTDIR)$(datadir)/systemd/user/rimkey.service $(DESTDIR)$(datadir)/applications/rimkey.desktop
-	@echo 'To start Rimkey now and at every login: systemctl --user enable --now rimkey.service'
+	@echo 'To start Rimkey at every login, see "Start at login" in the README.'
 
 uninstall:
 ifeq ($(DESTDIR),)
