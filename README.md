@@ -21,6 +21,7 @@ The key is left Alt unless you choose another one. Rimkey calls it the trigger k
 - [How it works, and what it does with your keys](#how-it-works-and-what-it-does-with-your-keys)
 - [Build and test](#build-and-test)
 - [Limits](#limits)
+- [Licence](#licence)
 
 ## What each part of the touchpad does
 
@@ -548,3 +549,7 @@ cargo build --release --locked
 - Nothing happens while a window that runs as administrator is in front.
 - `--touchpad` and `--keyboard` do not work.
 - The installer is not signed.
+
+## Licence
+
+Rimkey is under the MIT licence. See [LICENSE](LICENSE). The licences of the libraries and fonts it ships are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
