@@ -482,9 +482,15 @@ impl State {
         let was_held = keys.trigger_held();
         let input = keys.change(device.0 as isize, changed, down, keys::is_down);
         keys.publish();
-        // An Action may have pressed it again just after its real release.
-        if !down && keys.is_stuck(changed, keys::is_down) {
-            send_input(&[key(VIRTUAL_KEY(changed), false)]);
+        if !down {
+            // An Action may have pressed it again just after its real release.
+            let stuck: Vec<_> = keys::up_with(VIRTUAL_KEY(changed))
+                .filter(|modifier| keys.is_stuck(modifier.0, keys::is_down))
+                .map(|modifier| key(modifier, false))
+                .collect();
+            if !stuck.is_empty() {
+                send_input(&stuck);
+            }
         }
         let held = keys.trigger_held();
         if held && !was_held {

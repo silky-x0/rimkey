@@ -29,7 +29,7 @@ use windows_future::IAsyncOperation;
 
 use super::brightness::Brightness;
 use super::input::{MASK_KEY, key, send_input};
-use super::keys::{MODIFIERS, held_modifiers, is_down};
+use super::keys::{MODIFIERS, held_modifiers, is_down, up_with};
 use crate::config::Action;
 use crate::engine::Level;
 use crate::overlay::{self, Status};
@@ -343,8 +343,9 @@ fn released_meanwhile(
     before: &[VIRTUAL_KEY],
     now: &[VIRTUAL_KEY],
 ) -> impl Iterator<Item = VIRTUAL_KEY> {
-    let released = |key: &VIRTUAL_KEY| before.contains(key) && !now.contains(key);
-    pressed_again.iter().copied().filter(released)
+    let released = |key: &&VIRTUAL_KEY| before.contains(key) && !now.contains(key);
+    let up = before.iter().filter(released).copied().flat_map(up_with);
+    up.filter(|key| pressed_again.contains(key) && !now.contains(key))
 }
 
 /// Snipping Tool copies the screen as it opens, so the Overlay must be off it.
@@ -527,6 +528,13 @@ mod tests {
         };
         assert_eq!(released(&[VK_LMENU], &[]), [VK_LMENU]);
         assert_eq!(released(&[VK_LMENU, VK_LWIN], &[VK_LWIN]), [VK_LMENU]);
+        let alt_gr = [VK_RMENU, VK_LCONTROL];
+        let released_alt_gr = |now| released_meanwhile(&alt_gr, &[VK_RMENU], now);
+        assert!(released_alt_gr(&[]).eq(alt_gr));
+        assert!(
+            released_alt_gr(&[VK_LCONTROL]).eq([VK_RMENU]),
+            "Ctrl is held"
+        );
         assert!(released(&[], &[]).is_empty(), "another program holds them");
         assert!(
             released(&[VK_RSHIFT], &[]).is_empty(),

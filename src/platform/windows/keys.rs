@@ -107,6 +107,13 @@ pub fn held_modifiers() -> Vec<VIRTUAL_KEY> {
     held.map(|(_, key)| key).collect()
 }
 
+/// What must be up once a modifier is up. The Ctrl of AltGr stays down if a window with another
+/// layout came to the front meanwhile.
+pub fn up_with(modifier: VIRTUAL_KEY) -> impl Iterator<Item = VIRTUAL_KEY> {
+    let ctrl = (modifier == VK_RMENU).then_some(VK_LCONTROL);
+    std::iter::once(modifier).chain(ctrl)
+}
+
 /// Which key it is, telling left from right, and whether it went down.
 pub fn decode(keyboard: &RAWKEYBOARD) -> Option<(u16, bool)> {
     // On layouts with AltGr, Windows puts a Ctrl key before Right Alt.
@@ -238,6 +245,13 @@ mod tests {
         );
         assert_eq!(raw(VK_CONTROL, RI_KEY_E0), Some((VK_RCONTROL.0, true)));
         assert_eq!(raw(VIRTUAL_KEY(FAKE_KEY), RI_KEY_E0), None);
+    }
+
+    #[test]
+    fn the_ctrl_of_alt_gr_goes_up_with_it() {
+        let up = |key| up_with(key).collect::<Vec<_>>();
+        assert_eq!(up(VK_RMENU), [VK_RMENU, VK_LCONTROL]);
+        assert_eq!(up(VK_LMENU), [VK_LMENU]);
     }
 
     #[test]
