@@ -214,6 +214,8 @@ systemctl --user daemon-reload
 systemctl --user restart rimkey.service
 ```
 
+If your compositor starts Rimkey, run `pkill -f 'rimkey daemon'` and start it again, or log out and back in, instead of the last two commands.
+
 `make uninstall` stops Rimkey and removes what `make install` added. It leaves your settings in `~/.config/rimkey`. The permission from step 1 also stays until you [undo it](#undo-the-permission).
 
 ## Install on Windows
@@ -462,7 +464,7 @@ The log usually says what is wrong:
 journalctl --user -u rimkey.service -e
 ```
 
-If your compositor starts Rimkey, this shows nothing. Run `rimkey daemon` in a terminal to see the log.
+If your compositor starts Rimkey, this shows nothing. Stop that copy with `pkill -f 'rimkey daemon'`, then run `rimkey daemon` in a terminal to see the log.
 
 **"Rimkey may not read the touchpad and keyboard" or "Rimkey may not use /dev/uinput".** Do [step 1 of the installation](#1-allow-rimkey-to-use-the-touchpad) and restart the computer. Then check that `id -nG` lists `input`.
 
@@ -480,7 +482,7 @@ If your compositor starts Rimkey, this shows nothing. Run `rimkey daemon` in a t
 
 **The wrong touchpad is used.** Rimkey takes the first one it finds. Start it with `rimkey daemon --touchpad /dev/input/eventN` to choose. The log names the touchpad and keyboards in use.
 
-To see what Rimkey makes of your touches without running any action, stop the service and start a dry run. Ctrl+C ends it.
+To see what Rimkey makes of your touches without running any action, stop the service and start a dry run. If your compositor starts Rimkey, run `pkill -f 'rimkey daemon'` instead of the `systemctl` command. Ctrl+C ends the dry run.
 
 ```sh
 systemctl --user stop rimkey.service
@@ -554,7 +556,7 @@ Rimkey presses keys in these cases:
 
 - The first time you touch the touchpad while you hold the trigger key, it taps the key code 0xE8, which no keyboard has. It does what Muhenkan does on Linux.
 - For Start menu it presses Win, and for New desktop Ctrl+Win+D. Around that shortcut it lifts every Alt, Ctrl, Shift and Win key you hold, and presses it again afterwards. Otherwise the held keys would turn it into another shortcut. If it lifts any, it also taps 0xE8 before and after, so that no menu opens.
-- When you release Alt, Ctrl, Shift or Win, Rimkey checks that key. If Windows still takes it for held, although no keyboard holds it, Rimkey sends its release. When you release AltGr, it also checks left Ctrl.
+- When you release Alt, Ctrl, Shift or Win, Rimkey checks that key. If Windows still takes it for held, although no keyboard holds it, Rimkey sends its release. When you release right Alt (AltGr), it also checks left Ctrl.
 
 [GLOSSARY.md](GLOSSARY.md) explains the names used in the code. [docs/adr](docs/adr) records the main decisions. They cover Rust and iced, the settings layout, and the patched softbuffer and iced_tiny_skia. They also cover the dual licence and CI-built releases, evdev and the input group, and strict shape matching.
 
