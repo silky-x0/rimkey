@@ -36,7 +36,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           cargo fmt --check
-          sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev
+          sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
@@ -71,7 +71,7 @@ jobs:
           echo "VERSION=$version" >> "$GITHUB_ENV"
         shell: bash
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
       - run: cargo build --locked --release
       - if: runner.os == 'Linux'
         run: tar czf rimkey-linux-x86_64.tar.gz LICENSE THIRD-PARTY-NOTICES.txt Makefile packaging/rimkey.* target/release/rimkey
