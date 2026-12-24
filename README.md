@@ -265,7 +265,7 @@ The settings window writes this file. You can also edit it yourself. Rimkey noti
 - Linux: `~/.config/rimkey/config.toml`, or `$XDG_CONFIG_HOME/rimkey/config.toml` if that is set
 - Windows: `%APPDATA%\rimkey\config.toml`
 
-You only need to write what you want to change. Anything you leave out has its default, and the file itself may be missing. A misspelled setting is an error. The settings window writes the whole file again when you save, so comments you added are lost.
+You only need to write what you want to change. Anything you leave out has its default, and the file itself may be missing. A misspelled setting is an error, and Rimkey says on which line it is. The settings window writes the whole file again when you save, so comments you added are lost.
 
 This example contains every setting:
 
@@ -291,7 +291,7 @@ action = "next_track"
 
 [[edges.top.behavior.buttons]]
 label = "Files"
-action = { command = { command = "xdg-open ~" } }
+action = { command = "xdg-open ~" }
 
 [[shapes]]
 name = "Corner"
@@ -320,16 +320,17 @@ There are four: `[edges.left]`, `[edges.right]`, `[edges.top]` and `[edges.botto
 | `enabled` | `true`, `false` | `true` |
 | `size_mm` | 1 to 100 | `12.0` for left and right, `10.0` for top and bottom |
 | `color` | `"#rrggbb"` | left `"#f5b83d"`, right `"#4da3ff"`, top `"#e5738f"`, bottom `"#4fd19c"` |
-| `sensitivity` | 0.1 to 10. It has no effect on buttons | `1.0` |
+| `sensitivity` | 0.1 to 10. The settings window calls it **Speed**. It has no effect on buttons | `1.0` |
 | `behavior` | See below | left brightness, right volume, top buttons, bottom seek |
 
-On a touchpad less than 100 mm wide or 50 mm high, the default sizes shrink in proportion. The edges must leave at least 10 mm by 10 mm in the middle.
+On a touchpad less than 100 mm wide or 50 mm high, the default sizes shrink in proportion. The edges must leave at least 10 mm by 10 mm for the canvas. An edge that is off takes no room.
 
 | `behavior` | Meaning |
 | --- | --- |
 | `"volume"` | Volume slider |
 | `"brightness"` | Brightness slider |
-| `{ seek = { seconds = 5 } }` | Seek. `seconds` is a whole number from 1 to 600, and 5 if you leave it out |
+| `"seek"` | Seek in steps of 5 seconds |
+| `{ seek = { seconds = 10 } }` | Seek in steps of your choice. `seconds` is a whole number from 1 to 600 |
 | `{ buttons = [ ... ] }` | 1 to 10 buttons, each with a `label` and an `action`. The order is left to right, or top to bottom on the left and right edges |
 
 The top edge has these buttons by default: `screenshot`, `play_pause`, `mute`, `mic_mute` and `empty_workspace`. If you write any buttons, they replace all five.
@@ -360,27 +361,44 @@ It is easier to record the samples in the settings window than to write them.
 | `"empty_workspace"` | Empty workspace, or New desktop on Windows |
 | `"launcher"` | Launcher, or Start menu on Windows |
 | `"lock_screen"` | Lock screen |
-| `{ command = { command = "..." } }` | Custom command. The word `command` appears twice, and the text must not be empty |
+| `{ command = "..." }` | Command, a shell command of your own. The text must not be empty |
 
-On Linux a custom command runs with `sh -c`. TODO(windows): what runs a custom command on Windows.
+On Linux a custom command runs with `sh -c`. On Windows it runs with `cmd /C`, without a console window. Put a command with backslashes in single quotes, as in `{ command = 'start C:\Windows' }`. If a command fails within its first five seconds, the overlay says so.
+
+While the screen is locked, or another user's session is on it, Rimkey still changes volume, brightness and playback. It refuses custom commands, Screenshot, Launcher, Lock screen and Empty workspace.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `rimkey daemon` | Runs the background part, which handles the touchpad and draws the overlay |
+| `rimkey settings` | Opens the settings window |
+| `rimkey --help` | Lists the commands and options |
+| `rimkey --version` | Shows the version |
+
+`rimkey daemon` has these options:
+
+| Option | What it does |
+| --- | --- |
+| `--dry-run` | Prints what Rimkey would do and runs no action. It shows no overlay, and still takes the touchpad while you hold the trigger key |
+| `--touchpad PATH` | Uses only this touchpad, such as `/dev/input/event5`. Linux only |
+| `--keyboard PATH` | Uses only this keyboard. Linux only |
 
 ## Troubleshooting
 
-On Linux, the log usually says what is wrong:
+### Linux
+
+The log usually says what is wrong:
 
 ```sh
 journalctl --user -u rimkey.service -e
 ```
 
-### Linux
-
 **"Rimkey may not read the touchpad and keyboard" or "Rimkey may not use /dev/uinput".** Do [step 1 of the installation](#1-allow-rimkey-to-use-the-touchpad), restart the computer, and check that `id -nG` lists `input`.
 
 **"The kernel module uinput is not loaded".** Run the two commands that come with the message.
 
-**The overlay appears slowly.** On Hyprland, [turn off the fade](#3-on-hyprland-turn-off-the-fade). You can also lower the overlay delay.
-
-**The overlay never appears.** Look at the top of the settings window. It says "Running", or tells you how to start Rimkey. If it is running, take all fingers off the touchpad and hold only the trigger key. Rimkey waits while a finger is down, and does nothing if another key was already held.
+**The overlay appears slowly.** On Hyprland, [turn off the fade](#3-on-hyprland-turn-off-the-fade). You can also lower the delay on the space bar in the settings window.
 
 **Moving windows with Alt and the touchpad no longer works.** The trigger key takes the touchpad from every other program. Choose a trigger key that you do not use together with the touchpad.
 
@@ -388,13 +406,11 @@ journalctl --user -u rimkey.service -e
 
 **"Rimkey may not change the brightness".** Run `brightnessctl set 5%-` in a terminal. If that fails too, the problem is in the setup of `brightnessctl`.
 
-**"The screen is locked".** While the screen is locked, only the sliders and the sound and media actions work.
-
-**"Another program is using the touchpad".** Something else has taken it. A Rimkey settings window that is recording a shape does that too.
+**"Empty workspace works only on Hyprland".** Use a custom command that does the same in your compositor.
 
 **The wrong touchpad is used.** Rimkey takes the first one it finds. Start it with `rimkey daemon --touchpad /dev/input/eventN` to choose. The log names the touchpad and keyboards in use.
 
-To see what Rimkey makes of your touches without running any action, stop the service and start a dry run. It prints every step, shows no overlay, and still takes the touchpad while you hold the trigger key. Ctrl+C ends it.
+To see what Rimkey makes of your touches without running any action, stop the service and start a dry run. Ctrl+C ends it.
 
 ```sh
 systemctl --user stop rimkey.service
@@ -403,9 +419,31 @@ rimkey daemon --dry-run
 
 ### Windows
 
-TODO(windows): where to find messages or a log, and the common problems.
+If Rimkey cannot start, it says why in a message box. Later problems appear in the overlay for three seconds. There is no log file. To see the log, quit Rimkey from its icon beside the clock and start it from PowerShell:
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\Rimkey\rimkey.exe" daemon
+```
+
+**"Rimkey needs a precision touchpad and Windows reports none".** Check that the touchpad is switched on, and look for a precision touchpad driver from the maker of the computer. If there is none, Rimkey cannot use this touchpad.
+
+**Nothing happens in one particular program.** The program may run as administrator. Windows does not let Rimkey see keys while such a window is in front.
+
+**Rimkey does not start at login.** Right-click its icon beside the clock and tick **Start at login**. It counts as off if you switched Rimkey off under **Startup** in the Windows settings.
+
+**The page scrolls while you use Rimkey with two fingers.** Use one finger. Rimkey cannot keep two-finger scrolling from every program.
+
+**The installer says "Rimkey is still open".** The settings window has changes that are not saved. Save or discard them, then choose **Retry**.
 
 ### Both
+
+**The overlay never appears.** Look at the bottom of the settings window. It says "Running", or tells you how to start Rimkey. If it is running, take all fingers off the touchpad and hold only the trigger key. Rimkey waits while a finger is down, and does nothing if another key was already held.
+
+**"The screen is locked".** The [actions that reach beyond sound and media](#actions) are refused then.
+
+**"Another program is using the touchpad".** Something else has taken it. A Rimkey settings window that is recording a shape does that too.
+
+**"This screen has no brightness control".** Rimkey changes the brightness of a built-in screen only.
 
 **"No match" for a shape.** Use **Test shapes** in the settings window, then **Record again** for the shape that fails.
 
