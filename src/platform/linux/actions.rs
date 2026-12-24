@@ -907,6 +907,7 @@ mod tests {
                 "Another session is on the screen",
             ),
             ("", "false", "", "Another session is on the screen"),
+            ("Active=yes", "false", "", locked),
         ] {
             write("session", session);
             write("hyprland", hyprland);
