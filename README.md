@@ -61,12 +61,13 @@ On Windows, brightness on a real laptop screen and the use of two monitors are n
 
 ## Install on Linux
 
+Rimkey needs a Wayland compositor with the `wlr-layer-shell` protocol, such as Hyprland. GNOME does not have it, and GNOME is the default desktop of Ubuntu. Without Wayland, or without the layer shell, `rimkey daemon` stops at once with a message that says so. See [what has been tested](#what-has-been-tested).
+
 No version has been released yet, so you build Rimkey yourself.
 
 ### What you need
 
 - A laptop touchpad that reports each finger separately. Mice do not work.
-- A Wayland compositor with the `wlr-layer-shell` protocol. See [what has been tested](#what-has-been-tested).
 - systemd. Rimkey uses it to start at login and to check whether the screen is locked.
 - The tools for the actions you want to use:
 
@@ -75,16 +76,20 @@ No version has been released yet, so you build Rimkey yourself.
 | Volume, Mute, Mic mute | `wpctl`, from WirePlumber, with PipeWire running |
 | Brightness | `brightnessctl` |
 | Seek, Play/Pause, Next track, Previous track | `playerctl` |
-| Screenshot | `slurp`, `grim`, and `wl-copy` from wl-clipboard |
+| Screenshot | `slurp`, `grim`, `wl-copy` from wl-clipboard, and `xdg-user-dirs`. Run `xdg-user-dirs-update` once, so that your Pictures folder is set |
 | Launcher | `rofi`, `fuzzel` or `wofi`. The first one found is used, in that order |
-| Lock screen | `hypridle` or `swayidle` if one of them is running, otherwise `hyprlock` |
-| Empty workspace | Hyprland, with a Lua config or with the classic `hyprland.conf` |
+| Lock screen | `hypridle` or `swayidle` with a lock command, or `hyprlock` |
+| Empty workspace | Hyprland, with a Lua config or with the classic `hyprland.conf`. Elsewhere, use a custom command that does the same in your compositor |
+
+On Arch, these packages give you all the tools: `wireplumber brightnessctl playerctl slurp grim wl-clipboard fuzzel hyprlock hypridle xdg-user-dirs`. You can take `rofi` or `wofi` instead of `fuzzel`.
 
 A missing tool only affects its own action. Rimkey then shows a message such as "playerctl is not installed".
 
+Lock screen asks a running `hypridle` or `swayidle` to lock, through `loginctl lock-session`. That works only if it has a lock command: `lock_cmd` in hypridle, or `lock` in swayidle. If neither runs, or the screen does not lock within three seconds, Rimkey starts `hyprlock`. If the screen still does not lock, the overlay says so. On KDE Plasma, which has its own lock screen, use a custom command instead: `{ command = "loginctl lock-session" }`.
+
 ### 1. Allow Rimkey to use the touchpad
 
-Rimkey reads the touchpad and keyboard directly from the kernel, and uses `/dev/uinput` to [press one key](#how-it-works-and-what-it-does-with-your-keys). By default, Linux allows a normal user neither.
+Rimkey reads the touchpad and keyboard directly from the kernel. It also [writes a few events](#how-it-works-and-what-it-does-with-your-keys) into the touchpad, and uses `/dev/uinput` to press one key. By default, Linux allows a normal user none of this.
 
 **Know this first:** this permission is not limited to Rimkey. After the change, every program you run can read all your keys, passwords included, and can press keys itself. You can [undo it](#undo-the-permission) at any time.
 
@@ -102,29 +107,70 @@ The second command may not be needed. If `ls -l /dev/uinput` already shows `crw-
 
 #### Undo the permission
 
+Stay in the `input` group if another program needs it. Otherwise, these commands undo the change:
+
 ```sh
 sudo gpasswd -d $USER input
 sudo rm /etc/udev/rules.d/60-rimkey.rules
 ```
 
-Then log out and back in. Rimkey does not work after this. Stay in the `input` group if another program needs it.
+Then log out and back in. Rimkey does not work after this.
 
 ### 2. Build and install
 
-You need a current stable [Rust](https://rustup.rs) (1.89 is the oldest its dependencies accept, 1.100 is what it was built with), `make`, a C compiler, `pkg-config`, and the development files of xkbcommon. Those are in `libxkbcommon-dev` on Debian and Ubuntu, `libxkbcommon-devel` on Fedora and `libxkbcommon` on Arch.
+You need Rust 1.89 or newer, from [rustup](https://rustup.rs). Do not use the cargo of your distribution: Ubuntu 24.04 has 1.75, which is too old for Rimkey. You also need `make`, a C compiler, `pkg-config`, `git` and the development files of xkbcommon. These commands install them:
+
+```sh
+# Arch
+sudo pacman -S --needed base-devel git rustup libxkbcommon
+rustup default stable
+
+# Ubuntu
+sudo apt install build-essential pkg-config libxkbcommon-dev git curl
+
+# Fedora
+sudo dnf install make gcc pkgconf-pkg-config libxkbcommon-devel git
+```
+
+On Ubuntu and Fedora, then install Rust with the command on [rustup.rs](https://rustup.rs).
+
+When it runs, Rimkey also needs the libraries of Wayland and xkbcommon: `wayland libxkbcommon` on Arch, `libwayland-client0 libxkbcommon0` on Ubuntu, and `libwayland-client libxkbcommon` on Fedora.
 
 Clone this repository with `git`. Then run this in its folder:
 
 ```sh
-make install
+make && make install
 systemctl --user enable --now rimkey.service
 ```
 
-`make install` puts everything under `~/.local` and does not need `sudo`. To type `rimkey` in a terminal, you need `~/.local/bin` in your `PATH`.
+`make` builds Rimkey. `make install` puts everything under `~/.local` and does not need `sudo`. A release archive, once there is one, holds the built program, so there you run only `make install`. To type `rimkey` in a terminal, you need `~/.local/bin` in your `PATH`.
 
-Do not install Rimkey with `cargo install` from crates.io. It needs patched copies of two libraries, which are in [`vendor/`](vendor), and such an installation would leave the patches out.
+Do not use `cargo install`. `make install` also installs the service, the launcher entry and the icon.
 
-The service starts together with `graphical-session.target`. It also needs `WAYLAND_DISPLAY` in the environment of your systemd user session. If your compositor does not take care of both, skip the `systemctl` command and let your compositor run `~/.local/bin/rimkey daemon` at login.
+#### Start at login
+
+The service starts together with `graphical-session.target`. It also needs `WAYLAND_DISPLAY` in the environment of your systemd user session. To check both:
+
+```sh
+systemctl --user is-active graphical-session.target
+systemctl --user show-environment | grep WAYLAND
+```
+
+The first command must print `active`, and the second a line with `WAYLAND_DISPLAY`. If not, skip the `systemctl --user enable` command and let your compositor start Rimkey. On Hyprland with a Lua config, add this to `~/.config/hypr/hyprland.lua`. It follows the default config of Hyprland 0.57 and has not been tested with Rimkey:
+
+```lua
+hl.on("hyprland.start", function()
+  hl.exec_cmd("~/.local/bin/rimkey daemon")
+end)
+```
+
+With the classic `hyprland.conf`, add this line:
+
+```ini
+exec-once = ~/.local/bin/rimkey daemon
+```
+
+If you install with another `PREFIX`, such as `/opt`, or your `XDG_DATA_HOME` is not `~/.local/share`, systemd does not find the service, so let your compositor start Rimkey then too.
 
 ### 3. On Hyprland, turn off the fade
 
@@ -150,7 +196,7 @@ To update, run this in the folder of the repository:
 
 ```sh
 git pull
-make install
+make && make install
 systemctl --user daemon-reload
 systemctl --user restart rimkey.service
 ```
@@ -161,8 +207,8 @@ systemctl --user restart rimkey.service
 
 You need:
 
-- 64-bit Windows. The installer refuses anything older than Windows 10 version 1809. See [what has been tested](#what-has-been-tested).
-- A precision touchpad, the kind that Windows reads with its own driver. Rimkey does not see other touchpads, because their drivers show them to Windows as a mouse. If Rimkey finds no precision touchpad, it says so when it starts.
+- 64-bit Windows on an x64 processor. The installer refuses anything older than Windows 10 version 1809. Windows on Arm may install it under emulation, but that is untested. See [what has been tested](#what-has-been-tested).
+- A precision touchpad, the kind that Windows reads with its own driver. Rimkey does not see other touchpads, because their drivers show them to Windows as a mouse.
 
 You do not need to install any other tools. Every action uses parts of Windows itself.
 
@@ -181,6 +227,8 @@ Some names are different on Windows:
 | Empty workspace | New desktop |
 | Launcher | Start menu |
 | Super | Win |
+
+The pictures in this README show the Linux names.
 
 To update, run the newer installer. It closes Rimkey, replaces it and keeps your settings. If the settings window has changes you have not saved, the installer asks you to save or discard them first.
 
@@ -342,7 +390,7 @@ On a touchpad less than 100 mm wide or 50 mm high, the default sizes shrink in p
 
 The top edge has these buttons by default: `screenshot`, `play_pause`, `mute`, `mic_mute` and `empty_workspace`. If you write any buttons, they replace all five.
 
-### Shapes
+### Shapes in the file
 
 Each `[[shapes]]` is one shape. If you write any, they replace the circle, the tick and the Z. `shapes = []` at the top of the file gives you none.
 
@@ -370,9 +418,9 @@ It is easier to record the samples in the settings window than to write them.
 | `"lock_screen"` | Lock screen |
 | `{ command = "..." }` | Command, a shell command of your own. The text must not be empty |
 
-On Linux a custom command runs with `sh -c`. On Windows it runs with `cmd /C`, without a console window. Put a command with backslashes in single quotes, as in `{ command = 'start C:\Windows' }`. If a command fails within its first five seconds, the overlay says so.
+On Linux a custom command runs with `sh -c`. On Windows it runs as `cmd.exe /D /S /C "<command>"`, without a console window. Put a command with backslashes in single quotes, as in `{ command = 'start C:\Windows' }`. If a command fails within its first five seconds, the overlay says so.
 
-While the screen is locked, or another user's session is on it, Rimkey still changes volume, brightness and playback. It refuses custom commands, Screenshot, Launcher, Lock screen and Empty workspace.
+While the screen is locked, or another user's session is on it, Rimkey still changes volume, brightness and the playback position, and still runs Mute, Play/Pause, Next track, Previous track and Lock screen. It refuses Mic mute, Screenshot, Launcher, Empty workspace and custom commands. If Rimkey cannot tell whether the screen is locked, it refuses them too.
 
 ## Commands
 
@@ -405,15 +453,15 @@ journalctl --user -u rimkey.service -e
 
 **"The kernel module uinput is not loaded".** Run the two commands that come with the message.
 
+**"Rimkey needs a Wayland session" or "Rimkey cannot work on this desktop".** You are on X11, or on a desktop without the layer shell, such as GNOME. See [Install on Linux](#install-on-linux).
+
 **The overlay appears slowly.** On Hyprland, [turn off the fade](#3-on-hyprland-turn-off-the-fade). You can also lower the delay on the space bar in the settings window.
 
 **Moving windows with Alt and the touchpad no longer works.** The trigger key takes the touchpad from every other program. Choose a trigger key that you do not use together with the touchpad.
 
 **A button or shape shows a message such as "grim is not installed".** Install [the tool it needs](#what-you-need), or use a custom command.
 
-**"Rimkey may not change the brightness".** Run `brightnessctl set 5%-` in a terminal. If that fails too, the problem is in the setup of `brightnessctl`.
-
-**"Empty workspace works only on Hyprland".** Use a custom command that does the same in your compositor.
+**"Rimkey may not change the brightness".** Run `brightnessctl -c backlight set 5%-` in a terminal. If that fails too, the problem is in the setup of `brightnessctl`.
 
 **The wrong touchpad is used.** Rimkey takes the first one it finds. Start it with `rimkey daemon --touchpad /dev/input/eventN` to choose. The log names the touchpad and keyboards in use.
 
@@ -438,21 +486,15 @@ If Rimkey cannot start, it says why in a message box. Later problems appear in t
 
 **Rimkey does not start at login.** Right-click its icon beside the clock and tick **Start at login**. It counts as off if you switched Rimkey off under **Startup** in the Windows settings.
 
-**The page scrolls while you use Rimkey with two fingers.** Use one finger. Rimkey cannot keep two-finger scrolling from every program.
-
 **The installer says "Rimkey is still open".** The settings window has changes that are not saved. Save or discard them, then choose **Retry**.
 
 ### Both
 
 **The overlay never appears.** Look at the bottom of the settings window. It says "Running", or tells you how to start Rimkey. If it is running, take all fingers off the touchpad and hold only the trigger key. Rimkey waits while a finger is down, and does nothing if another key was already held.
 
-**"The screen is locked".** The [actions that reach beyond sound and media](#actions) are refused then.
+**"The screen is locked".** Some actions are refused while the screen is locked. [Actions](#actions) says which.
 
 **"Another program is using the touchpad".** Something else has taken it. A Rimkey settings window that is recording a shape does that too.
-
-**"This screen has no brightness control".** Rimkey changes the brightness of a built-in screen only.
-
-**"No match" for a shape.** Use **Test shapes** in the settings window, then **Record again** for the shape that fails.
 
 **A message that starts with "Config".** The configuration file has a mistake, and the message gives the line if it can. A running Rimkey keeps the old settings until you correct it. Rimkey does not start with a broken file. The settings window shows the full message and can replace the file with the defaults.
 
@@ -464,8 +506,8 @@ Rimkey has to notice when you hold the trigger key, and when you press any other
 
 - It reads key presses and releases from every keyboard. It does not take them away, so your programs get them as usual. There is one exception, on Windows with Menu as the trigger key: if you touched the touchpad while you held it, Rimkey keeps the release of the Menu key from other programs, so that no context menu opens.
 - It remembers only which keys are held at this moment, and forgets each one when you release it.
-- It uses this for three questions: did the trigger key go down, did it come up, and is any other key pressed or held. On Windows it also uses it to put keys such as Alt or Ctrl back as you hold them after it pressed a shortcut.
-- It never writes keys to a file or to the log, never shows them and never passes them on.
+- It uses this for three questions: did the trigger key go down, did it come up, and is any other key pressed or held.
+- It never writes keys to a file or to the log, never shows them and never sends them anywhere. The keys that Rimkey presses itself are listed below.
 
 Rimkey makes no network connections. Commands you add yourself can do whatever you tell them to.
 
@@ -477,17 +519,27 @@ Rimkey reads the keyboards and the touchpad from the kernel. The keys you type o
 
 It takes the touchpad from the pointer only while the trigger key is held, and gives it back when no finger is on it. If Rimkey ends or crashes, the kernel gives the touchpad back.
 
-Rimkey presses one key itself. The first time you touch the touchpad while you hold the trigger key, it taps Muhenkan, a key from Japanese keyboards. Without that, a program could take the press of Alt alone as a command to open its menu.
+Rimkey presses one key itself, through `/dev/uinput`. The first time you touch the touchpad while you hold the trigger key, it taps Muhenkan, a key from Japanese keyboards. Without that, a program could take the press of Alt alone as a command to open its menu.
+
+It also writes into the touchpad device itself, so that your compositor does not lose track of your fingers. It writes no keys there.
+
+- Before it takes the touchpad, it lifts a palm that rests on it. The palm counts as a new touch the next time the touchpad reports it.
+- When it gives the touchpad back, it first sets the touchpad back to the state your compositor last saw. The next report of the touchpad then tells the compositor where every finger is now, including fingers that landed or lifted in the meantime.
+- Then it repeats for each finger slot whether its touch is a finger or a palm.
 
 ### On Windows
 
-Rimkey reads the keyboards and the touchpad through Raw Input, a part of Windows. While a window that runs as administrator is in front, Windows keeps the keys from Rimkey, so nothing happens.
+Rimkey reads the keyboards and the touchpad through Raw Input, a part of Windows.
 
-Windows does not let a program take the touchpad. Instead, while the trigger key is held, Rimkey holds back the pointer movement, clicks and scrolling that come from the touchpad. A mouse still works. It stops at most two seconds after you release the key. If Rimkey ends or crashes, Windows removes this by itself. Some touchpad input gets past it. See [Limits](#limits).
+Windows does not let a program take the touchpad. Instead, while the trigger key is held, Rimkey holds back the pointer movement, clicks and scrolling that come from the touchpad. A mouse still works. It stops at most two seconds after you lift your last finger and release the key. If Rimkey ends or crashes, Windows removes this by itself. Some touchpad input gets past it. See [Limits](#limits).
 
-Instead of Muhenkan it taps a key code that no keyboard has. It also presses keys for two actions: Win for Start menu, and Ctrl+Win+D for New desktop. The trigger key counts as released for that moment.
+Rimkey presses keys in these cases:
 
-[GLOSSARY.md](GLOSSARY.md) explains the names used in the code, and [docs/adr](docs/adr) records why it is written in Rust with iced.
+- The first time you touch the touchpad while you hold the trigger key, it taps the key code 0xE8, which no keyboard has. It does what Muhenkan does on Linux.
+- For Start menu it presses Win, and for New desktop Ctrl+Win+D. Around that shortcut it lifts every Alt, Ctrl, Shift and Win key you hold, and presses it again afterwards, so that the held keys do not turn it into another shortcut. If it lifts any, it also taps 0xE8 before and after, so that no menu opens.
+- When you release a key and Windows still takes Alt, Ctrl, Shift or Win for held although no keyboard holds it, Rimkey sends the release of that key, so that it does not stay stuck.
+
+[GLOSSARY.md](GLOSSARY.md) explains the names used in the code. [docs/adr](docs/adr) records the main decisions: Rust and iced, the settings layout, the patched softbuffer and iced_tiny_skia, the dual licence and CI-built releases, evdev and the input group, and strict shape matching.
 
 ## Build and test
 
@@ -514,12 +566,14 @@ cargo run --example overlay -- demo
 
 You need [Rust](https://rustup.rs), the Visual Studio Build Tools with the C++ workload, which the Rust installer offers, and [Inno Setup](https://jrsoftware.org/isinfo.php) 6.3 or newer for the installer.
 
-Clone this repository. Then run this in its folder, in PowerShell:
+Git is not part of Windows. Clone this repository with Git if you have it, or download it from GitHub as a ZIP file and unpack it. Then run this in its folder, in PowerShell:
 
 ```powershell
 cargo build --release --locked
 & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=0.1.0" packaging\windows\rimkey.iss
 ```
+
+If you installed Inno Setup for yourself only, `ISCC.exe` is in `%LOCALAPPDATA%\Programs\Inno Setup 6` instead.
 
 `0.1.0` is the version in `Cargo.toml`. The program is then at `target\release\rimkey.exe` and the installer at `target\release\rimkey-0.1.0-setup.exe`. `cargo test --locked` works on Windows too, without the tests in `tests/daemon.rs`.
 
@@ -530,26 +584,27 @@ cargo build --release --locked
 - Rimkey uses one touchpad at a time. The settings window always uses the first one it finds, also for recording.
 - While you hold the trigger key, the touchpad does not scroll, click or move the pointer. On Windows there are exceptions, listed below.
 - The canvas is only for shapes. A shape is one stroke with one finger.
-- Shape matching has so far been tuned on simulated strokes.
 - Brightness works on built-in screens, not on external monitors.
 
 ### Linux
 
-- Only tried on Hyprland. See [what has been tested](#what-has-been-tested).
-- Empty workspace works only on Hyprland. Elsewhere, use a custom command.
 - The screenshot depends on `grim`, which does not work on every compositor.
 - The trigger key is the physical key. If you swapped keys in your compositor, Rimkey does not know about it.
 
 ### Windows
 
-- Not tested on a real laptop, on Windows 10, with a real screen brightness control or with two monitors.
-- Only precision touchpads work.
 - Gestures with three or four fingers still reach Windows while you hold the trigger key.
-- Scrolling with two fingers still scrolls some programs while you hold the trigger key.
-- Nothing happens while a window that runs as administrator is in front.
-- `--touchpad` and `--keyboard` do not work.
-- The installer is not signed.
+- Scrolling with two fingers still scrolls some programs while you hold the trigger key. Use one finger.
 
 ## Licence
 
-Rimkey is under the MIT licence. See [LICENSE](LICENSE). The licences of the libraries and fonts it ships are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+Rimkey is licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT licence ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Rimkey by you, as defined in the Apache-2.0 licence, shall be dual-licensed as above, without any additional terms or conditions.
+
+The licences of the libraries and fonts Rimkey ships are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
