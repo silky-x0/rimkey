@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, SendError, Sender, channel};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use iced::futures::channel::mpsc::UnboundedSender;
 
@@ -13,6 +13,8 @@ use crate::overlay::{Event, Status};
 
 /// How long anything that only asks another program may take.
 pub const ANSWER_TIME: Duration = Duration::from_secs(2);
+/// Ends the message when that time is over. The jobs that waited meanwhile are then dropped.
+pub const NO_ANSWER: &str = "does not answer";
 
 pub type Events = UnboundedSender<Event>;
 /// `None` if the status comes later or not at all.
@@ -73,13 +75,14 @@ fn work(jobs: &Receiver<Job>, events: &Events) {
             let Some(job) = queue.pop_front() else {
                 break;
             };
-            let started = Instant::now();
-            report(events, worker.perform(job, events));
-            if started.elapsed() >= ANSWER_TIME {
-                // What waited behind a stuck tool would come as a surprise now.
-                queue.clear();
-                jobs.try_iter().for_each(drop);
+            let mut done = worker.perform(job, events);
+            if let Err(problem) = &mut done
+                && problem.ends_with(NO_ANSWER)
+            {
+                jobs.try_iter().for_each(|job| enqueue(&mut queue, job));
+                *problem += &drop_waiting(&mut queue);
             }
+            report(events, done);
         }
     }
 }
@@ -96,6 +99,35 @@ fn enqueue(queue: &mut VecDeque<Job>, job: Job) {
         ) if level == same => *percent += more,
         (Some(Job::Seek { seconds }), Job::Seek { seconds: more }) => *seconds += more,
         _ => queue.push_back(job),
+    }
+}
+
+/// What waited behind a stuck tool would come as a surprise now. Only a lock is never late. Returns
+/// the end of the message.
+fn drop_waiting(queue: &mut VecDeque<Job>) -> String {
+    let mut dropped: Vec<String> = Vec::new();
+    queue.retain(|job| {
+        let name = match job {
+            Job::Run {
+                action: Action::LockScreen,
+                ..
+            } => return true,
+            Job::Run { name, .. } => name,
+            Job::Seek { .. } => "seek",
+            Job::Adjust { level, .. } => match level {
+                Level::Volume => "volume",
+                Level::Brightness => "brightness",
+            },
+        };
+        if !dropped.iter().any(|known| known == name) {
+            dropped.push(name.into());
+        }
+        false
+    });
+    if dropped.is_empty() {
+        String::new()
+    } else {
+        format!(", dropped {}", dropped.join(", "))
     }
 }
 
