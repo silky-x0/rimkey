@@ -1,11 +1,14 @@
 //! Runs widgets without a screen, for tests.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::task::{Context, Poll, Wake};
 use std::time::Instant;
 
 use iced::advanced::renderer::{Headless, Style};
 use iced::advanced::widget::operation::Outcome;
 use iced::advanced::{clipboard, widget};
-use iced::futures::{FutureExt, StreamExt, executor::block_on};
+use iced::futures::{StreamExt, executor::block_on};
 use iced::{Color, Element, Event, Point, Rectangle, Renderer, Size, Task, Theme, mouse, window};
 use iced_runtime::user_interface::{Cache, UserInterface};
 use iced_runtime::{Action, task};
@@ -33,8 +36,19 @@ pub fn load_fonts() {
     }
 }
 
+struct Woken(AtomicBool);
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Relaxed);
+    }
+}
+
 pub struct Screen {
     pub renderer: Renderer,
+    pub background: Color,
+    /// Where the pointer is while it draws.
+    pub pointer: Option<Point>,
     size: Size,
     cache: Option<Cache>,
 }
@@ -45,6 +59,8 @@ impl Screen {
         let renderer = block_on(<Renderer as Headless>::new(SANS, 16.0.into(), None));
         Self {
             renderer: renderer.unwrap(),
+            background: BACKGROUND,
+            pointer: None,
             size,
             cache: Some(Cache::new()),
         }
@@ -67,9 +83,10 @@ impl Screen {
         &mut self,
         view: Element<'_, Message>,
         event: &Event,
+        pointer: Option<Point>,
     ) -> (Vec<Message>, iced::event::Status) {
         let mut messages = Vec::new();
-        let cursor = mouse::Cursor::Unavailable;
+        let cursor = pointer.map_or(mouse::Cursor::Unavailable, mouse::Cursor::Available);
         let (_, statuses) = self.with(view, |ui, renderer| {
             let events = std::slice::from_ref(event);
             ui.update(
@@ -90,20 +107,25 @@ impl Screen {
         task: Task<Message>,
     ) -> Vec<Message> {
         let mut messages = Vec::new();
-        let Some(mut actions) = task::into_stream(task) else {
+        let Some(mut actions) = task::into_stream(task).map(StreamExt::fuse) else {
             return messages;
         };
-        while let Some(Some(action)) = actions.next().now_or_never() {
-            match action {
-                Action::Output(message) => messages.push(message),
-                Action::Widget(operation) => self.operate(&view, operation),
-                _ => {}
+        let woken = Arc::new(Woken(AtomicBool::new(true)));
+        let waker = woken.clone().into();
+        let mut context = Context::from_waker(&waker);
+        while woken.0.swap(false, Relaxed) {
+            while let Poll::Ready(Some(action)) = actions.poll_next_unpin(&mut context) {
+                match action {
+                    Action::Output(message) => messages.push(message),
+                    Action::Widget(operation) => self.operate(&view, operation),
+                    _ => {}
+                }
             }
         }
         messages
     }
 
-    fn operate<'a, Message>(
+    pub fn operate<'a, Message>(
         &mut self,
         view: impl Fn() -> Element<'a, Message>,
         operation: Box<dyn widget::Operation>,
@@ -120,7 +142,9 @@ impl Screen {
     }
 
     pub fn draw<Message>(&mut self, view: Element<'_, Message>) -> Picture {
-        let cursor = mouse::Cursor::Unavailable;
+        let cursor = self
+            .pointer
+            .map_or(mouse::Cursor::Unavailable, mouse::Cursor::Available);
         let redraw = Event::Window(window::Event::RedrawRequested(Instant::now()));
         self.with(view, |ui, renderer| {
             let mut messages = Vec::new();
@@ -141,7 +165,7 @@ impl Screen {
         let (width, height) = (self.size.width as u32, self.size.height as u32);
         let pixels = self
             .renderer
-            .screenshot(Size::new(width, height), 1.0, BACKGROUND);
+            .screenshot(Size::new(width, height), 1.0, self.background);
         Picture {
             width: width as usize,
             pixels: pixels
@@ -172,17 +196,6 @@ impl Picture {
             }
         }
         found
-    }
-
-    /// The pixels of `area`.
-    pub fn cut(&self, area: Rectangle) -> Vec<[u8; 3]> {
-        let pixels = self.pixels.iter().enumerate();
-        pixels
-            .filter(|(i, _)| {
-                area.contains(Point::new((i % self.width) as f32, (i / self.width) as f32))
-            })
-            .map(|(_, &pixel)| pixel)
-            .collect()
     }
 
     /// For looking at it: `P6` image data.

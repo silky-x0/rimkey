@@ -8,8 +8,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::platform::app_icon;
 
-/// `#141415`, blue first.
-static TITLE_BAR: COLORREF = COLORREF(0x15_14_14);
+/// `#2b2e31`, blue first.
+static TITLE_BAR: COLORREF = COLORREF(0x31_2e_2b);
 
 /// Gives the open window its icon and title bar colour, and moves it off the taskbar.
 pub fn dress<T: Send + 'static>() -> Task<T> {
