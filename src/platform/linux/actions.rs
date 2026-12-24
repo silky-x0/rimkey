@@ -24,6 +24,8 @@ const LAUNCHERS: [&[&str]; 3] = [
 ];
 /// A command that fails later than this did start, so its exit status says little.
 const START_TIME: Duration = Duration::from_secs(5);
+/// How long the screen may take to lock.
+const LOCK_TIME: Duration = Duration::from_secs(3);
 /// Lockers that do not tell logind that the screen is locked.
 const LOCKERS: [&str; 5] = ["hyprlock", "swaylock", "waylock", "gtklock", "i3lock"];
 
@@ -88,7 +90,14 @@ fn act(name: String, action: Action, events: &Events) -> Done {
             return Ok(Some(Status::Ran(state.into())));
         }
         Action::EmptyWorkspace => empty_workspace()?,
-        Action::LockScreen => lock_screen()?,
+        Action::LockScreen => {
+            let events = events.clone();
+            thread::spawn(move || {
+                let _close = CloseOnPanic(events.clone());
+                report(&events, lock_screen().map(|()| Some(Status::Ran(name))));
+            });
+            return Ok(None);
+        }
         Action::Launcher => open_launcher()?,
         Action::Command { command } => {
             let mut shell = Command::new("sh");
@@ -127,21 +136,34 @@ fn command_problem(name: &str, status: ExitStatus) -> String {
 /// Why Actions that reach beyond sound and media must not run now. Another user may be at the
 /// touchpad.
 fn why_not_usable() -> Result<Option<&'static str>, String> {
-    let unknown = |_: &str| "Cannot tell whether the screen is locked".to_owned();
-    let properties = ["show-session", "auto", "-p", "Active", "-p", "LockedHint"];
-    let session = run("loginctl", &properties, unknown)?;
-    let says = |property: &str| session.lines().any(|line| line == property);
-    if !says("Active=yes") {
+    let session = session()?;
+    if !session.contains(&"Active=yes".to_owned()) {
         return Ok(Some("Another session is on the screen"));
     }
-    let compositor_locked = || match hyprland()? {
-        Some(instance) => {
-            run("hyprctl", &["-i", &instance, "locked"], unknown).map(|a| a != "false")
-        }
-        None => Ok(false),
-    };
-    let locked = !says("LockedHint=no") || compositor_locked()? || is_running(&LOCKERS)?;
+    // Any hint is enough here.
+    let locked = !session.contains(&"LockedHint=no".to_owned())
+        || hyprland_locked()? == Some(true)
+        || is_running(&LOCKERS)?;
     Ok(locked.then_some("The screen is locked"))
+}
+
+fn lock_state_unknown(_: &str) -> String {
+    "Cannot tell whether the screen is locked".into()
+}
+
+fn session() -> Result<Vec<String>, String> {
+    let properties = ["show-session", "auto", "-p", "Active", "-p", "LockedHint"];
+    let session = run("loginctl", &properties, lock_state_unknown)?;
+    Ok(session.lines().map(Into::into).collect())
+}
+
+/// `None` without Hyprland.
+fn hyprland_locked() -> Result<Option<bool>, String> {
+    let Some(instance) = hyprland()? else {
+        return Ok(None);
+    };
+    let locked = run("hyprctl", &["-i", &instance, "locked"], lock_state_unknown)?;
+    Ok(Some(locked != "false"))
 }
 
 /// The running Hyprland, even if Rimkey was not started by it.
@@ -277,13 +299,48 @@ fn step(amount: i32, unit: &str) -> String {
     format!("{}{unit}{sign}", amount.unsigned_abs())
 }
 
-/// `loginctl` only asks: without a daemon that listens, nothing would lock.
+/// Fails unless the screen really gets locked: an idle daemon may have no command for it, and a
+/// locker may start and then give up.
 fn lock_screen() -> Result<(), String> {
-    let problem = |_: &str| "Cannot lock the screen".to_owned();
-    if is_running(&["hypridle", "swayidle"]).unwrap_or(false) {
-        return run("loginctl", &["lock-session"], problem).map(drop);
+    let hinted = || session().map(|session| session.contains(&"LockedHint=yes".to_owned()));
+    let hyprland = hyprland_locked();
+    if hyprland == Ok(Some(true)) || hyprland == Ok(None) && is_running(&LOCKERS) == Ok(true) {
+        return Ok(());
     }
-    launch(Command::new("hyprlock"), |_, _| {}).map_err(|error| cannot_start("hyprlock", &error))
+    // One that is there already is out of date.
+    let trust_hint = hyprland == Ok(None) && hinted() == Ok(false);
+    let is_locked = || match hyprland_locked()? {
+        Some(locked) => Ok(locked),
+        None => Ok(is_running(&LOCKERS)? || trust_hint && hinted()?),
+    };
+
+    let problem = |_: &str| "Cannot lock the screen".to_owned();
+    if is_running(&["hypridle", "swayidle"]) == Ok(true)
+        && run("loginctl", &["lock-session"], problem).is_ok()
+        && wait_for_lock(is_locked).is_ok()
+    {
+        return Ok(());
+    }
+    launch(Command::new("hyprlock"), |_, _| {})
+        .map_err(|error| cannot_start("hyprlock", &error))?;
+    wait_for_lock(is_locked)
+}
+
+/// It must be seen locked twice, because a locker that gives up also runs for a moment.
+fn wait_for_lock(is_locked: impl Fn() -> Result<bool, String>) -> Result<(), String> {
+    let deadline = Instant::now() + LOCK_TIME;
+    let mut was_locked = false;
+    loop {
+        let locked = is_locked();
+        if was_locked && locked == Ok(true) {
+            return Ok(());
+        }
+        was_locked = locked == Ok(true);
+        if Instant::now() >= deadline {
+            return Err(locked.err().unwrap_or("The screen did not lock".into()));
+        }
+        thread::sleep(LOCK_TIME / 6);
+    }
 }
 
 fn open_launcher() -> Result<(), String> {
@@ -653,14 +710,15 @@ mod tests {
         let slow = "/bin/sleep 0.8;";
         let loginctl =
             format!("[ -e stuck ] && /bin/sleep 60; {slow} echo Active=yes; echo LockedHint=no");
-        let hyprctl =
-            format!("{slow} [ $1 = instances ] && echo instance test: || echo false; exit 0");
+        let hyprctl = format!(
+            "{slow} [ $1 = instances ] && echo instance test: || {{ [ -e locked ] && echo true || echo false; }}"
+        );
         let programs = [
             ("loginctl", loginctl.as_str()),
             ("hyprctl", &hyprctl),
             ("ps", ""),
             ("sh", ""),
-            ("hyprlock", ""),
+            ("hyprlock", ": > locked"),
         ];
         let test = "a_slow_job_drops_nothing_and_a_stuck_one_never_a_lock";
         let Some(folder) = with_programs(test, &programs) else {
@@ -688,13 +746,18 @@ mod tests {
 
     #[test]
     fn a_panic_in_a_worker_ends_the_overlay() {
-        let too_much = format!("echo x,backlight,1,1%,{}", i64::MAX);
-        let programs = [("brightnessctl", too_much.as_str())];
-        let Some(_) = with_programs("a_panic_in_a_worker_ends_the_overlay", &programs) else {
+        let Some(_) = with_programs("a_panic_in_a_worker_ends_the_overlay", &[]) else {
             return;
         };
         let mut rig = Rig::new();
-        rig.send(brightness(2));
+        // Without a limit left, the thread that locks the screen cannot start.
+        let none = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `none` outlives the call.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &none) }, 0);
+        rig.run("Lock", Action::LockScreen);
         let start = Instant::now();
         while !matches!(rig.statuses.try_recv(), Err(error) if error.is_closed()) {
             assert!(start.elapsed() < Duration::from_secs(20), "still open");
@@ -707,6 +770,7 @@ mod tests {
         let log = "echo start >> calls; /bin/sleep 0.1; echo end >> calls;";
         let wpctl = format!("{log} echo Volume: 0.40");
         let programs = [("wpctl", wpctl.as_str()), ("playerctl", log)];
+        let programs = [&programs[..], &UNLOCKED].concat();
         let Some(folder) = with_programs("jobs_for_one_tool_never_overlap", &programs) else {
             return;
         };
@@ -853,7 +917,7 @@ mod tests {
                 Action::Screenshot,
                 Action::Launcher,
                 Action::EmptyWorkspace,
-                Action::LockScreen,
+                Action::MicMute,
             ] {
                 rig.run("Tap", action.clone());
                 assert_eq!(rig.status(), failed(problem), "{action:?} in {session}");
@@ -873,26 +937,78 @@ mod tests {
         write("calls", "");
         write("session", unlocked);
         write("instances", "");
-        write("programs", "swaylockish\nhypridle");
+        write("programs", "swaylockish");
         let mut rig = Rig::new();
         rig.run("Tap", command("true"));
         assert_eq!(rig.status(), Status::Ran("Tap".into()));
-        rig.run("Tap", Action::LockScreen);
-        assert_eq!(rig.status(), Status::Ran("Tap".into()));
-        write("programs", "");
         std::fs::remove_file(folder.join("loginctl")).unwrap();
-        rig.run("Tap", command("true"));
-        assert_eq!(rig.status(), failed("loginctl is not installed"));
-        rig.run("Tap", Action::LockScreen);
-        assert_eq!(rig.status(), Status::Ran("Tap".into()));
+        for action in [command("true"), Action::MicMute] {
+            rig.run("Tap", action);
+            assert_eq!(rig.status(), failed("loginctl is not installed"));
+        }
         assert_eq!(rig.rest(), []);
-        let start = Instant::now();
-        while !std::fs::read_to_string(folder.join("calls"))
-            .unwrap()
-            .ends_with("lock-session\nhyprlock\n")
-        {
-            assert!(start.elapsed() < Duration::from_secs(20), "not locked");
-            thread::sleep(Duration::from_millis(5));
+    }
+
+    #[test]
+    fn a_lock_counts_only_when_the_screen_is_locked() {
+        let programs = [
+            (
+                "loginctl",
+                "[ $1 = lock-session ] || { echo Active=yes; [ -e hint ] && echo LockedHint=yes || echo LockedHint=no; exit; }
+                 echo asked >> calls; [ -e refuses ] && exit 1; [ -e has_command ] && : > locked; [ -e hints ] && : > hint; exit 0",
+            ),
+            (
+                "hyprctl",
+                "[ $1 = instances ] && { [ -e hyprland ] && echo instance test:; exit 0; }
+                 [ -e locked ] && echo true || echo false",
+            ),
+            ("ps", "[ -e idle_daemon ] && echo hypridle; [ -e runs ] && echo hyprlock; exit 0"),
+            (
+                "hyprlock",
+                "echo hyprlock >> calls; : > runs
+                 [ -e gives_up ] && { /bin/sleep 0.2; /bin/rm runs; exit 1; }; : > locked",
+            ),
+            ("sh", ""),
+        ];
+        let test = "a_lock_counts_only_when_the_screen_is_locked";
+        let Some(folder) = with_programs(test, &programs) else {
+            return;
+        };
+        for (files, locks, called) in [
+            ("hyprland idle_daemon has_command", true, "asked\n"),
+            ("hyprland idle_daemon", true, "asked\nhyprlock\n"),
+            ("hyprland idle_daemon refuses", true, "asked\nhyprlock\n"),
+            ("hyprland hint", true, "hyprlock\n"),
+            ("hyprland gives_up", false, "hyprlock\n"),
+            ("hyprland locked", true, ""),
+            ("", true, "hyprlock\n"),
+            ("idle_daemon hints", true, "asked\n"),
+            ("gives_up hint", false, "hyprlock\n"),
+            ("runs", true, ""),
+        ] {
+            for file in files.split_whitespace().chain(["calls"]) {
+                std::fs::write(folder.join(file), "").unwrap();
+            }
+            let mut rig = Rig::new();
+            rig.run("Lock", Action::LockScreen);
+            if files == "hyprland idle_daemon" {
+                rig.run("Other", command("true"));
+                assert_eq!(rig.status(), Status::Ran("Other".into()), "held up");
+            }
+            let expected = if locks {
+                Status::Ran("Lock".into())
+            } else {
+                failed("The screen did not lock")
+            };
+            assert_eq!(rig.status(), expected, "{files:?}");
+            let calls = std::fs::read_to_string(folder.join("calls")).unwrap();
+            assert_eq!(calls, called, "{files:?}");
+            for file in std::fs::read_dir(&folder).unwrap().flatten() {
+                let is_stand_in = file.metadata().unwrap().permissions().mode() & 0o100 != 0;
+                if !is_stand_in && file.file_name() != "entered" {
+                    std::fs::remove_file(file.path()).unwrap();
+                }
+            }
         }
     }
 
@@ -934,6 +1050,7 @@ mod tests {
             "[ $1 = set-mute ] && { [ -e on ] && /bin/rm on || : > on; exit 0; }
              [ -e on ] && echo 'Volume: 0.94 [MUTED]' || echo Volume: 0.94",
         )];
+        let programs = [&programs[..], &UNLOCKED].concat();
         let test = "the_microphone_state_is_named_whatever_the_button_is_called";
         let Some(_) = with_programs(test, &programs) else {
             return;
