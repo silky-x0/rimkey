@@ -1,4 +1,5 @@
 PREFIX ?= $(HOME)/.local
+$(if $(word 2,x$(PREFIX)x$(DESTDIR)x),$(error PREFIX and DESTDIR may not contain spaces))
 bindir = $(PREFIX)/bin
 datadir = $(PREFIX)/share
 licensedir = $(datadir)/licenses/rimkey
@@ -11,15 +12,9 @@ files = \
 	$(licensedir)/LICENSE \
 	$(licensedir)/THIRD-PARTY-NOTICES.txt
 
-.DEFAULT_GOAL = install
-
 # A release archive has the built program and no source.
-ifneq ($(wildcard Cargo.toml),)
-target = $(or $(CARGO_TARGET_DIR),target)
-install: build
-else
-target = target
-endif
+target = $(if $(wildcard Cargo.toml),$(or $(CARGO_TARGET_DIR),target),target)
+program = $(target)/release/rimkey
 
 .PHONY: build install uninstall
 
@@ -27,17 +22,20 @@ build:
 	cargo build --release --locked
 
 install:
-	install -Dm755 $(target)/release/rimkey $(DESTDIR)$(bindir)/rimkey
+	@test -f $(program) || { echo '$(program) does not exist. Run make first, as yourself and not as root.' >&2; exit 1; }
+	install -Dm755 $(program) $(DESTDIR)$(bindir)/rimkey
 	install -Dm644 packaging/rimkey.svg $(DESTDIR)$(datadir)/icons/hicolor/scalable/apps/rimkey.svg
 	install -Dm644 -t $(DESTDIR)$(licensedir) LICENSE THIRD-PARTY-NOTICES.txt
 	install -d $(DESTDIR)$(datadir)/systemd/user $(DESTDIR)$(datadir)/applications
 	sed 's|^ExecStart=rimkey|ExecStart=$(bindir)/rimkey|' packaging/rimkey.service > $(DESTDIR)$(datadir)/systemd/user/rimkey.service
 	sed 's|^Exec=rimkey|Exec=$(bindir)/rimkey|' packaging/rimkey.desktop > $(DESTDIR)$(datadir)/applications/rimkey.desktop
+	chmod 644 $(DESTDIR)$(datadir)/systemd/user/rimkey.service $(DESTDIR)$(datadir)/applications/rimkey.desktop
 	@echo 'To start Rimkey now and at every login: systemctl --user enable --now rimkey.service'
 
 uninstall:
 ifeq ($(DESTDIR),)
 	-systemctl --user disable --now rimkey.service
+	rm -f "$${XDG_CONFIG_HOME:-$$HOME/.config}/systemd/user/graphical-session.target.wants/rimkey.service"
 endif
 	rm -f $(addprefix $(DESTDIR),$(files))
 	-rmdir $(DESTDIR)$(licensedir)
