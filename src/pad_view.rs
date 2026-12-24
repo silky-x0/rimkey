@@ -176,7 +176,10 @@ impl Paint {
         Self {
             fill: color,
             ink,
-            mark: mix(color, ink, 0.6),
+            mark: (6..=10)
+                .map(|i| mix(color, ink, i as f32 / 10.0))
+                .find(|mark| mark.relative_contrast(color) >= 3.0)
+                .unwrap_or(ink),
         }
     }
 }
@@ -218,6 +221,10 @@ impl PadView<'_> {
                 fill_cell(frame, plate, cell.shrink(1.0), CORNER, FLAT);
             } else {
                 self.draw_edge(frame, plate, side, area, to_px);
+                if let Some((_, button)) = self.selected.filter(|&(at, _)| at == side) {
+                    let part = button.and_then(|i| area.buttons.get(i));
+                    draw_outline(frame, plate, part.map_or(cell, |part| to_px.rect(part)));
+                }
             }
         }
 
@@ -590,6 +597,20 @@ fn near(a: f32, b: f32) -> bool {
 
 /// Fills a Zone or Button. Only the corners of the pad itself are round.
 fn fill_cell(frame: &mut Frame, plate: Rectangle, cell: Rectangle, corner: f32, color: Color) {
+    let (min, size, radius) = cell_shape(plate, cell, corner);
+    frame.fill(&Path::rounded_rectangle(min, size, radius), color);
+}
+
+/// Shows a selected cell whatever its color is.
+fn draw_outline(frame: &mut Frame, plate: Rectangle, cell: Rectangle) {
+    let (min, size, radius) = cell_shape(plate, cell, CORNER);
+    let inner = Rectangle::new(min, size).shrink(1.0);
+    let outline = Path::rounded_rectangle(inner.position(), inner.size(), radius);
+    let line = Stroke::default().with_width(2.0).with_color(WHITE);
+    frame.stroke(&outline, line);
+}
+
+fn cell_shape(plate: Rectangle, cell: Rectangle, corner: f32) -> (Point, Size, Radius) {
     let left = near(cell.x, plate.x);
     let right = near(cell.x + cell.width, plate.x + plate.width);
     let top = near(cell.y, plate.y);
@@ -610,7 +631,7 @@ fn fill_cell(frame: &mut Frame, plate: Rectangle, cell: Rectangle, corner: f32, 
         bottom_right: radius(right && bottom),
         bottom_left: radius(left && bottom),
     };
-    frame.fill(&Path::rounded_rectangle(min, size, radius), color);
+    (min, size, radius)
 }
 
 fn draw_border(frame: &mut Frame, plate: Rectangle, corner: f32) {
@@ -1189,6 +1210,25 @@ mod tests {
     }
 
     #[test]
+    fn a_slider_marks_where_the_finger_is() {
+        let config = Config::default();
+        let to_px = Projection::new(PAD, FULL);
+        let is_white = |[r, g, b]: [u8; 3]| r.min(g).min(b) > 0xd0;
+        for y in [15.0, 35.0] {
+            let touch = [PAD.width_mm - 3.0, y];
+            let view = |touch| View {
+                zone: Some(Zone::Edge(Side::Right)),
+                touch,
+                ..View::default()
+            };
+            let mark = Rectangle::new(to_px.point(touch), Size::ZERO).expand(8.0);
+            let marked = |view| draw(&config, view, None, None).find(mark, is_white);
+            assert!(marked(view(Some(touch))).is_some());
+            assert_eq!(marked(view(None)), None);
+        }
+    }
+
+    #[test]
     fn a_touch_is_named_after_its_button_or_edge() {
         let config = with_buttons(&["One", "Two"]);
         let name = |zone, pressed_button| {
@@ -1221,6 +1261,8 @@ mod tests {
                     assert!(contrast >= 4.5, "{r} {g} {b}: {contrast}");
                     let contrast = color.relative_contrast(Paint::selected(color).ink);
                     assert!(contrast >= 4.5, "{r} {g} {b} selected: {contrast}");
+                    let contrast = color.relative_contrast(Paint::selected(color).mark);
+                    assert!(contrast >= 3.0, "{r} {g} {b} marks: {contrast}");
                     let contrast = REST.relative_contrast(line_on(REST, color));
                     assert!(contrast >= 3.0, "{r} {g} {b} line: {contrast}");
                 }

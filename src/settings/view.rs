@@ -61,6 +61,7 @@ const LABEL_WIDTH: f32 = 64.0;
 const UNIT_WIDTH: f32 = 24.0;
 const TILE: Size = Size::new(132.0, 140.0);
 
+const SWATCH_RING: f32 = 4.0;
 const SWATCHES: [config::Color; 7] = [
     swatch(0xf5b83d),
     swatch(0xe0524d),
@@ -244,7 +245,16 @@ fn space_key<'a>(settings: &'a Settings, problems: &[Problem], width: f32) -> El
     const INPUT: f32 = 52.0;
     let error = error_of(problems, Field::Delay);
     let is_wrong = error.is_some();
-    let hold = format!("Hold {}", key_name(settings.draft.trigger_key));
+    let key = settings.draft.trigger_key;
+    let hold = match key {
+        TriggerKey::LeftAlt | TriggerKey::LeftCtrl | TriggerKey::LeftSuper => {
+            format!("Hold Left {}", key_name(key))
+        }
+        TriggerKey::RightAlt | TriggerKey::RightCtrl | TriggerKey::RightSuper => {
+            format!("Hold Right {}", key_name(key))
+        }
+        TriggerKey::Menu => "Hold Menu".into(),
+    };
     let choices = match error {
         Some(error) => {
             let (from, to) = config::OVERLAY_DELAY_MS.into_inner();
@@ -390,7 +400,9 @@ fn edge_palm<'a>(
         .into();
     words.push(word("Off", !edge.enabled, Message::Enabled(false)));
     let hint = match (edge.enabled, kind) {
-        (false, _) => Some("The canvas has the room of this edge now"),
+        (false, _) => Some(
+            "Slides do nothing here. The canvas reaches to the rim, so you can draw shapes here too",
+        ),
         (true, BehaviorKind::Buttons) => Some("Click a button on the pad to change it"),
         _ => None,
     };
@@ -472,7 +484,7 @@ fn color_field<'a>(
         } else {
             Color::TRANSPARENT
         };
-        let face = container(face).padding(4).style(move |_| {
+        let face = container(face).padding(SWATCH_RING).style(move |_| {
             container::Style::default().border(border::rounded(8).width(2).color(ring))
         });
         focus(format!("{color:?}"), face, move |key| {
@@ -483,10 +495,20 @@ fn color_field<'a>(
         .id("Colour")
         .font(MONO)
         .width(96);
-    column![field(
-        "Colour",
-        row![Row::with_children(swatches), space::horizontal(), input].align_y(Vertical::Center),
-    )]
+    // The first colour lines up with the sliders, and its ring goes beyond them.
+    let name = line("Colour")
+        .color(SECONDARY)
+        .width(LABEL_WIDTH - SWATCH_RING);
+    column![
+        row![
+            name,
+            Row::with_children(swatches),
+            space::horizontal(),
+            input
+        ]
+        .height(CONTROL_HEIGHT)
+        .align_y(Vertical::Center)
+    ]
     .push(field_error(error))
     .spacing(FIELD_GAP)
     .into()
@@ -889,15 +911,25 @@ fn touchpad_problem(settings: &Settings) -> Element<'_, Message> {
     let copy = settings
         .commands()
         .map(|_| action_button("Copy command", Tone::Quiet, Some(Message::CopyCommand)));
+    // Whoever is in this group reads every key, so the way back belongs next to the way in.
+    let is_group = |commands: &String| commands.contains(" input ");
+    let warning = settings.commands().filter(is_group).map(|_| {
+        note(
+            "In this group, every program you run can read all your keys.\nTo undo it, run sudo gpasswd -d $USER input, delete /etc/udev/rules.d/60-rimkey.rules and log out.",
+            INK,
+        )
+    });
     let check = action_button("Check again", Tone::Quiet, Some(Message::CheckTouchpad));
-    column![
-        title("No touchpad", TITLE_SIZES[0]),
-        Column::with_children(lines).spacing(4),
-        note(until_then, SECONDARY),
-        row![].push(copy).push(check).spacing(8),
-    ]
-    .spacing(10)
-    .into()
+    let head = row![title("No touchpad", TITLE_SIZES[0]), space::horizontal()]
+        .push(copy)
+        .push(check)
+        .spacing(8)
+        .align_y(Vertical::Center);
+    column![head, Column::with_children(lines).spacing(4),]
+        .push(warning)
+        .push(note(until_then, SECONDARY))
+        .spacing(8)
+        .into()
 }
 
 fn footer<'a>(settings: &'a Settings, problems: &[Problem]) -> Element<'a, Message> {
@@ -1256,7 +1288,10 @@ fn arrow_button<'a>(arrow: Arrow, message: Option<Message>) -> Element<'a, Messa
 
 /// Underlined text that selects something else.
 fn link<'a>(label: &'static str, selection: Selection) -> Element<'a, Message> {
-    let content = underlined(line(label), SECONDARY, 1.0).on_press(Message::Select(selection));
+    let content = underlined(line(label), SECONDARY, 1.0)
+        // The line below takes up 4 px, and the text has to be in the middle.
+        .padding(Padding::ZERO.top(8).bottom(4))
+        .on_press(Message::Select(selection));
     focus(label, content, move |key| {
         pressed(key).then_some(Message::Open(selection))
     })

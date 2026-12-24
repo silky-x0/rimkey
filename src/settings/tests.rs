@@ -1407,6 +1407,37 @@ fn a_finger_on_a_touchscreen_selects_and_drags() {
 }
 
 #[test]
+fn the_space_bar_names_the_key_with_its_side() {
+    let super_key = crate::words::SUPER;
+    for size in [SMALLEST, USUAL, LARGE] {
+        let mut rig = Rig::new("hint");
+        rig.resize(size);
+        for (key, name) in [
+            (TriggerKey::LeftAlt, "Left Alt".to_owned()),
+            (TriggerKey::RightAlt, "Right Alt".into()),
+            (TriggerKey::LeftCtrl, "Left Ctrl".into()),
+            (TriggerKey::RightCtrl, "Right Ctrl".into()),
+            (TriggerKey::LeftSuper, format!("Left {super_key}")),
+            (TriggerKey::RightSuper, format!("Right {super_key}")),
+            (TriggerKey::Menu, "Menu".into()),
+        ] {
+            rig.send(Message::TriggerKey(key));
+            let look = rig.look();
+            let hold = format!("Hold {name}");
+            let hint = look.texts.iter().find(|(text, ..)| text.starts_with(&hold));
+            let (text, bounds, _) = hint.unwrap_or_else(|| panic!("{hold}"));
+            assert!(!is_cut(text, *bounds), "{text}");
+            let control = |id| look.controls.iter().find(|c| c.id == Id::new(id)).unwrap();
+            assert!(bounds.x > control("LeftAlt").bounds.x + control("LeftAlt").bounds.width);
+            assert!(
+                bounds.x + bounds.width < control(view::DELAY).bounds.x,
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
 fn ten_buttons_on_a_side_can_be_clicked_from_top_to_bottom_in_the_smallest_window() {
     let mut rig = Rig::new("side-clicks");
     rig.app.settings.draft.edges.left.behavior = Behavior::Buttons(ten_buttons());
@@ -1425,4 +1456,296 @@ fn ten_buttons_on_a_side_can_be_clicked_from_top_to_bottom_in_the_smallest_windo
         let name_id = Id::from(format!("name of {button:?}"));
         assert_eq!(rig.focused(), Some(name_id), "{name}");
     }
+}
+
+#[test]
+fn the_input_group_comes_with_a_warning_and_the_way_back() {
+    let warning = "can read all your keys";
+    // The longest message there is.
+    let problem = "Rimkey may not press keys, which gives the touchpad back. Run\n  \
+        echo 'KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\", OPTIONS+=\"static_node=uinput\"' \
+        | sudo tee /etc/udev/rules.d/60-rimkey.rules\n  \
+        sudo usermod -aG input $USER\nthen restart the computer.";
+    let mut rig = Rig::with_file("warning", None, Err(problem.into()));
+    rig.resize(SMALLEST);
+    rig.select(Selection::Touchpad);
+    let look = rig.look();
+    for text in [
+        "sudo gpasswd -d $USER input",
+        "rules.d/60-rimkey.rules",
+        warning,
+    ] {
+        let mut seen = look.texts.iter().filter(|(found, ..)| found.contains(text));
+        let (_, bounds, visible) = seen.next_back().unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(bounds, visible, "{text}");
+    }
+    let footer = bounds_of(&mut rig, "Reset to defaults").y;
+    for id in ["Copy command", "Check again"] {
+        let button = bounds_of(&mut rig, id);
+        assert!(button.y + button.height < footer, "{id}");
+    }
+    let mut rig = Rig::with_file("no-warning", None, Err("No touchpad found".into()));
+    rig.select(Selection::Touchpad);
+    assert!(!rig.look().has(warning));
+}
+
+fn bounds_of(rig: &mut Rig, id: &str) -> Rectangle {
+    let controls = rig.look().controls;
+    let found = controls.iter().find(|c| c.id == Id::from(id.to_owned()));
+    found.unwrap_or_else(|| panic!("{id}")).bounds
+}
+
+fn is_white(pixel: [u8; 3]) -> bool {
+    pixel.into_iter().all(|part| part > 0xe4)
+}
+
+/// A few pixels in the middle of one side of `area`, `away` from it.
+fn beside(area: Rectangle, side: Side, away: f32) -> Rectangle {
+    let center = area.center();
+    let at = match side {
+        Side::Left => Point::new(area.x - away, center.y),
+        Side::Right => Point::new(area.x + area.width + away, center.y),
+        Side::Top => Point::new(center.x, area.y - away),
+        Side::Bottom => Point::new(center.x, area.y + area.height + away),
+    };
+    Rectangle::new(at, Size::ZERO).expand(1.0)
+}
+
+#[test]
+fn the_control_with_the_focus_has_a_white_ring() {
+    let mut rig = Rig::new("ring");
+    for id in ["LeftCtrl", "word Seek", "Reset to defaults", "Speed slider"] {
+        let bounds = bounds_of(&mut rig, id);
+        for side in Side::ALL {
+            let ring = beside(bounds, side, 2.0);
+            rig.focus(Id::unique());
+            assert_eq!(rig.draw().find(ring, is_white), None, "{id} {side:?}");
+            rig.focus(Id::from(id.to_owned()));
+            assert!(rig.draw().find(ring, is_white).is_some(), "{id} {side:?}");
+        }
+    }
+}
+
+#[test]
+fn the_selected_zone_has_its_color_an_outline_and_a_handle() {
+    let mut rig = Rig::new("selected");
+    for hex in ["#4da3ff", "#3a3e42", "#ffffff", "#000000"] {
+        for selection in [
+            Selection::Edge(Side::Right),
+            Selection::Edge(Side::Left),
+            Selection::Button(Side::Top, 1),
+        ] {
+            let side = selection.side().unwrap();
+            rig.select(Selection::Edge(side));
+            rig.send(Message::Color(hex.into()));
+            let area = cell(&mut rig, selection);
+            // Away from labels and marks.
+            let spot = Rectangle::new(
+                Point::new(area.center_x() - 1.0, area.y + 6.0),
+                Size::new(2.0, 2.0),
+            );
+            let color = rig.app.settings.draft.edges.get(side).color;
+            let is_color = |[r, g, b]: [u8; 3]| (r, g, b) == (color.r, color.g, color.b);
+            let handle_at = match side {
+                Side::Left => Side::Right,
+                _ => Side::Left,
+            };
+            rig.select(Selection::Edge(Side::Bottom));
+            rig.focus(Id::unique());
+            let picture = rig.draw();
+            assert!(hex == "#3a3e42" || picture.find(spot, is_color).is_none());
+            assert_eq!(picture.find(beside(area, handle_at, 2.0), is_white), None);
+            rig.select(selection);
+            rig.focus(Id::unique());
+            let picture = rig.draw();
+            assert!(
+                picture.find(spot, is_color).is_some(),
+                "{hex} {selection:?}"
+            );
+            for side in Side::ALL {
+                let outline = picture.find(beside(area, side, -2.0), is_white);
+                assert!(outline.is_some(), "{hex} {selection:?} {side:?}");
+            }
+            if matches!(selection, Selection::Edge(_)) {
+                let handle = picture.find(beside(area, handle_at, 2.0), is_white);
+                assert!(handle.is_some(), "{hex} {selection:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_canvas_has_a_ring_only_while_it_is_selected() {
+    let mut rig = Rig::new("canvas-ring");
+    let canvas = cell(&mut rig, Selection::Shapes);
+    for (selection, has_ring) in [
+        (Selection::Shapes, true),
+        (Selection::Shape(0), true),
+        (Selection::Button(Side::Top, 0), false),
+    ] {
+        rig.select(selection);
+        rig.focus(Id::unique());
+        let picture = rig.draw();
+        for side in Side::ALL {
+            let ring = picture.find(beside(canvas, side, -2.0), is_white);
+            assert_eq!(ring.is_some(), has_ring, "{selection:?} {side:?}");
+        }
+    }
+}
+
+#[test]
+fn an_edge_that_is_off_says_so_and_its_border_stays() {
+    let mut rig = Rig::new("off-border");
+    for selection in EDGES {
+        let side = selection.side().unwrap();
+        rig.select(selection);
+        rig.send(Message::Enabled(false));
+        rig.select(Selection::Shapes);
+        rig.focus(Id::unique());
+        let rail = cell(&mut rig, selection);
+        let word = Rectangle::new(rail.center(), Size::ZERO).expand(6.0);
+        let is_text = |[r, g, b]: [u8; 3]| r.min(g).min(b) > 0x80;
+        assert!(rig.draw().find(word, is_text).is_some(), "{side:?}");
+        let before = rig.app.settings.draft.clone();
+        let (inner, into) = match side {
+            Side::Left => (Side::Right, Vector::new(40.0, 0.0)),
+            Side::Right => (Side::Left, Vector::new(-40.0, 0.0)),
+            Side::Top => (Side::Bottom, Vector::new(0.0, 40.0)),
+            Side::Bottom => (Side::Top, Vector::new(0.0, -40.0)),
+        };
+        let at = beside(rail, inner, -2.0).center();
+        rig.mouse(mouse::Event::ButtonPressed(mouse::Button::Left), at);
+        let position = at + into;
+        rig.mouse(mouse::Event::CursorMoved { position }, position);
+        rig.mouse(mouse::Event::ButtonReleased(mouse::Button::Left), position);
+        assert_eq!(rig.app.settings.draft, before, "{side:?}");
+        assert_eq!(rig.app.settings.selection, selection);
+    }
+}
+
+#[test]
+fn only_the_current_color_has_a_ring_and_the_colors_line_up_with_the_sliders() {
+    let mut rig = Rig::new("swatches");
+    let controls = rig.look().controls;
+    let is_swatch = |id: &Id| format!("{id:?}").contains("Color {");
+    let swatches: Vec<_> = controls.into_iter().filter(|c| is_swatch(&c.id)).collect();
+    assert_eq!(swatches.len(), 7);
+    for chosen in &swatches {
+        rig.click(chosen.bounds.center());
+        let picture = rig.draw();
+        for swatch in &swatches {
+            let ring = picture.find(beside(swatch.bounds, Side::Top, -1.0), is_white);
+            assert_eq!(ring.is_some(), swatch.id == chosen.id, "{:?}", swatch.id);
+        }
+    }
+    let slider = bounds_of(&mut rig, "Width slider");
+    assert_eq!(swatches[0].bounds.x + 4.0, slider.x);
+}
+
+#[test]
+fn links_are_level_with_the_text_beside_them() {
+    for (selection, link, beside) in [
+        (Selection::Button(Side::Top, 1), "Whole edge", "Remove"),
+        (
+            Selection::Shape(0),
+            "All shapes",
+            "Shape 1 of 3. Type to rename",
+        ),
+    ] {
+        let mut rig = Rig::new("level");
+        rig.select(selection);
+        let look = rig.look();
+        let center = |wanted: &str| {
+            let text = look.texts.iter().find(|(text, ..)| text == wanted);
+            text.unwrap_or_else(|| panic!("{wanted}")).1.center_y()
+        };
+        assert!((center(link) - center(beside)).abs() < 0.6, "{link}");
+    }
+}
+
+#[test]
+fn a_new_selection_starts_at_the_top_of_its_settings() {
+    let mut rig = Rig::new("scroll-top");
+    let path = rig.app.settings.path.clone();
+    rig.app.settings = crowded();
+    rig.app.settings.path = path;
+    rig.resize(SMALLEST);
+    rig.select(Selection::Shapes);
+    let top = bounds_of(&mut rig, "tile 0").y;
+    while rig.focused() != Some(Id::new("tile 19")) {
+        rig.key(Named::Tab);
+    }
+    assert!(bounds_of(&mut rig, "tile 0").y < top);
+    // Nothing takes the focus here, which would scroll too.
+    rig.select(Selection::Edge(Side::Right));
+    rig.select(Selection::Shapes);
+    assert_eq!(bounds_of(&mut rig, "tile 0").y, top);
+}
+
+#[test]
+fn unusual_names_and_touchpads_can_be_shown_and_changed() {
+    for name in [
+        "",
+        " ",
+        "👨‍👩‍👧‍👦🎉",
+        "a\nb\tc",
+        "e\u{301}\u{301}",
+        "\u{202e}abc",
+        "漢字かな交じり文",
+    ] {
+        let mut rig = Rig::new("unusual-name");
+        rig.select(Selection::Button(Side::Top, 0));
+        rig.send(Message::ButtonLabel(0, name.into()));
+        rig.draw();
+        rig.select(Selection::Shape(0));
+        rig.send(Message::ShapeName(name.into()));
+        rig.draw();
+        rig.select(Selection::Shapes);
+        rig.draw();
+        assert_eq!(
+            rig.app.settings.problems().is_empty(),
+            !name.trim().is_empty()
+        );
+    }
+    for (width_mm, height_mm) in [(30.0, 20.0), (160.0, 100.0), (60.0, 90.0), (1000.0, 1000.0)] {
+        let pad = Pad {
+            width_mm,
+            height_mm,
+        };
+        let mut rig = Rig::with_file("unusual-pad", None, Ok(pad));
+        for side in Side::ALL {
+            for mm in [9999.0, -9999.0, 9999.0] {
+                rig.send(Message::Resize(side, mm));
+                assert_eq!(rig.app.settings.problems(), [], "{pad:?}");
+            }
+        }
+        rig.draw();
+    }
+}
+
+#[test]
+fn a_drag_ends_well_when_its_edge_changes() {
+    let mut rig = Rig::new("drag-changes");
+    let right = cell(&mut rig, Selection::Edge(Side::Right));
+    let at = Point::new(right.x, right.center_y());
+    let position = at - Vector::new(50.0, 0.0);
+    rig.mouse(mouse::Event::ButtonPressed(mouse::Button::Left), at);
+    rig.send(Message::Enabled(false));
+    let before = sizes(&rig);
+    rig.mouse(mouse::Event::CursorMoved { position }, position);
+    assert_eq!(sizes(&rig), before);
+    assert!(!rig.app.settings.draft.edges.right.enabled);
+}
+
+#[test]
+fn the_delay_explains_the_compact_readout() {
+    let mut rig = Rig::new("tip");
+    let field = bounds_of(&mut rig, view::DELAY);
+    let below = Rectangle::new(
+        Point::new(field.x, field.y + field.height + 8.0),
+        Size::new(field.width, 20.0),
+    );
+    assert_eq!(rig.draw().find(below, is_ink), None);
+    rig.screen.pointer = Some(field.center());
+    assert!(rig.draw().find(below, is_ink).is_some());
 }

@@ -79,7 +79,7 @@ pub fn touchpad(settings: &Settings, size: Size) -> Element<'_, Message> {
         view: View::default(),
         status: None,
         failure: None,
-        hint: "Click here to record a shape",
+        hint: "No shapes yet",
         selected,
         ghost: false,
     };
@@ -225,7 +225,9 @@ impl canvas::Program<Message> for Touchpad<'_> {
                 Target::Select(selection) => Message::Select(selection),
             }
         } else {
-            let (side, beside, _) = drag.filter(|(.., by)| *by == finger)?;
+            let (side, beside, _) = drag.filter(|&(side, _, by)| {
+                by == finger && self.settings.draft.edges.get(side).enabled
+            })?;
             Message::Resize(side, reached(side, at)? - beside)
         };
         Some(canvas::Action::publish(message).and_capture())

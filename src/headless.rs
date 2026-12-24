@@ -47,6 +47,8 @@ impl Wake for Woken {
 pub struct Screen {
     pub renderer: Renderer,
     pub background: Color,
+    /// Where the pointer is while it draws.
+    pub pointer: Option<Point>,
     size: Size,
     cache: Option<Cache>,
 }
@@ -58,6 +60,7 @@ impl Screen {
         Self {
             renderer: renderer.unwrap(),
             background: BACKGROUND,
+            pointer: None,
             size,
             cache: Some(Cache::new()),
         }
@@ -139,7 +142,9 @@ impl Screen {
     }
 
     pub fn draw<Message>(&mut self, view: Element<'_, Message>) -> Picture {
-        let cursor = mouse::Cursor::Unavailable;
+        let cursor = self
+            .pointer
+            .map_or(mouse::Cursor::Unavailable, mouse::Cursor::Available);
         let redraw = Event::Window(window::Event::RedrawRequested(Instant::now()));
         self.with(view, |ui, renderer| {
             let mut messages = Vec::new();
