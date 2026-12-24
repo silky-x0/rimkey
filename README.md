@@ -459,12 +459,14 @@ If Rimkey cannot start, it says why in a message box. Later problems appear in t
 
 Rimkey is one program with two parts. `rimkey daemon` runs in the background, handles the touchpad and draws the overlay. `rimkey settings` is the settings window.
 
-To notice the trigger key, the background part has to see every key event. This is what it does with them:
+Rimkey has to notice when you hold the trigger key, and when you press any other key. So the background part receives every key press while it runs. This is what it does with them:
 
 - It reads key presses and releases from every keyboard. It does not take them away, so your programs get them as usual. There is one exception, on Windows with Menu as the trigger key: if you touched the touchpad while you held it, Rimkey keeps the release of the Menu key from other programs, so that no context menu opens.
-- It remembers which keys are down at this moment, and forgets each one when you release it.
+- It remembers only which keys are held at this moment, and forgets each one when you release it.
 - It uses this for three questions: did the trigger key go down, did it come up, and is any other key pressed or held. On Windows it also uses it to put keys such as Alt or Ctrl back as you hold them after it pressed a shortcut.
-- It does not write keys to the log or to any file, and it does not pass them to other programs. Rimkey does not use the network.
+- It never writes keys to a file or to the log, never shows them and never passes them on.
+
+Rimkey makes no network connections. Commands you add yourself can do whatever you tell them to.
 
 Recording a shape stores the path of your finger in the configuration file. Other touches are not stored.
 
