@@ -453,26 +453,36 @@ If Rimkey cannot start, it says why in a message box. Later problems appear in t
 
 Rimkey is one program with two parts. `rimkey daemon` runs in the background, handles the touchpad and draws the overlay. `rimkey settings` is the settings window.
 
-To notice the trigger key, the background part has to see every key event. On Linux this is what it does with them:
+To notice the trigger key, the background part has to see every key event. This is what it does with them:
 
-- It reads key presses and releases from every keyboard. It does not take them away, so your programs get them as usual.
+- It reads key presses and releases from every keyboard. It does not take them away, so your programs get them as usual. There is one exception, on Windows with Menu as the trigger key: if you touched the touchpad while you held it, Rimkey keeps the release of the Menu key from other programs, so that no context menu opens.
 - It remembers which keys are down at this moment, and forgets each one when you release it.
-- It uses this for three questions only: did the trigger key go down, did it come up, and is any other key pressed or held.
+- It uses this for three questions: did the trigger key go down, did it come up, and is any other key pressed or held. On Windows it also uses it to put keys such as Alt or Ctrl back as you hold them after it pressed a shortcut.
 - It does not write keys to the log or to any file, and it does not pass them to other programs. Rimkey does not use the network.
-
-The keys you type on the lock screen reach Rimkey too, and it treats them the same way.
-
-It takes the touchpad from the pointer only while the trigger key is held, and gives it back when no finger is on it. If Rimkey ends or crashes, the kernel gives the touchpad back.
-
-Rimkey presses one key itself. Each time you hold the trigger key, your first touch makes it tap Muhenkan, a key from Japanese keyboards. Without that, a program could take the press of Alt alone as a command to open its menu.
 
 Recording a shape stores the path of your finger in the configuration file. Other touches are not stored.
 
-TODO(windows): how Rimkey sees keys and touches on Windows, and whether all of the above holds there.
+### On Linux
+
+Rimkey reads the keyboards and the touchpad from the kernel. The keys you type on the lock screen reach it too, and it treats them the same way.
+
+It takes the touchpad from the pointer only while the trigger key is held, and gives it back when no finger is on it. If Rimkey ends or crashes, the kernel gives the touchpad back.
+
+Rimkey presses one key itself. The first time you touch the touchpad while you hold the trigger key, it taps Muhenkan, a key from Japanese keyboards. Without that, a program could take the press of Alt alone as a command to open its menu.
+
+### On Windows
+
+Rimkey reads the keyboards and the touchpad through Raw Input, a part of Windows. Windows sends it nothing while a window that runs as administrator is in front.
+
+Windows does not let a program take the touchpad. Instead, while the trigger key is held, Rimkey holds back the pointer movement, clicks and scrolling that come from the touchpad. A mouse still works. It stops at most two seconds after you release the key. If Rimkey ends or crashes, Windows removes this by itself. Some touchpad input gets past it. See [Limits](#limits).
+
+Instead of Muhenkan it taps a key code that no keyboard has. It also presses keys for two actions: Win for Start menu, and Ctrl+Win+D for New desktop. The trigger key counts as released for that moment.
 
 [GLOSSARY.md](GLOSSARY.md) explains the names used in the code, and [docs/adr](docs/adr) records why it is written in Rust with iced.
 
 ## Build and test
+
+### On Linux
 
 You need what is listed under [Build and install](#2-build-and-install).
 
@@ -491,17 +501,42 @@ cargo run --example overlay -- demo
 
 [`examples/overlay.rs`](examples/overlay.rs) lists the other states it can show.
 
-TODO(windows): how to build the program and the installer on Windows.
+### On Windows
+
+You need [Rust](https://rustup.rs), the Visual Studio Build Tools with the C++ workload, which the Rust installer offers, and [Inno Setup](https://jrsoftware.org/isinfo.php) 6.3 or newer for the installer.
+
+Clone this repository. Then run this in its folder, in PowerShell:
+
+```powershell
+cargo build --release --locked
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=0.1.0" packaging\windows\rimkey.iss
+```
+
+`0.1.0` is the version in `Cargo.toml`. The program is then at `target\release\rimkey.exe` and the installer at `target\release\rimkey-0.1.0-setup.exe`. `cargo test --locked` works on Windows too, without the tests in `tests/daemon.rs`.
 
 ## Limits
 
-- Linux: only tried on Hyprland. See [what you need](#what-you-need).
-- Linux: brightness works on built-in screens, not on external monitors.
-- Linux: Empty workspace only works on Hyprland with a Lua config. Elsewhere, use a custom command.
-- Linux: the screenshot depends on `grim`, which does not work on every compositor.
+### Both
+
 - Rimkey uses one touchpad at a time. The settings window always uses the first one it finds, also for recording.
-- While you hold the trigger key, the touchpad does not scroll, click or move the pointer.
-- Linux: the trigger key is the physical key. If you swapped keys in your compositor, Rimkey does not know about it.
-- The middle of the touchpad is only for shapes. A shape is one stroke with one finger.
+- While you hold the trigger key, the touchpad does not scroll, click or move the pointer. On Windows there are exceptions, listed below.
+- The canvas is only for shapes. A shape is one stroke with one finger.
 - Shape matching has so far been tuned on simulated strokes.
-- TODO(windows): the limits on Windows.
+- Brightness works on built-in screens, not on external monitors.
+
+### Linux
+
+- Only tried on Hyprland. See [what has been tested](#what-has-been-tested).
+- Empty workspace works only on Hyprland. Elsewhere, use a custom command.
+- The screenshot depends on `grim`, which does not work on every compositor.
+- The trigger key is the physical key. If you swapped keys in your compositor, Rimkey does not know about it.
+
+### Windows
+
+- Not tested on a real laptop, on Windows 10, with a real screen brightness control or with two monitors.
+- Only precision touchpads work.
+- Gestures with three or four fingers still reach Windows while you hold the trigger key.
+- Scrolling with two fingers still scrolls some programs while you hold the trigger key.
+- Nothing happens while a window that runs as administrator is in front.
+- `--touchpad` and `--keyboard` do not work.
+- The installer is not signed.
