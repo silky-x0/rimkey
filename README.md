@@ -187,54 +187,63 @@ To uninstall, open **Apps** in the Windows settings and remove Rimkey from the l
 
 1. Take your fingers off the touchpad and hold left Alt. After a moment the picture of the touchpad appears near the bottom of the screen.
 2. Keep holding. Put one finger on the right edge of the touchpad and slide up. The volume rises.
-3. Lift your finger, then draw a circle in the middle. The launcher opens.
+3. Lift your finger, then draw a circle on the canvas in the middle. The launcher opens. On Windows it is the Start menu.
 4. Release left Alt. The touchpad moves the pointer again.
 
 You do not have to wait for the picture. If you touch the touchpad right after pressing the key, you get a small readout instead. It turns into the whole picture when no finger has touched for a moment.
 
 <p align="center">
-  <img src="docs/images/overlay-compact.png" width="340" alt="The small readout: one line that says Volume 63%.">
+  <img src="docs/images/overlay-compact.png" width="340" alt="The small readout: Volume on the left and 63% in large figures on the right.">
 </p>
 
 Your keyboard shortcuts still work. If you press another key while you hold left Alt, as in Alt+Tab, Rimkey steps back until you press left Alt again.
 
 ## Customise it
 
-Open **Rimkey** from your application launcher, or run `rimkey settings`.
+Open **Rimkey** from your application launcher or the Start menu, or run `rimkey settings`.
 
 <p align="center">
-  <img src="docs/images/settings-zones.png" width="760" alt="The Zones page of the settings window. On the left is a picture of the touchpad with the right edge selected, and below it the trigger key and the overlay delay. On the right are the settings of the right edge: on or off, what it does, size, sensitivity and color.">
+  <img src="docs/images/settings-zones.png" width="760" alt="The settings window. A row of keys at the top, with left Alt lit and the delay of 200 ms on the space bar. Below it a picture of the touchpad with the right edge selected in blue. At the bottom the settings of the right edge: Volume, Brightness, Seek, Buttons or Off, then width, speed and colour.">
 </p>
 
-Click an edge in the picture, then set it up on the right:
+The window looks like the lower half of a laptop. The keyboard row is at the top, the touchpad is in the middle, and the settings of what you selected are below it.
 
-- Choose what it does: Volume, Brightness, Seek or Buttons. Any edge can do any of these, or be switched off.
-- **Size** is how far the edge reaches into the touchpad.
-- **Sensitivity** 2 needs half the distance for the same change. 0.5 needs twice the distance.
-- **Color** is the color of the edge in the overlay.
-- An edge with buttons can have 1 to 10 of them. Each has a label and an action. You can choose any of the [actions](#actions), or **Custom command**, which runs a shell command you type.
+**Keyboard row.** Click a key to make it the trigger key: Ctrl, Super (Win on Windows) or Alt on either side, or Menu. The number on the space bar is how many milliseconds you hold the key before the overlay appears.
 
-Below the picture you choose the **Trigger key** (left or right Alt, Ctrl or Super, or Menu) and the **Overlay delay**, which is how long you hold the key before the picture appears.
+**Touchpad.** Click an edge, a button or the canvas to see its settings. To make an edge larger or smaller, drag its inner border. An edge that is off stays as a thin strip that says "Off", so you can still click it.
 
-Press **Save** when you are done. If Rimkey is running, it uses the new settings at once, or as soon as you release the trigger key.
+**An edge.** Choose Volume, Brightness, Seek, Buttons or Off. Any edge can do any of these.
+
+- **Width** or **Height** is how far the edge reaches into the touchpad.
+- **Speed** 2 needs half the distance for the same change. 0.5 needs twice the distance. Buttons do not have it.
+- **Step** is how many seconds Seek jumps at a time.
+- **Colour** is the colour of the edge in the overlay. Pick one or type it as `#rrggbb`.
+
+**A button.** An edge can have 1 to 10 buttons. The large text is the label. Click it and type to rename the button. The arrows move the button, and **Add** and **Remove** change how many there are. **Whole edge** goes back to the settings of the edge. Choose one of the [actions](#actions), or **Command** to run a shell command you type.
+
+**Save** and **Revert** appear only while you have changes that are not saved. If a value is wrong, the line at the bottom says which one, **Show** takes you to it, and you cannot save until you correct it. If Rimkey is running, it uses the saved settings at once, or as soon as you release the trigger key. **Reset to defaults** asks first and also changes nothing until you save.
+
+The bottom line also says whether Rimkey is running, and how to start it if it is not.
 
 ## Shapes
 
-A shape is something you draw in the middle of the touchpad with one finger, without lifting it. Rimkey comes with a circle, a tick and a Z.
+A shape is something you draw on the canvas with one finger, without lifting it. Rimkey comes with a circle, a tick and a Z. The overlay shows your shapes on the canvas.
+
+Click the canvas in the settings window to see all shapes. Click a shape to rename it, choose its action, record it again, turn it off or remove it.
 
 <p align="center">
-  <img src="docs/images/settings-shapes.png" width="760" alt="The Shapes page of the settings window. It shows the circle, the tick and the Z with the action of each. The circle is selected, with its name, its action and its three samples on the right.">
+  <img src="docs/images/settings-shapes.png" width="760" alt="The settings window with the canvas selected. Below the touchpad are the circle, the tick and the Z, each with its name and action, and the buttons Test shapes and Record a new shape.">
 </p>
 
 To add your own:
 
-1. Open the **Shapes** page and press **Record a new shape**.
-2. Draw the shape three times. You can use the whole touchpad. It does not move the pointer while you record. Backspace takes back the last drawing, and Esc stops.
-3. Read what Rimkey says about the three drawings. It warns you if they differ a lot or look like another shape. Press **Use these**.
-4. Give the shape a name and an action, then press **Save**.
+1. Click the canvas, then **Record a new shape**.
+2. Draw the shape three times. You can use the whole touchpad. It does not move the pointer while you record. Backspace takes back the last drawing, and Esc cancels. Recording also stops after 20 seconds without a touch, or when you switch to another window.
+3. Read what Rimkey says about the three drawings, which it calls samples. It warns you if they differ a lot or look like another shape. Press **Use these**, or **Record again** to start over.
+4. Type a name, choose an action, then press **Save**.
 
 <p align="center">
-  <img src="docs/images/settings-recording.png" width="760" alt="Recording a shape. Two circles are finished and the third is being drawn. The window says that the touchpad does not move the pointer now, that Esc cancels and Backspace undoes, and that recording stops in 20 seconds without a touch.">
+  <img src="docs/images/settings-recording.png" width="760" alt="Recording a shape. The second circle is being drawn in the picture of the touchpad. Below it the window says Draw it, 2 of 3, that the touchpad does not move the pointer now, that Esc cancels and Backspace undoes, and that recording stops in 20 seconds without a touch.">
 </p>
 
 **Test shapes** lets you draw as often as you like and shows what each drawing matches, without running anything.
@@ -245,7 +254,7 @@ What counts, and what does not:
 - Rotation does matter. Up to about 10 degrees is fine.
 - A drawing must be at least 5 mm long. Anything shorter is ignored.
 - If nothing is close enough, the overlay says "No match" and nothing runs.
-- A shape that is switched off is still compared. If your drawing is closest to it, you get "No match". Delete the shape if it gets in the way.
+- A shape that is turned off is still compared. If your drawing is closest to it, you get "No match". Remove the shape if it gets in the way.
 
 How close is close enough has so far been tuned on simulated strokes, not on drawings by real people. If the shapes that come with Rimkey do not match your hand, select one and press **Record again**.
 
