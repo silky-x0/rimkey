@@ -163,7 +163,7 @@ You need:
 
 You do not need to install any other tools. Every action uses parts of Windows itself.
 
-1. Get the installer. No version has been released yet, so there is nothing to download. [Build it yourself](#on-windows), which gives you `rimkey-0.1.0-setup.exe`.
+1. Get the installer. No version has been released yet, so there is nothing to download. [Build it yourself](#build-on-windows), which gives you `rimkey-0.1.0-setup.exe`.
 2. Run it. It does not need administrator rights and installs Rimkey only for you. It asks whether to start Rimkey at login.
 3. Leave **Start Rimkey** ticked on the last page. Rimkey then starts and its settings window opens.
 
@@ -472,7 +472,7 @@ Rimkey presses one key itself. The first time you touch the touchpad while you h
 
 ### On Windows
 
-Rimkey reads the keyboards and the touchpad through Raw Input, a part of Windows. Windows sends it nothing while a window that runs as administrator is in front.
+Rimkey reads the keyboards and the touchpad through Raw Input, a part of Windows. While a window that runs as administrator is in front, Windows keeps the keys from Rimkey, so nothing happens.
 
 Windows does not let a program take the touchpad. Instead, while the trigger key is held, Rimkey holds back the pointer movement, clicks and scrolling that come from the touchpad. A mouse still works. It stops at most two seconds after you release the key. If Rimkey ends or crashes, Windows removes this by itself. Some touchpad input gets past it. See [Limits](#limits).
 
@@ -482,7 +482,7 @@ Instead of Muhenkan it taps a key code that no keyboard has. It also presses key
 
 ## Build and test
 
-### On Linux
+### Build on Linux
 
 You need what is listed under [Build and install](#2-build-and-install).
 
@@ -501,7 +501,7 @@ cargo run --example overlay -- demo
 
 [`examples/overlay.rs`](examples/overlay.rs) lists the other states it can show.
 
-### On Windows
+### Build on Windows
 
 You need [Rust](https://rustup.rs), the Visual Studio Build Tools with the C++ workload, which the Rust installer offers, and [Inno Setup](https://jrsoftware.org/isinfo.php) 6.3 or newer for the installer.
 
