@@ -371,8 +371,12 @@ impl Settings {
     /// Something else is selected if the selected thing is gone.
     fn keep_selection(&mut self) {
         self.selection = match self.selection {
-            Selection::Button(side, i) => match &self.draft.edges.get(side).behavior {
-                Behavior::Buttons(buttons) => Selection::Button(side, i.min(buttons.len() - 1)),
+            Selection::Button(side, i) => match self.draft.edges.get(side) {
+                Edge {
+                    enabled: true,
+                    behavior: Behavior::Buttons(buttons),
+                    ..
+                } => Selection::Button(side, i.min(buttons.len() - 1)),
                 _ => Selection::Edge(side),
             },
             Selection::Shape(i) if i >= self.draft.shapes.len() => Selection::Shapes,

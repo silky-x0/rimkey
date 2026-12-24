@@ -23,7 +23,7 @@ use super::state::{
     BehaviorKind, EdgeText, Field, IDLE_LIMIT_SECONDS, Message, Notice, Problem, Question,
     Recording, SAMPLES, SIZE_STEP, Selection, Settings, Take, largest_size,
 };
-use super::touchpad::touchpad;
+use super::touchpad::{place_id, touchpad};
 use crate::config::{
     self, Action, BUTTON_COUNT, Behavior, Button, Edge, SENSITIVITY, Shape, TriggerKey,
 };
@@ -42,6 +42,7 @@ pub const DECK: Color = Color::from_rgb8(0x2b, 0x2e, 0x31);
 pub const CANCEL: &str = "cancel";
 pub const DELAY: &str = "delay";
 pub const SCROLL: &str = "scroll";
+const RECORD: &str = "Record a new shape";
 
 const SIDE: f32 = 24.0;
 /// Room for focus rings inside an area that scrolls.
@@ -89,17 +90,39 @@ pub fn theme(_: &impl Sized) -> Theme {
     )
 }
 
-/// The control that comes first in the settings of the selected thing.
-pub fn first_control(settings: &Settings) -> Id {
+/// The controls that come first in the settings of the selected thing. Only one of them is there.
+pub fn first_controls(settings: &Settings) -> Vec<Id> {
     match settings.selection {
         Selection::Edge(side) => {
             let edge = settings.draft.edges.get(side);
             let kind = BehaviorKind::of(&edge.behavior);
-            word_id(if edge.enabled { kind_name(kind) } else { "Off" })
+            vec![word_id(if edge.enabled { kind_name(kind) } else { "Off" })]
         }
-        Selection::Button(..) | Selection::Shape(_) => name_id(settings.selection),
-        Selection::Shapes => tile_id(0),
-        Selection::Touchpad => "Check again".into(),
+        Selection::Button(..) | Selection::Shape(_) => vec![name_id(settings.selection)],
+        Selection::Shapes => vec![tile_id(0), RECORD.into(), place_id(Selection::Shapes)],
+        Selection::Touchpad => vec!["Check again".into()],
+    }
+}
+
+/// Where a value for `field` is typed.
+pub fn field_id(field: Field) -> Option<Id> {
+    Some(match field {
+        Field::Delay => DELAY.into(),
+        Field::Size(side) => size_name(side).into(),
+        Field::Sensitivity(_) => "Speed".into(),
+        Field::Color(_) => "Colour".into(),
+        Field::Seek(_) => "Step".into(),
+        Field::Command(..) | Field::ShapeCommand(_) => "Command text".into(),
+        Field::ShapeName(i) => name_id(Selection::Shape(i)),
+        Field::Other => return None,
+    })
+}
+
+/// How large an edge is across it.
+fn size_name(side: Side) -> &'static str {
+    match side.long_axis() {
+        1 => "Width",
+        _ => "Height",
     }
 }
 
@@ -111,7 +134,7 @@ fn name_id(selection: Selection) -> Id {
     format!("name of {selection:?}").into()
 }
 
-fn tile_id(shape: usize) -> Id {
+pub fn tile_id(shape: usize) -> Id {
     format!("tile {shape}").into()
 }
 
@@ -389,15 +412,11 @@ fn edge_palm<'a>(
     if !edge.enabled && !problems.iter().any(of_this_edge) {
         return halves(width, heading, left, space());
     }
-    let size = match side.long_axis() {
-        1 => "Width",
-        _ => "Height",
-    };
     let smallest = *config::EDGE_SIZE_MM.start();
     let largest = largest_size(&settings.draft.edges, side, settings.pad);
     let size_error = error_of(problems, Field::Size(side));
     let mut fields = column![slider_field(
-        size,
+        size_name(side),
         smallest..=largest,
         (edge.size_mm, &texts.size, size_error.is_some()),
         "mm",
@@ -406,8 +425,8 @@ fn edge_palm<'a>(
     )]
     .push(field_error(size_error))
     .spacing(FIELD_GAP);
-    if kind != BehaviorKind::Buttons {
-        let error = error_of(problems, Field::Sensitivity(side));
+    let error = error_of(problems, Field::Sensitivity(side));
+    if kind != BehaviorKind::Buttons || error.is_some() {
         fields = fields
             .push(slider_field(
                 "Speed",
@@ -598,7 +617,7 @@ fn shapes_palm(settings: &Settings) -> Element<'_, Message> {
             tip
         ),
         with_tip(
-            action_button("Record a new shape", Tone::Quiet, record(Take::NewShape)),
+            action_button(RECORD, Tone::Quiet, record(Take::NewShape)),
             tip
         ),
     ]

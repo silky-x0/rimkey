@@ -990,9 +990,7 @@ fn the_focus_returns_to_where_it_was_before_a_question() {
             assert!(all.len() > 30);
             for before in all.into_iter().map(|c| Some(c.id)).chain([None]) {
                 let mut rig = start("focus-back");
-                if let Some(id) = &before {
-                    rig.focus(id.clone());
-                }
+                rig.focus(before.clone().unwrap_or_else(Id::unique));
                 assert_eq!(rig.focused(), before);
                 rig.send(match question {
                     Question::Close => Message::CloseRequested,
@@ -1226,6 +1224,144 @@ fn arrows_leave_a_question_and_every_other_control_alone() {
             assert_eq!(sizes(&rig), before, "{:?}", control.id);
         }
     }
+}
+
+#[test]
+fn a_button_moves_on_with_each_press_of_enter() {
+    let mut rig = Rig::new("swap");
+    let labels = |rig: &Rig| match &rig.app.settings.draft.edges.top.behavior {
+        Behavior::Buttons(buttons) => buttons.iter().map(|b| b.label.clone()).collect(),
+        _ => Vec::new(),
+    };
+    let first = labels(&rig)[0].clone();
+    let last = labels(&rig).len() - 1;
+    rig.select(Selection::Button(Side::Top, 0));
+    rig.focus(Id::new("Right"));
+    for i in 1..last {
+        rig.key(Named::Enter);
+        assert_eq!(labels(&rig)[i], first);
+        assert_eq!(rig.focused(), Some(Id::new("Right")));
+    }
+    // At the end only the way back is left.
+    rig.key(Named::Enter);
+    assert_eq!(labels(&rig)[last], first);
+    assert_eq!(rig.focused(), Some(Id::new("Left")));
+    for _ in 0..last {
+        rig.key(Named::Enter);
+    }
+    assert_eq!(labels(&rig)[0], first);
+    assert_eq!(rig.focused(), Some(Id::new("Right")));
+    rig.select(Selection::Button(Side::Top, last));
+    rig.focus(Id::new("Remove"));
+    for _ in 0..last {
+        assert_eq!(rig.focused(), Some(Id::new("Remove")));
+        rig.key(Named::Enter);
+    }
+    assert_eq!(labels(&rig).len(), 1);
+    assert_eq!(rig.focused(), Some(Id::new("Add")));
+}
+
+#[test]
+fn a_click_on_the_selected_button_keeps_its_name_ready_to_type() {
+    let mut rig = Rig::new("second-click");
+    let button = Selection::Button(Side::Top, 1);
+    let at = cell(&mut rig, button).center();
+    for _ in 0..3 {
+        rig.click(at);
+        assert_eq!(rig.focused(), Some(Id::new("name of Button(Top, 1)")));
+    }
+}
+
+#[test]
+fn the_focus_finds_a_place_when_the_shapes_go() {
+    let mut rig = Rig::new("shapes-go");
+    for (selected, next) in [(1, "tile 1"), (1, "tile 0"), (0, "Record a new shape")] {
+        rig.select(Selection::Shape(selected));
+        rig.focus(Id::new("Remove"));
+        rig.key(Named::Enter);
+        assert_eq!(rig.focused(), Some(Id::new(next)));
+    }
+    rig.focus(Id::new("Shapes"));
+    rig.key(Named::Enter);
+    assert_eq!(rig.focused(), Some(Id::new("Record a new shape")));
+    // Nothing can be recorded without a touchpad.
+    let mut rig = Rig::with_file("shapes-go-no-pad", Some("shapes = []"), Err("gone".into()));
+    assert!(rig.app.settings.broken.is_none());
+    rig.focus(Id::new("Shapes"));
+    rig.key(Named::Enter);
+    assert_eq!(rig.focused(), Some(Id::new("Shapes")));
+}
+
+#[test]
+fn show_goes_to_the_field_that_is_wrong() {
+    let edge = Selection::Edge(Side::Bottom);
+    let button = Selection::Button(Side::Top, 1);
+    let shape = Selection::Shape(0);
+    let cases: [(Selection, Message, &str); 9] = [
+        (edge, Message::Delay("x".into()), view::DELAY),
+        (edge, Message::SizeText("x".into()), "Height"),
+        (
+            Selection::Edge(Side::Right),
+            Message::SizeText("x".into()),
+            "Width",
+        ),
+        (edge, Message::SensitivityText("x".into()), "Speed"),
+        (edge, Message::Seek("x".into()), "Step"),
+        (edge, Message::Color("x".into()), "Colour"),
+        (
+            button,
+            Message::ButtonAction(1, command("")),
+            "Command text",
+        ),
+        (shape, Message::ShapeName(String::new()), "name of Shape(0)"),
+        (shape, Message::ShapeAction(command("")), "Command text"),
+    ];
+    for (selection, wrong, field) in cases {
+        for elsewhere in [
+            None,
+            Some(Selection::Shapes),
+            Some(Selection::Edge(Side::Left)),
+        ] {
+            let mut rig = Rig::new("show");
+            rig.resize(SMALLEST);
+            rig.select(selection);
+            rig.send(wrong.clone());
+            if let Some(elsewhere) = elsewhere {
+                rig.select(elsewhere);
+            }
+            rig.press("Show");
+            let case = format!("{wrong:?} from {elsewhere:?}");
+            assert_eq!(rig.focused(), Some(Id::new(field)), "{case}");
+            let look = rig.look();
+            let control = look.controls.iter().find(|c| c.is_focused).unwrap();
+            assert!(
+                control.bounds.is_within(&Rectangle::with_size(SMALLEST)),
+                "{case}"
+            );
+        }
+    }
+    // Buttons have no speed, but a wrong one still keeps the file from being saved.
+    let mut rig = Rig::new("show-hidden");
+    rig.select(edge);
+    rig.send(Message::SensitivityText("x".into()));
+    rig.send(Message::Behavior(BehaviorKind::Buttons));
+    rig.press("Show");
+    assert_eq!(rig.focused(), Some(Id::new("Speed")));
+}
+
+#[test]
+fn a_reverted_edge_that_is_off_shows_no_button() {
+    let mut rig = Rig::with_file(
+        "revert-off",
+        Some("[edges.top]\nenabled = false\n"),
+        Ok(PAD),
+    );
+    rig.select(Selection::Edge(Side::Top));
+    rig.send(Message::Behavior(BehaviorKind::Buttons));
+    rig.select(Selection::Button(Side::Top, 0));
+    rig.send(Message::Revert);
+    assert!(!rig.app.settings.draft.edges.top.enabled);
+    assert_eq!(rig.app.settings.selection, Selection::Edge(Side::Top));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! iced lets only text fields take keyboard focus. This gives it to any widget.
 
-use iced::advanced::widget::operation::{Focusable, Operation, Outcome, Scrollable};
+use iced::advanced::widget::operation::{Focusable, Operation, Outcome, Scrollable, focusable};
 use iced::advanced::widget::{Tree, tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
 use iced::keyboard::{self, Key, key::Named};
@@ -245,6 +245,55 @@ impl Operation<Option<Id>> for Focused {
 
     fn finish(&self) -> Outcome<Option<Id>> {
         Outcome::Some(self.0.clone())
+    }
+}
+
+/// Focuses the first of `ids` that is there.
+pub fn focus_first<Message: Send + 'static>(ids: Vec<Id>) -> Task<Message> {
+    iced::advanced::widget::operate(FirstOf::new(ids, false))
+}
+
+/// The same, unless a widget still has the focus.
+pub fn focus_if_lost<Message: Send + 'static>(ids: Vec<Id>) -> Task<Message> {
+    iced::advanced::widget::operate(FirstOf::new(ids, true))
+}
+
+struct FirstOf {
+    ids: Vec<Id>,
+    found: Option<usize>,
+    only_if_lost: bool,
+    is_focused: bool,
+}
+
+impl FirstOf {
+    fn new(ids: Vec<Id>, only_if_lost: bool) -> Self {
+        Self {
+            ids,
+            found: None,
+            only_if_lost,
+            is_focused: false,
+        }
+    }
+}
+
+impl<T: 'static> Operation<T> for FirstOf {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
+        operate(self);
+    }
+
+    fn focusable(&mut self, id: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+        self.is_focused |= state.is_focused();
+        let found = self.ids.iter().position(|wanted| Some(wanted) == id);
+        self.found = self.found.into_iter().chain(found).min();
+    }
+
+    fn finish(&self) -> Outcome<T> {
+        match self.found {
+            Some(i) if !(self.only_if_lost && self.is_focused) => {
+                Outcome::Chain(Box::new(focusable::focus(self.ids[i].clone())))
+            }
+            _ => Outcome::None,
+        }
     }
 }
 

@@ -93,13 +93,24 @@ impl App {
                 self.settings.update(Message::CopyCommand);
                 return copy.unwrap_or_else(Task::none);
             }
+            // These can take away the control with the focus, so it has to be known before.
             Message::Ask(_) | Message::Save | Message::CloseRequested if question.is_none() => {
-                // The question takes the place of controls, so this has to be known before it.
-                let then = move |id| Message::From(id, Box::new(message.clone()));
-                return focus::focused().map(then);
+                return ask_focus(message);
+            }
+            Message::SwapButton(_) | Message::RemoveButton(_) | Message::Revert => {
+                return ask_focus(message);
             }
             Message::From(id, message) => {
+                let others: &[&'static str] = match *message {
+                    Message::SwapButton(_) => &["Left", "Right", "Up", "Down"],
+                    Message::RemoveButton(_) => &["Add"],
+                    _ => &["Reset to defaults"],
+                };
                 self.settings.update(*message);
+                if id.is_some() {
+                    let others = others.iter().map(|&other| Id::new(other));
+                    next = focus::focus_if_lost(others.collect());
+                }
                 self.asked_from = id;
             }
             Message::CheckTouchpad => self.settings.update(Message::Pad(platform::pad())),
@@ -112,11 +123,8 @@ impl App {
                     message,
                     Message::Yes | Message::No | Message::Escape | Message::Reload
                 );
-                let (is_open, is_show) = (
-                    matches!(message, Message::Open(_)),
-                    matches!(message, Message::ShowProblem),
-                );
-                self.settings.update(message);
+                let was_recording = self.settings.recording.is_some();
+                self.settings.update(message.clone());
                 if self.settings.selection != selection {
                     let top = operation::AbsoluteOffset {
                         x: None,
@@ -126,14 +134,11 @@ impl App {
                 }
                 if is_answer && question.is_some() && self.settings.question.is_none() {
                     next = focus(self.asked_from.take());
-                } else if is_open || self.is_named_anew(selection) {
-                    let first = view::first_control(&self.settings);
-                    next = next
-                        .chain(operation::focus(first.clone()))
-                        .chain(operation::move_cursor_to_end(first))
-                        .chain(find());
-                } else if is_show && self.settings.selection == selection {
-                    next = operation::focus(view::DELAY);
+                } else {
+                    let ids = self.focus_after(&message, selection, was_recording);
+                    if !ids.is_empty() {
+                        next = next.chain(focus::focus_first(ids)).chain(find());
+                    }
                 }
             }
         }
@@ -166,10 +171,32 @@ impl App {
         }
     }
 
-    /// Whether something else with a name to type is selected.
-    fn is_named_anew(&self, before: Selection) -> bool {
-        let selection = self.settings.selection;
-        selection != before && matches!(selection, Selection::Button(..) | Selection::Shape(_))
+    /// The controls to focus after `message`, the best one first.
+    fn focus_after(&self, message: &Message, before: Selection, was_recording: bool) -> Vec<Id> {
+        let settings = &self.settings;
+        match message {
+            Message::Select(Selection::Edge(_)) => vec![touchpad::place_id(settings.selection)],
+            Message::Select(Selection::Button(..) | Selection::Shape(_) | Selection::Touchpad)
+            | Message::Open(_)
+            | Message::AddButton => view::first_controls(settings),
+            Message::Accept if was_recording => view::first_controls(settings),
+            Message::DeleteShape => {
+                let mut ids = view::first_controls(settings);
+                if let Selection::Shape(i) = before {
+                    ids.insert(
+                        0,
+                        view::tile_id(i.min(settings.draft.shapes.len().max(1) - 1)),
+                    );
+                }
+                ids
+            }
+            Message::ShowProblem => {
+                let problem = settings.problems().into_iter().next();
+                let field = problem.and_then(|problem| view::field_id(problem.field));
+                field.into_iter().collect()
+            }
+            _ => Vec::new(),
+        }
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -187,6 +214,11 @@ impl App {
             },
         ])
     }
+}
+
+/// Reads what has the focus, and then does what `message` says.
+fn ask_focus(message: Message) -> Task<Message> {
+    focus::focused().map(move |id| Message::From(id, Box::new(message.clone())))
 }
 
 fn shortcut(event: &Event, status: event::Status) -> Option<Message> {
