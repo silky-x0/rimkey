@@ -582,18 +582,16 @@ fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
     let mut options = File::options();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    let permissions = fs::metadata(&path).ok().map(|old| old.permissions());
+    // The commands in a new one are nobody else's business.
+    let permissions =
+        fs::metadata(&path).map_or(fs::Permissions::from_mode(0o600), |old| old.permissions());
     #[cfg(unix)]
-    if let Some(permissions) = &permissions {
-        options.mode(permissions.mode());
-    }
+    options.mode(permissions.mode());
     let result = options
         .open(&temp)
         .and_then(|mut file| {
             #[cfg(unix)]
-            if let Some(permissions) = permissions {
-                file.set_permissions(permissions)?;
-            }
+            file.set_permissions(permissions)?;
             file.write_all(text.as_bytes())?;
             file.sync_all()
         })
@@ -1027,14 +1025,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn save_keeps_the_permissions_of_the_file() {
+    fn save_makes_a_private_file_or_keeps_its_permissions() {
         let dir = TempDir::new("permissions");
-        for mode in [0o600, 0o666, 0o640] {
-            fs::write(dir.file(), "").unwrap();
-            fs::set_permissions(dir.file(), fs::Permissions::from_mode(mode)).unwrap();
+        let save = || {
             Config::default().save(&dir.file(), PAD).unwrap();
-            let saved = fs::metadata(dir.file()).unwrap().permissions().mode();
-            assert_eq!(saved & 0o777, mode, "{saved:o}");
+            fs::metadata(dir.file()).unwrap().permissions().mode() & 0o777
+        };
+        assert_eq!(save(), 0o600);
+        for mode in [0o644, 0o666, 0o640] {
+            fs::set_permissions(dir.file(), fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(save(), mode);
         }
     }
 
