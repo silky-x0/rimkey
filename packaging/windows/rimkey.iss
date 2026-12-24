@@ -26,7 +26,8 @@ Name: startup; Description: "Start Rimkey at login"; Check: IsFirstInstall
 
 [Files]
 Source: "{#Exe}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"
+Source: "..\..\LICENSE-MIT"; DestDir: "{app}"; DestName: "LICENSE-MIT.txt"
+Source: "..\..\LICENSE-APACHE"; DestDir: "{app}"; DestName: "LICENSE-APACHE.txt"
 Source: "..\..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"
 
 [Icons]

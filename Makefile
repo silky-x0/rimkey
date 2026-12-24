@@ -9,7 +9,8 @@ files = \
 	$(datadir)/systemd/user/rimkey.service \
 	$(datadir)/applications/rimkey.desktop \
 	$(datadir)/icons/hicolor/scalable/apps/rimkey.svg \
-	$(licensedir)/LICENSE \
+	$(licensedir)/LICENSE-MIT \
+	$(licensedir)/LICENSE-APACHE \
 	$(licensedir)/THIRD-PARTY-NOTICES.txt
 
 # A release archive has the built program and no source.
@@ -25,7 +26,7 @@ install:
 	@test -f $(program) || { echo '$(program) does not exist. Run make first, as yourself and not as root.' >&2; exit 1; }
 	install -Dm755 $(program) $(DESTDIR)$(bindir)/rimkey
 	install -Dm644 packaging/rimkey.svg $(DESTDIR)$(datadir)/icons/hicolor/scalable/apps/rimkey.svg
-	install -Dm644 -t $(DESTDIR)$(licensedir) LICENSE THIRD-PARTY-NOTICES.txt
+	install -Dm644 -t $(DESTDIR)$(licensedir) LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.txt
 	install -d $(DESTDIR)$(datadir)/systemd/user $(DESTDIR)$(datadir)/applications
 	sed 's|^ExecStart=rimkey|ExecStart=$(bindir)/rimkey|' packaging/rimkey.service > $(DESTDIR)$(datadir)/systemd/user/rimkey.service
 	sed 's|^Exec=rimkey|Exec=$(bindir)/rimkey|' packaging/rimkey.desktop > $(DESTDIR)$(datadir)/applications/rimkey.desktop
