@@ -167,7 +167,7 @@ If not, let your compositor start Rimkey instead. Only one Rimkey can run at a t
 systemctl --user disable --now rimkey.service
 ```
 
-On Hyprland with a Lua config, add this to `~/.config/hypr/hyprland.lua`. It follows the default config of Hyprland 0.57 and has not been tested with Rimkey:
+On Hyprland, add this to `~/.config/hypr/hyprland.lua`. It was tested with Hyprland 0.56 and 0.57:
 
 ```lua
 hl.on("hyprland.start", function()
@@ -175,13 +175,13 @@ hl.on("hyprland.start", function()
 end)
 ```
 
-With the classic `hyprland.conf`, add this line:
+On Hyprland 0.56 and earlier, you can add this line to the classic `hyprland.conf` instead. Hyprland 0.57 and later ignore `hyprland.conf`, so use the Lua snippet there:
 
 ```ini
 exec-once = ~/.local/bin/rimkey daemon
 ```
 
-On Sway, add `exec ~/.local/bin/rimkey daemon` to `~/.config/sway/config`.
+On Sway, add `exec ~/.local/bin/rimkey daemon` to `~/.config/sway/config`. This is untested.
 
 If you install with another `PREFIX`, such as `/opt`, or your `XDG_DATA_HOME` is not `~/.local/share`, systemd does not find the service, so let your compositor start Rimkey then too.
 
