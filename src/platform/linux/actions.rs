@@ -98,17 +98,14 @@ fn act(name: String, action: Action, events: &Events) -> Done {
             });
             return Ok(None);
         }
-        Action::Launcher => open_launcher()?,
+        Action::Launcher => open_launcher(&name, events)?,
         Action::Command { command } => {
             let mut shell = Command::new("sh");
             shell.args(["-c", &command]);
-            let events = events.clone();
-            let name = name.clone();
-            launch(shell, move |status, ran_for| {
-                if !status.success() && ran_for < START_TIME {
-                    report(&events, Err(command_problem(&name, status)));
-                }
-            })
+            launch(
+                shell,
+                report_early_failure(name.clone(), events.clone(), None),
+            )
             .map_err(|error| cannot_start("sh", &error))?;
         }
         Action::Screenshot => {
@@ -343,11 +340,30 @@ fn wait_for_lock(is_locked: impl Fn() -> Result<bool, String>) -> Result<(), Str
     }
 }
 
-fn open_launcher() -> Result<(), String> {
+fn report_early_failure(
+    name: String,
+    events: Events,
+    ignore_code: Option<i32>,
+) -> impl FnOnce(ExitStatus, Duration) + Send + 'static {
+    move |status, ran_for| {
+        let ignored = ignore_code.is_some() && status.code() == ignore_code;
+        if !status.success() && !ignored && ran_for < START_TIME {
+            report(&events, Err(command_problem(&name, status)));
+        }
+    }
+}
+
+fn open_launcher(name: &str, events: &Events) -> Result<(), String> {
     for launcher in LAUNCHERS {
         let mut command = Command::new(launcher[0]);
         command.args(&launcher[1..]);
-        match launch(command, |_, _| {}) {
+        // wofi exits with 1 on Esc as well as on errors; rofi -show drun and fuzzel (since 1.7.0)
+        // exit with 0.
+        let ignore = (launcher[0] == "wofi").then_some(1);
+        match launch(
+            command,
+            report_early_failure(name.to_owned(), events.clone(), ignore),
+        ) {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(cannot_start(launcher[0], &error)),
@@ -1209,5 +1225,39 @@ mod tests {
         );
         std::fs::remove_file(folder.join("slurp")).unwrap();
         expect(&mut rig, &tap(Action::Screenshot), "slurp is not installed");
+    }
+
+    #[test]
+    fn hunt_a_launcher_that_fails_at_once_is_reported() {
+        let programs = [("rofi", "echo 'config error' >&2; exit 1")];
+        let programs = [&programs[..], &UNLOCKED].concat();
+        let test = "hunt_a_launcher_that_fails_at_once_is_reported";
+        let Some(_) = with_programs(test, &programs) else {
+            return;
+        };
+        let rig = Rig::new();
+        rig.run("Apps", Action::Launcher);
+        let statuses = rig.rest();
+        assert!(
+            statuses.iter().any(|s| matches!(s, Status::Failed(_))),
+            "{statuses:?}"
+        );
+    }
+
+    #[test]
+    fn launcher_escape_exits_without_error() {
+        let programs = [("fuzzel", "exit 0"), ("wofi", "exit 1")];
+        let programs = [&programs[..], &UNLOCKED].concat();
+        let test = "launcher_escape_exits_without_error";
+        let Some(folder) = with_programs(test, &programs) else {
+            return;
+        };
+        let rig = Rig::new();
+        rig.run("Apps", Action::Launcher);
+        assert_eq!(rig.rest(), [Status::Ran("Apps".into())]);
+        std::fs::remove_file(folder.join("fuzzel")).unwrap();
+        let rig = Rig::new();
+        rig.run("Apps", Action::Launcher);
+        assert_eq!(rig.rest(), [Status::Ran("Apps".into())]);
     }
 }
