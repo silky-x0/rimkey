@@ -818,14 +818,7 @@ impl Config {
                         let (line, column) = line_and_column(prefix);
                         format!("The file is not valid UTF-8 text at line {line}, column {column}.")
                     })?;
-                    let partial = toml::from_str(&text).map_err(|e| {
-                        let problem = e.to_string();
-                        // The parser's words for a value where a name stands alone, and for `{}`.
-                        let plain = problem
-                            .replace("expected unit", "expected only the name in quotes")
-                            .replace("expected enum", "expected a name in quotes or in { }");
-                        plain.trim_end().to_owned()
-                    })?;
+                    let partial = toml::from_str(&text).map_err(|e| plain_words(&e.to_string()))?;
                     (partial, Some(text))
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (PartialConfig::default(), None),
@@ -999,6 +992,33 @@ fn locate(
         (Some(text), Some(span), Err(problem)) => Err(format_span(text, span.clone(), &problem)),
         (_, _, result) => result,
     }
+}
+
+fn plain_words(problem: &str) -> String {
+    let mut plain = problem.trim_end().to_owned();
+    for (from, to) in [
+        ("expected unit", "expected only the name in quotes"),
+        ("expected enum", "expected a name in quotes or in { }"),
+        (
+            "wanted string or table",
+            "expected a name in quotes or a table",
+        ),
+        ("expected f32", "expected a number"),
+        ("expected f64", "expected a number"),
+        ("expected u8", "expected a whole number of 0 or more"),
+        ("expected u16", "expected a whole number of 0 or more"),
+        ("expected u32", "expected a whole number of 0 or more"),
+        ("expected u64", "expected a whole number of 0 or more"),
+        ("expected usize", "expected a whole number of 0 or more"),
+        ("expected a boolean", "expected true or false"),
+        ("expected a string", "expected text in quotes"),
+        ("expected a sequence", "expected a list in [ ]"),
+        ("invalid type: sequence", "invalid type: a list in [ ]"),
+        ("invalid type: map", "invalid type: a table"),
+    ] {
+        plain = plain.replace(from, to);
+    }
+    plain
 }
 
 fn line_and_column(prefix: &str) -> (usize, usize) {
@@ -1355,6 +1375,16 @@ mod tests {
                 "[edges.top]\nbehavior = { buttons = [{ label = \"a\", action = { command = \"  \" } }] }",
                 "line 2",
             ),
+            (
+                "[edges.top.behavior.seek]\nseconds = -1",
+                "expected a whole number of 0 or more",
+            ),
+            (
+                "[edges.top.behavior]\nbuttons = 5",
+                "expected a list in [ ]",
+            ),
+            ("trigger_key = 5", "expected a name in quotes or a table"),
+            ("[edges.left]\nsize_mm = \"x\"", "expected a number"),
         ] {
             let error = dir.load(text).unwrap_err().to_string();
             assert!(error.contains("config.toml"), "{text}: {error}");
@@ -1647,5 +1677,11 @@ mod hunt_config {
     fn not_utf8_error_gives_the_line() {
         let error = load("latin1", b"overlay_delay_ms = 3\n# caf\xe9\n").unwrap_err();
         assert!(error.problem.contains("line 2"), "{}", error.problem);
+    }
+
+    #[test]
+    fn a_wrong_value_is_told_in_plain_words() {
+        let error = load("plain", b"overlay_delay_ms = -1\n").unwrap_err();
+        assert!(!error.problem.contains("u32"), "{}", error.problem);
     }
 }
