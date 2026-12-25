@@ -1,6 +1,8 @@
 //! Drives the real binary in a dry run with a virtual touchpad and keyboard.
 #![cfg(target_os = "linux")]
 
+mod compositor;
+
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::symlink;
@@ -880,4 +882,41 @@ fn latency() {
     println!("median {:?}, worst {:?}", delays[100], delays[199]);
     // Only the fastest tenth says something about Rimkey when the computer is busy.
     assert!(delays[20] < Duration::from_millis(5));
+}
+
+/// Outside a dry run, with a compositor that goes away.
+#[test]
+fn a_lost_wayland_connection_ends_rimkey_with_a_message() {
+    const GLOBALS: [(&str, u32); 6] = [
+        compositor::LAYER_SHELL,
+        ("wl_compositor", 5),
+        ("wl_shm", 1),
+        ("wl_seat", 1),
+        ("xdg_wm_base", 2),
+        ("zxdg_output_manager_v1", 3),
+    ];
+    let Some(rig) = Rig::start() else { return };
+    // While the Overlay connects, and once it runs.
+    for asks in [1, 2] {
+        let session = rig.folder.join(asks.to_string());
+        fs::create_dir(&session).unwrap();
+        compositor::start(&session.join("wayland"), &GLOBALS, asks);
+        let output = Command::new(env!("CARGO_BIN_EXE_rimkey"))
+            .arg("daemon")
+            .arg("--touchpad")
+            .arg(rig.folder.join("pad"))
+            .arg("--keyboard")
+            .arg(rig.folder.join("keyboard"))
+            .env("XDG_CONFIG_HOME", rig.folder.join("config"))
+            .env("XDG_RUNTIME_DIR", &session)
+            .env("WAYLAND_DISPLAY", "wayland")
+            .env_remove("WAYLAND_SOCKET")
+            .output()
+            .unwrap();
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{log}");
+        assert!(!log.contains("panicked"), "{log}");
+        let lost = "The connection to the Wayland session was lost.\n";
+        assert!(log.ends_with(lost), "{log}");
+    }
 }

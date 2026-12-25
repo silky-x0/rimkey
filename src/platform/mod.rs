@@ -9,7 +9,8 @@ pub use jobs::Actions;
 use linux::Worker;
 #[cfg(target_os = "linux")]
 pub use linux::{
-    Devices, Only, Recorder, check_wayland, daemon_running, exit_on_signals, lock_instance, pad,
+    Devices, Only, Recorder, check_wayland, connect_overlay, daemon_running, exit_on_signals,
+    lock_instance, pad,
 };
 #[cfg(windows)]
 use windows::Worker;

@@ -59,16 +59,19 @@ pub fn run(options: Options) -> Result<(), String> {
     let _lock = platform::lock_instance()?;
     let dry_run = options.dry_run;
     #[cfg(target_os = "linux")]
-    if !dry_run {
-        platform::check_wayland(true)?;
-    }
+    let overlay = {
+        let connection = (!dry_run).then(platform::connect_overlay).transpose()?;
+        move |events| connection.map_or(Ok(()), |shared| overlay::run(events, shared))
+    };
+    #[cfg(windows)]
+    let overlay = overlay::run;
     let (events, receiver) = unbounded();
     let (daemon, touches) = Daemon::new(options, events.clone())?;
     eprintln!("ready");
     if dry_run {
         return daemon.run(touches);
     }
-    run_beside_overlay(events, receiver, move || daemon.run(touches), overlay::run)
+    run_beside_overlay(events, receiver, move || daemon.run(touches), overlay)
 }
 
 /// `overlay` needs the main thread. This returns as soon as either part ends, and the caller must

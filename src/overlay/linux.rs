@@ -1,6 +1,6 @@
 use std::cell::Cell;
-use std::thread;
 use std::time::Duration;
+use std::{panic, process, thread};
 
 use iced::futures::channel::mpsc::UnboundedReceiver;
 use iced::futures::channel::oneshot;
@@ -10,13 +10,15 @@ use iced::{Color, Element, Task, Theme, theme, window};
 use iced_layershell::reexport::{
     Anchor, KeyboardInteractivity, Layer, NewLayerShellSettings, OutputOption,
 };
-use iced_layershell::settings::{LayerShellSettings, StartMode};
+use iced_layershell::settings::{LayerShellSettings, Settings, StartMode};
 use iced_layershell::to_layer_message;
+use wayland_client::Connection;
 
 use super::{Event, State, Surface, Waited};
 use crate::pad_view;
 
 const DISTANCE_FROM_SCREEN_EDGE: i32 = 40;
+const LOST: &str = "The connection to the Wayland session was lost.";
 
 #[to_layer_message(multi)]
 #[derive(Debug, Clone)]
@@ -32,8 +34,22 @@ struct App {
 }
 
 /// Blocks the calling thread until `events` closes.
-pub fn run(events: UnboundedReceiver<Event>) -> Result<(), String> {
+pub fn run(events: UnboundedReceiver<Event>, connection: Connection) -> Result<(), String> {
     iced_layershell::disable_clipboard();
+    let shared = connection.clone();
+    let is_lost = move || {
+        let _ = shared.flush();
+        shared.backend().last_error().is_some()
+    };
+    // The toolkit panics in many places if the compositor ends.
+    let (lost, report) = (is_lost.clone(), panic::take_hook());
+    panic::set_hook(Box::new(move |info| {
+        if lost() {
+            eprintln!("{LOST}");
+            process::exit(1);
+        }
+        report(info);
+    }));
     let events = Cell::new(Some(events));
     let boot = move || {
         let app = App {
@@ -46,7 +62,11 @@ pub fn run(events: UnboundedReceiver<Event>) -> Result<(), String> {
         });
         (app, events)
     };
-    let app = iced_layershell::daemon(boot, || "rimkey".to_string(), App::update, App::view);
+    let app = iced_layershell::daemon(boot, || "rimkey".to_string(), App::update, App::view)
+        .settings(Settings {
+            with_connection: Some(connection.into()),
+            ..Default::default()
+        });
     pad_view::FONTS
         .into_iter()
         .fold(app, |app, font| app.font(font))
@@ -64,7 +84,13 @@ pub fn run(events: UnboundedReceiver<Event>) -> Result<(), String> {
             ..Default::default()
         })
         .run()
-        .map_err(|e| e.to_string())
+        .map_err(|error| {
+            if is_lost() {
+                LOST.into()
+            } else {
+                error.to_string()
+            }
+        })
 }
 
 impl App {

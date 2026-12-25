@@ -21,7 +21,7 @@ use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded
 
 pub use actions::Worker;
 pub use instance::{daemon_running, lock_instance};
-pub use wayland::check_wayland;
+pub use wayland::{check_wayland, connect_overlay};
 
 use super::RecordEvent;
 use crate::config::TriggerKey;

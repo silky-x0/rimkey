@@ -36,7 +36,7 @@ struct App {
 /// Blocks until the window closes.
 pub fn run() -> Result<(), String> {
     #[cfg(target_os = "linux")]
-    platform::check_wayland(false)?;
+    platform::check_wayland()?;
     let path = Config::default_path().ok_or("there is no config folder")?;
     let boot = move || {
         let mut settings = Settings::new(path.clone(), platform::pad());
