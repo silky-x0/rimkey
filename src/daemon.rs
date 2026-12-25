@@ -454,7 +454,11 @@ mod tests {
             ),
             (
                 "edges.left.size_mm = 200",
-                "Config: edges.left.size_mm is 200, must be from 1 to 100",
+                "Config line 1: edges.left.size_mm is 200, must be from 1 to 100",
+            ),
+            (
+                "[edges.left]\nsize_mm = 60\n[edges.right]\nsize_mm = 60",
+                "Config: the left and right edges leave -19 mm for the Canvas, which needs at least 10 mm",
             ),
         ] {
             std::fs::write(&path, text).unwrap();

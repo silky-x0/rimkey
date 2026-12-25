@@ -70,28 +70,23 @@ pub struct Edge {
     pub behavior: Behavior,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Behavior {
     Volume,
     Brightness,
-    #[serde(deserialize_with = "seek_seconds")]
-    Seek {
-        seconds: u16,
-    },
+    Seek { seconds: u16 },
     Buttons(Vec<Button>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, expecting = "a table")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Button {
     pub label: String,
-    #[serde(deserialize_with = "action")]
     pub action: Action,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Action {
     Screenshot,
     PlayPause,
@@ -102,24 +97,17 @@ pub enum Action {
     EmptyWorkspace,
     Launcher,
     LockScreen,
-    #[serde(
-        serialize_with = "String::serialize",
-        deserialize_with = "command_text"
-    )]
+    #[serde(serialize_with = "String::serialize")]
     Command {
         command: String,
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, expecting = "a table")]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Shape {
     pub name: String,
-    #[serde(deserialize_with = "action")]
     pub action: Action,
-    #[serde(default = "enabled")]
     pub enabled: bool,
-    #[serde(deserialize_with = "samples")]
     pub samples: [Vec<Point>; 3],
 }
 
@@ -137,9 +125,9 @@ pub struct Color {
 #[serde(default, deny_unknown_fields)]
 struct PartialConfig {
     trigger_key: Option<TriggerKey>,
-    overlay_delay_ms: Option<u32>,
+    overlay_delay_ms: Option<toml::Spanned<u32>>,
     edges: PartialEdges,
-    shapes: Option<Vec<Shape>>,
+    shapes: Option<Vec<PartialShape>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -155,11 +143,90 @@ struct PartialEdges {
 #[serde(default, deny_unknown_fields, expecting = "a table")]
 struct PartialEdge {
     enabled: Option<bool>,
-    size_mm: Option<f32>,
+    size_mm: Option<toml::Spanned<f32>>,
     color: Option<Color>,
-    sensitivity: Option<f32>,
+    sensitivity: Option<toml::Spanned<f32>>,
     #[serde(deserialize_with = "behavior")]
-    behavior: Option<Behavior>,
+    behavior: Option<PartialBehavior>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum PartialBehavior {
+    Volume,
+    Brightness,
+    #[serde(deserialize_with = "seek_seconds")]
+    Seek {
+        seconds: Option<toml::Spanned<u16>>,
+    },
+    Buttons(toml::Spanned<Vec<PartialButton>>),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, expecting = "a table")]
+struct PartialButton {
+    label: String,
+    #[serde(deserialize_with = "action")]
+    action: PartialAction,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum PartialAction {
+    Screenshot,
+    PlayPause,
+    NextTrack,
+    PreviousTrack,
+    Mute,
+    MicMute,
+    EmptyWorkspace,
+    Launcher,
+    LockScreen,
+    #[serde(deserialize_with = "spanned_command_text")]
+    Command {
+        command: toml::Spanned<String>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, expecting = "a table")]
+struct PartialShape {
+    name: toml::Spanned<String>,
+    #[serde(deserialize_with = "action")]
+    action: PartialAction,
+    #[serde(default = "enabled")]
+    enabled: bool,
+    #[serde(deserialize_with = "samples")]
+    samples: [toml::Spanned<Vec<[toml::Spanned<f32>; 2]>>; 3],
+}
+
+type Span = std::ops::Range<usize>;
+
+#[derive(Default)]
+struct ConfigSpans {
+    overlay_delay_ms: Option<Span>,
+    edges: [EdgeSpans; 4],
+    shapes: Vec<ShapeSpans>,
+}
+
+#[derive(Default)]
+struct EdgeSpans {
+    size_mm: Option<Span>,
+    sensitivity: Option<Span>,
+    seek_seconds: Option<Span>,
+    buttons: Option<Span>,
+    button_commands: Vec<Option<Span>>,
+}
+
+struct ShapeSpans {
+    name: Span,
+    command: Option<Span>,
+    samples: [SampleSpans; 3],
+}
+
+struct SampleSpans {
+    span: Span,
+    points: Vec<[Span; 2]>,
 }
 
 #[derive(Debug)]
@@ -302,15 +369,17 @@ where
     })
 }
 
-fn samples<'de, D: Deserializer<'de>>(from: D) -> Result<[Vec<Point>; 3], D::Error> {
+type SpannedSamples = [toml::Spanned<Vec<[toml::Spanned<f32>; 2]>>; 3];
+
+fn samples<'de, D: Deserializer<'de>>(from: D) -> Result<SpannedSamples, D::Error> {
     struct PointSeed;
     impl<'de> DeserializeSeed<'de> for PointSeed {
-        type Value = Point;
+        type Value = [toml::Spanned<f32>; 2];
 
-        fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<Point, D::Error> {
+        fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<Self::Value, D::Error> {
             exact_array(
                 from,
-                || std::marker::PhantomData::<f32>,
+                || std::marker::PhantomData::<toml::Spanned<f32>>,
                 "2 numbers [x, y]",
                 "a point has only 2 coordinates [x, y], remove this one",
             )
@@ -319,26 +388,47 @@ fn samples<'de, D: Deserializer<'de>>(from: D) -> Result<[Vec<Point>; 3], D::Err
 
     struct SampleSeed;
     impl<'de> DeserializeSeed<'de> for SampleSeed {
-        type Value = Vec<Point>;
+        type Value = toml::Spanned<Vec<[toml::Spanned<f32>; 2]>>;
 
-        fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<Vec<Point>, D::Error> {
+        fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<Self::Value, D::Error> {
             struct Points;
-            impl<'de> Visitor<'de> for Points {
-                type Value = Vec<Point>;
+            impl<'de> DeserializeSeed<'de> for Points {
+                type Value = Vec<[toml::Spanned<f32>; 2]>;
 
-                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                    f.write_str("a list of points in [ ]")
-                }
+                fn deserialize<D: Deserializer<'de>>(
+                    self,
+                    from: D,
+                ) -> Result<Self::Value, D::Error> {
+                    struct List;
+                    impl<'de> Visitor<'de> for List {
+                        type Value = Vec<[toml::Spanned<f32>; 2]>;
 
-                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<Point>, A::Error> {
-                    let mut points = Vec::new();
-                    while let Some(point) = seq.next_element_seed(PointSeed)? {
-                        points.push(point);
+                        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                            f.write_str("a list of points in [ ]")
+                        }
+
+                        fn visit_seq<A: SeqAccess<'de>>(
+                            self,
+                            mut seq: A,
+                        ) -> Result<Self::Value, A::Error> {
+                            let mut points = Vec::new();
+                            while let Some(point) = seq.next_element_seed(PointSeed)? {
+                                points.push(point);
+                            }
+                            Ok(points)
+                        }
                     }
-                    Ok(points)
+                    from.deserialize_seq(List)
                 }
             }
-            from.deserialize_seq(Points)
+            struct SpannedPoints(Vec<[toml::Spanned<f32>; 2]>);
+            impl<'de> Deserialize<'de> for SpannedPoints {
+                fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+                    Points.deserialize(from).map(Self)
+                }
+            }
+            let spanned = toml::Spanned::<SpannedPoints>::deserialize(from)?;
+            Ok(toml::Spanned::new(spanned.span(), spanned.into_inner().0))
         }
     }
 
@@ -350,12 +440,10 @@ fn samples<'de, D: Deserializer<'de>>(from: D) -> Result<[Vec<Point>; 3], D::Err
     )
 }
 
-fn behavior<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Behavior>, D::Error> {
+fn behavior<'de, D: Deserializer<'de>>(from: D) -> Result<Option<PartialBehavior>, D::Error> {
     from.deserialize_any(NameOrTable {
         without_value: |name| match name {
-            "seek" => Some(Ok(Behavior::Seek {
-                seconds: default_seek_seconds(),
-            })),
+            "seek" => Some(Ok(PartialBehavior::Seek { seconds: None })),
             "buttons" => Some(Err(
                 r#"write { buttons = [{ label = "Mute", action = "mute" }] }"#,
             )),
@@ -366,7 +454,7 @@ fn behavior<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Behavior>, D::E
     .map(Some)
 }
 
-fn action<'de, D: Deserializer<'de>>(from: D) -> Result<Action, D::Error> {
+fn action<'de, D: Deserializer<'de>>(from: D) -> Result<PartialAction, D::Error> {
     from.deserialize_any(NameOrTable {
         without_value: |name| {
             (name == "command").then_some(Err(r#"write { command = "kitty" }, with your command"#))
@@ -375,14 +463,28 @@ fn action<'de, D: Deserializer<'de>>(from: D) -> Result<Action, D::Error> {
     })
 }
 
-fn seek_seconds<'de, D: Deserializer<'de>>(from: D) -> Result<u16, D::Error> {
+fn seek_seconds<'de, D: Deserializer<'de>>(
+    from: D,
+) -> Result<Option<toml::Spanned<u16>>, D::Error> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields, expecting = "a table such as { seconds = 5 }")]
     struct Seek {
-        #[serde(default = "default_seek_seconds")]
-        seconds: u16,
+        seconds: Option<toml::Spanned<u16>>,
     }
     Seek::deserialize(from).map(|seek| seek.seconds)
+}
+
+fn spanned_command_text<'de, D: Deserializer<'de>>(
+    from: D,
+) -> Result<toml::Spanned<String>, D::Error> {
+    struct CommandText(String);
+    impl<'de> Deserialize<'de> for CommandText {
+        fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+            command_text(from).map(Self)
+        }
+    }
+    let spanned = toml::Spanned::<CommandText>::deserialize(from)?;
+    Ok(toml::Spanned::new(spanned.span(), spanned.into_inner().0))
 }
 
 fn command_text<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Error> {
@@ -471,30 +573,167 @@ impl Default for Edges {
 }
 
 impl PartialConfig {
-    fn or(self, default: Config) -> Config {
-        Config {
+    fn into_config(self, default: Config) -> (Config, ConfigSpans) {
+        let (overlay_delay_ms, delay_span) = take_spanned(self.overlay_delay_ms);
+        let (left, left_spans) = self.edges.left.into_edge(default.edges.left);
+        let (right, right_spans) = self.edges.right.into_edge(default.edges.right);
+        let (top, top_spans) = self.edges.top.into_edge(default.edges.top);
+        let (bottom, bottom_spans) = self.edges.bottom.into_edge(default.edges.bottom);
+        let (shapes, shape_spans) = match self.shapes {
+            Some(shapes) => shapes.into_iter().map(PartialShape::into_shape).unzip(),
+            None => (default.shapes, Vec::new()),
+        };
+        let config = Config {
             trigger_key: self.trigger_key.unwrap_or(default.trigger_key),
-            overlay_delay_ms: self.overlay_delay_ms.unwrap_or(default.overlay_delay_ms),
+            overlay_delay_ms: overlay_delay_ms.unwrap_or(default.overlay_delay_ms),
             edges: Edges {
-                left: self.edges.left.or(default.edges.left),
-                right: self.edges.right.or(default.edges.right),
-                top: self.edges.top.or(default.edges.top),
-                bottom: self.edges.bottom.or(default.edges.bottom),
+                left,
+                right,
+                top,
+                bottom,
             },
-            shapes: self.shapes.unwrap_or(default.shapes),
-        }
+            shapes,
+        };
+        let spans = ConfigSpans {
+            overlay_delay_ms: delay_span,
+            edges: [left_spans, right_spans, top_spans, bottom_spans],
+            shapes: shape_spans,
+        };
+        (config, spans)
     }
 }
 
 impl PartialEdge {
-    fn or(self, default: Edge) -> Edge {
-        Edge {
+    fn into_edge(self, default: Edge) -> (Edge, EdgeSpans) {
+        let (size_mm, size_span) = take_spanned(self.size_mm);
+        let (sensitivity, sensitivity_span) = take_spanned(self.sensitivity);
+        let (behavior, seek_seconds, buttons, button_commands) = match self.behavior {
+            Some(behavior) => behavior.into_behavior(),
+            None => (default.behavior, None, None, Vec::new()),
+        };
+        let edge = Edge {
             enabled: self.enabled.unwrap_or(default.enabled),
-            size_mm: self.size_mm.unwrap_or(default.size_mm),
+            size_mm: size_mm.unwrap_or(default.size_mm),
             color: self.color.unwrap_or(default.color),
-            sensitivity: self.sensitivity.unwrap_or(default.sensitivity),
-            behavior: self.behavior.unwrap_or(default.behavior),
+            sensitivity: sensitivity.unwrap_or(default.sensitivity),
+            behavior,
+        };
+        let spans = EdgeSpans {
+            size_mm: size_span,
+            sensitivity: sensitivity_span,
+            seek_seconds,
+            buttons,
+            button_commands,
+        };
+        (edge, spans)
+    }
+}
+
+impl PartialBehavior {
+    fn into_behavior(self) -> (Behavior, Option<Span>, Option<Span>, Vec<Option<Span>>) {
+        match self {
+            PartialBehavior::Volume => (Behavior::Volume, None, None, Vec::new()),
+            PartialBehavior::Brightness => (Behavior::Brightness, None, None, Vec::new()),
+            PartialBehavior::Seek { seconds } => {
+                let (seconds, span) = take_spanned(seconds);
+                (
+                    Behavior::Seek {
+                        seconds: seconds.unwrap_or_else(default_seek_seconds),
+                    },
+                    span,
+                    None,
+                    Vec::new(),
+                )
+            }
+            PartialBehavior::Buttons(buttons) => {
+                let span = buttons.span();
+                let (buttons, commands) = buttons
+                    .into_inner()
+                    .into_iter()
+                    .map(|button| {
+                        let (action, command) = button.action.into_action();
+                        (
+                            Button {
+                                label: button.label,
+                                action,
+                            },
+                            command,
+                        )
+                    })
+                    .unzip();
+                (Behavior::Buttons(buttons), None, Some(span), commands)
+            }
         }
+    }
+}
+
+impl PartialAction {
+    fn into_action(self) -> (Action, Option<Span>) {
+        match self {
+            PartialAction::Screenshot => (Action::Screenshot, None),
+            PartialAction::PlayPause => (Action::PlayPause, None),
+            PartialAction::NextTrack => (Action::NextTrack, None),
+            PartialAction::PreviousTrack => (Action::PreviousTrack, None),
+            PartialAction::Mute => (Action::Mute, None),
+            PartialAction::MicMute => (Action::MicMute, None),
+            PartialAction::EmptyWorkspace => (Action::EmptyWorkspace, None),
+            PartialAction::Launcher => (Action::Launcher, None),
+            PartialAction::LockScreen => (Action::LockScreen, None),
+            PartialAction::Command { command } => {
+                let span = command.span();
+                (
+                    Action::Command {
+                        command: command.into_inner(),
+                    },
+                    Some(span),
+                )
+            }
+        }
+    }
+}
+
+impl PartialShape {
+    fn into_shape(self) -> (Shape, ShapeSpans) {
+        let name_span = self.name.span();
+        let (action, command) = self.action.into_action();
+        let mut samples = [const { Vec::new() }; 3];
+        let mut sample_spans: [Option<SampleSpans>; 3] = [None, None, None];
+        for (i, sample) in self.samples.into_iter().enumerate() {
+            let span = sample.span();
+            let mut points = Vec::new();
+            let mut point_spans = Vec::new();
+            for [x, y] in sample.into_inner() {
+                point_spans.push([x.span(), y.span()]);
+                points.push([x.into_inner(), y.into_inner()]);
+            }
+            samples[i] = points;
+            sample_spans[i] = Some(SampleSpans {
+                span,
+                points: point_spans,
+            });
+        }
+        let shape = Shape {
+            name: self.name.into_inner(),
+            action,
+            enabled: self.enabled,
+            samples,
+        };
+        let spans = ShapeSpans {
+            name: name_span,
+            command,
+            samples: sample_spans.map(|s| s.unwrap_or_else(|| unreachable!())),
+        };
+        (shape, spans)
+    }
+}
+
+fn take_spanned<T>(spanned: Option<toml::Spanned<T>>) -> (Option<T>, Option<Span>) {
+    match spanned {
+        Some(spanned) => {
+            let span = spanned.span();
+            (Some(spanned.into_inner()), Some(span))
+        }
+        None => (None, None),
     }
 }
 
@@ -571,20 +810,23 @@ impl Config {
     /// A missing file gives the defaults. The result is valid for `pad`.
     pub fn load(path: &Path, pad: Pad) -> Result<Self, ConfigError> {
         let read = || {
-            let partial: PartialConfig = match fs::read_to_string(path) {
-                Ok(text) => toml::from_str(&text).map_err(|e| {
-                    let problem = e.to_string();
-                    // The parser's words for a value where a name stands alone, and for `{}`.
-                    let plain = problem
-                        .replace("expected unit", "expected only the name in quotes")
-                        .replace("expected enum", "expected a name in quotes or in { }");
-                    plain.trim_end().to_owned()
-                })?,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => PartialConfig::default(),
+            let (partial, text): (PartialConfig, Option<String>) = match fs::read_to_string(path) {
+                Ok(text) => {
+                    let partial = toml::from_str(&text).map_err(|e| {
+                        let problem = e.to_string();
+                        // The parser's words for a value where a name stands alone, and for `{}`.
+                        let plain = problem
+                            .replace("expected unit", "expected only the name in quotes")
+                            .replace("expected enum", "expected a name in quotes or in { }");
+                        plain.trim_end().to_owned()
+                    })?;
+                    (partial, Some(text))
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (PartialConfig::default(), None),
                 Err(e) => return Err(e.to_string()),
             };
-            let config = partial.or(Self::defaults_for(pad)?);
-            config.validate(pad)?;
+            let (config, spans) = partial.into_config(Self::defaults_for(pad)?);
+            config.validate_at(pad, text.as_deref().map(|t| (t, &spans)))?;
             Ok(config)
         };
         read().map_err(|problem| ConfigError::new(path, problem))
@@ -601,36 +843,70 @@ impl Config {
     }
 
     pub fn validate(&self, pad: Pad) -> Result<(), String> {
+        self.validate_at(pad, None)
+    }
+
+    fn validate_at(&self, pad: Pad, source: Option<(&str, &ConfigSpans)>) -> Result<(), String> {
+        let text = source.map(|(text, _)| text);
+        let spans = source.map(|(_, spans)| spans);
         in_range("touchpad width in mm", pad.width_mm, PAD_WIDTH_MM)?;
         in_range("touchpad height in mm", pad.height_mm, PAD_HEIGHT_MM)?;
-        in_range("overlay_delay_ms", self.overlay_delay_ms, OVERLAY_DELAY_MS)?;
-        for (name, edge) in [
+        locate(
+            text,
+            spans.and_then(|s| s.overlay_delay_ms.as_ref()),
+            in_range("overlay_delay_ms", self.overlay_delay_ms, OVERLAY_DELAY_MS),
+        )?;
+        for (i, (name, edge)) in [
             ("edges.left", &self.edges.left),
             ("edges.right", &self.edges.right),
             ("edges.top", &self.edges.top),
             ("edges.bottom", &self.edges.bottom),
-        ] {
-            in_range(&format!("{name}.size_mm"), edge.size_mm, EDGE_SIZE_MM)?;
-            in_range(
-                &format!("{name}.sensitivity"),
-                edge.sensitivity,
-                SENSITIVITY,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let edge_spans = spans.map(|s| &s.edges[i]);
+            locate(
+                text,
+                edge_spans.and_then(|s| s.size_mm.as_ref()),
+                in_range(&format!("{name}.size_mm"), edge.size_mm, EDGE_SIZE_MM),
+            )?;
+            locate(
+                text,
+                edge_spans.and_then(|s| s.sensitivity.as_ref()),
+                in_range(
+                    &format!("{name}.sensitivity"),
+                    edge.sensitivity,
+                    SENSITIVITY,
+                ),
             )?;
             match &edge.behavior {
                 Behavior::Volume | Behavior::Brightness => {}
-                Behavior::Seek { seconds } => {
-                    in_range(&format!("{name} seek seconds"), *seconds, SEEK_SECONDS)?;
-                }
+                Behavior::Seek { seconds } => locate(
+                    text,
+                    edge_spans.and_then(|s| s.seek_seconds.as_ref()),
+                    in_range(&format!("{name} seek seconds"), *seconds, SEEK_SECONDS),
+                )?,
                 Behavior::Buttons(buttons) => {
-                    in_range(
-                        &format!("{name} number of buttons"),
-                        buttons.len(),
-                        BUTTON_COUNT,
+                    locate(
+                        text,
+                        edge_spans.and_then(|s| s.buttons.as_ref()),
+                        in_range(
+                            &format!("{name} number of buttons"),
+                            buttons.len(),
+                            BUTTON_COUNT,
+                        ),
                     )?;
-                    for button in buttons {
-                        button
-                            .action
-                            .validate(&format!("{name} button {:?}", button.label))?;
+                    for (j, button) in buttons.iter().enumerate() {
+                        locate(
+                            text,
+                            edge_spans
+                                .and_then(|s| s.button_commands.get(j))
+                                .and_then(Option::as_ref),
+                            button
+                                .action
+                                .validate(&format!("{name} button {:?}", button.label)),
+                        )?;
                     }
                 }
             }
@@ -647,37 +923,103 @@ impl Config {
                 ));
             }
         }
-        self.shapes.iter().try_for_each(Shape::validate)
+        for (i, shape) in self.shapes.iter().enumerate() {
+            shape.validate_at(text, spans.and_then(|s| s.shapes.get(i)))?;
+        }
+        Ok(())
     }
 }
 
 impl Shape {
-    fn validate(&self) -> Result<(), String> {
+    fn validate_at(&self, text: Option<&str>, spans: Option<&ShapeSpans>) -> Result<(), String> {
         if self.name.trim().is_empty() {
-            return Err("a shape has an empty name".into());
+            return locate(
+                text,
+                spans.map(|s| &s.name),
+                Err("a shape has an empty name".into()),
+            );
         }
         let name = format!("shape {:?}", self.name);
-        self.action.validate(&name)?;
+        locate(
+            text,
+            spans.and_then(|s| s.command.as_ref()),
+            self.action.validate(&name),
+        )?;
         for (i, sample) in self.samples.iter().enumerate() {
+            let sample_spans = spans.map(|s| &s.samples[i]);
             let name = format!("{name} sample {}", i + 1);
             if sample.len() > MAX_SAMPLE_POINTS {
-                return Err(format!(
-                    "{name} has {} points, at most {MAX_SAMPLE_POINTS} are allowed",
-                    sample.len()
-                ));
+                return locate(
+                    text,
+                    sample_spans.map(|s| &s.span),
+                    Err(format!(
+                        "{name} has {} points, at most {MAX_SAMPLE_POINTS} are allowed",
+                        sample.len()
+                    )),
+                );
             }
-            for &coordinate in sample.iter().flatten() {
-                in_range(&format!("{name} coordinate"), coordinate, COORDINATE_MM)?;
+            for (p, point) in sample.iter().enumerate() {
+                for (c, &coordinate) in point.iter().enumerate() {
+                    locate(
+                        text,
+                        sample_spans
+                            .and_then(|s| s.points.get(p))
+                            .map(|pair| &pair[c]),
+                        in_range(&format!("{name} coordinate"), coordinate, COORDINATE_MM),
+                    )?;
+                }
             }
             if shapes::length(sample) < shapes::MIN_LENGTH_MM {
-                return Err(format!(
-                    "{name} is shorter than {} mm",
-                    shapes::MIN_LENGTH_MM
-                ));
+                return locate(
+                    text,
+                    sample_spans.map(|s| &s.span),
+                    Err(format!(
+                        "{name} is shorter than {} mm",
+                        shapes::MIN_LENGTH_MM
+                    )),
+                );
             }
         }
         Ok(())
     }
+}
+
+fn locate(
+    text: Option<&str>,
+    span: Option<&Span>,
+    result: Result<(), String>,
+) -> Result<(), String> {
+    match (text, span, result) {
+        (Some(text), Some(span), Err(problem)) => Err(format_span(text, span.clone(), &problem)),
+        (_, _, result) => result,
+    }
+}
+
+fn format_span(text: &str, span: Span, message: &str) -> String {
+    let start = span.start.min(text.len());
+    let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+    let line_num = text[..line_start].bytes().filter(|&b| b == b'\n').count() + 1;
+    let col_num = text[line_start..start].chars().count() + 1;
+    let line_end = text[line_start..]
+        .find('\n')
+        .map_or(text.len(), |i| line_start + i);
+    let content = text[line_start..line_end]
+        .strip_suffix('\r')
+        .unwrap_or(&text[line_start..line_end]);
+    let end = span.end.min(line_end);
+    let caret_len = text[start..end].chars().count().max(1);
+    let gutter = line_num.to_string().len();
+    format!(
+        "TOML parse error at line {line_num}, column {col_num}\n\
+         {:>gutter$} |\n\
+         {line_num} | {content}\n\
+         {:>gutter$} | {}{}\n\
+         {message}",
+        "",
+        "",
+        " ".repeat(col_num - 1),
+        "^".repeat(caret_len),
+    )
 }
 
 impl Action {
@@ -996,6 +1338,11 @@ mod tests {
                 "[[shapes]]\nname = \"a\"\naction = \"mute\"\nsamples = [\n[[0,0,9],[9,0]],\n[[0,0],[9,0]],\n[[0,0],[9,0]]\n]",
                 "line 5",
             ),
+            ("[edges.left]\nsize_mm = nan", "line 2"),
+            (
+                "[edges.top]\nbehavior = { buttons = [{ label = \"a\", action = { command = \"  \" } }] }",
+                "line 2",
+            ),
         ] {
             let error = dir.load(text).unwrap_err().to_string();
             assert!(error.contains("config.toml"), "{text}: {error}");
@@ -1276,5 +1623,11 @@ mod hunt_config {
             error.problem
         );
         assert!(error.problem.contains("at line 3,"), "{}", error.problem);
+    }
+
+    #[test]
+    fn out_of_range_error_gives_the_line() {
+        let error = load("range", b"\n\n[edges.left]\nsize_mm = 500\n").unwrap_err();
+        assert!(error.problem.contains("line 4"), "{}", error.problem);
     }
 }
