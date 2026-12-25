@@ -131,7 +131,7 @@ fn limited<T: Send + 'static>(
         .unwrap_or_else(|_| Err(no_answer.into()))
 }
 
-/// Why Actions that reach beyond sound and media must not run now.
+/// Why Actions that `check_session` does not always allow must not run now.
 fn why_not_usable() -> Result<Option<&'static str>, String> {
     let mut buffer = PWSTR::null();
     let mut size = 0;

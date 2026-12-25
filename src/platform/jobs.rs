@@ -137,30 +137,24 @@ pub fn report(events: &Events, done: Done) {
     }
 }
 
-/// Another user may be at the touchpad, so only sound and media work on a locked screen.
-/// `why_not_usable` fails if it cannot tell.
+/// Another user may be at the touchpad, so only speakers and media work on a locked screen. Locking
+/// always works, because the answer may be wrong. `why_not_usable` fails if it cannot tell.
 pub fn check_session(
     action: &Action,
     why_not_usable: impl FnOnce() -> Result<Option<&'static str>, String>,
 ) -> Result<(), String> {
-    let harmless_when_locked = matches!(
+    let always_works = matches!(
         action,
         Action::Mute
-            | Action::MicMute
+            | Action::LockScreen
             | Action::PlayPause
             | Action::NextTrack
             | Action::PreviousTrack
     );
-    if harmless_when_locked {
+    if always_works {
         return Ok(());
     }
-    match why_not_usable() {
-        Ok(None) => Ok(()),
-        Ok(Some(problem)) => Err(problem.into()),
-        // Better to lock once too often.
-        Err(_) if *action == Action::LockScreen => Ok(()),
-        Err(problem) => Err(problem),
-    }
+    why_not_usable()?.map_or(Ok(()), |problem| Err(problem.into()))
 }
 
 #[cfg(test)]

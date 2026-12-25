@@ -2,13 +2,15 @@ mod actions;
 mod instance;
 mod keys;
 mod touchpad;
+mod wayland;
 
-use std::fs::File;
-use std::io::{self, PipeWriter, Read};
+use std::fs::{File, OpenOptions};
+use std::io::{self, PipeReader, PipeWriter, Read};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -19,6 +21,7 @@ use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded
 
 pub use actions::Worker;
 pub use instance::{daemon_running, lock_instance};
+pub use wayland::{check_wayland, connect_overlay};
 
 use super::RecordEvent;
 use crate::config::TriggerKey;
@@ -28,6 +31,8 @@ use keys::Keys;
 use touchpad::Touchpad;
 
 const INPUT_FOLDER: &str = "/dev/input";
+/// Readable once a signal asks Rimkey to end.
+static STOP: OnceLock<(PipeReader, PipeWriter)> = OnceLock::new();
 /// Codes below this are keys, not buttons.
 const BUTTONS_START: u16 = 0x100;
 /// Does nothing outside Japanese input methods. A key without a symbol does not work: GTK hides it
@@ -143,6 +148,10 @@ impl Devices {
         }
     }
 
+    pub fn is_grabbed(&self) -> bool {
+        self.touchpad.as_ref().is_some_and(Touchpad::is_grabbed)
+    }
+
     pub fn press_mask_key(&mut self) -> io::Result<()> {
         let Some(mask) = &mut self.mask else {
             return Ok(());
@@ -188,8 +197,15 @@ impl Devices {
         ];
         fds.extend(self.keyboards.iter().map(|k| k.device.as_raw_fd()));
         fds.extend(self.touchpad.iter().map(|t| t.device.as_raw_fd()));
+        let stop = STOP.get().map(|(stop, _)| stop.as_raw_fd());
+        fds.extend(stop);
         let ready = poll(&fds, deadline)?;
         let is_ready = |fd: RawFd| ready.contains(&fd);
+        if stop.is_some_and(is_ready) {
+            self.touchpad = None;
+            // SAFETY: nothing else needs to be cleaned up, and other threads keep running until then.
+            unsafe { libc::_exit(0) };
+        }
 
         let mut timed = Vec::new();
         let lost = |inputs: Vec<Input>| {
@@ -412,19 +428,25 @@ pub fn pad() -> Result<Pad, String> {
     find_touchpad(None).map(|(_, touchpad)| touchpad.pad())
 }
 
-/// Ends the process at once on SIGTERM and SIGINT. The kernel then releases the touchpad.
+/// Lets `Devices::wait` end the process on SIGTERM and SIGINT, after it has released the touchpad.
+/// A second signal ends it at once.
 pub fn exit_on_signals() {
-    extern "C" fn exit(_: libc::c_int) {
-        // SAFETY: `_exit` is allowed in a signal handler.
-        unsafe { libc::_exit(0) }
+    extern "C" fn stop(_: libc::c_int) {
+        if let Some((_, stop)) = STOP.get() {
+            // SAFETY: `write` is allowed in a signal handler, and the byte outlives the call.
+            unsafe { libc::write(stop.as_raw_fd(), [0u8].as_ptr().cast(), 1) };
+        }
     }
-    for signal in [libc::SIGTERM, libc::SIGINT] {
-        // SAFETY: the handler only calls `_exit`.
-        unsafe {
-            libc::signal(
-                signal,
-                exit as extern "C" fn(libc::c_int) as libc::sighandler_t,
-            );
+    if let Ok(pipe) = io::pipe() {
+        let _ = STOP.set(pipe);
+    }
+    // SAFETY: all zeros is valid for `sigaction`, and the handler only calls `write`.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = stop as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART | libc::SA_RESETHAND;
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            libc::sigaction(signal, &action, std::ptr::null_mut());
         }
     }
 }
@@ -434,7 +456,10 @@ fn find_touchpad(only: Option<&Path>) -> Result<(PathBuf, Touchpad), String> {
         .into_iter()
         .find_map(|path| {
             let touchpad = open(&path).and_then(Touchpad::new).ok()??;
-            Some((path, touchpad))
+            // Only the touchpad is ever written to, see `Touchpad::release`.
+            let writable = open_with(&path, File::options().read(true).write(true));
+            let writable = writable.and_then(Touchpad::new).ok().flatten();
+            Some((path, writable.unwrap_or(touchpad)))
         })
         .ok_or_else(|| why_missing("touchpad", only))
 }
@@ -449,6 +474,9 @@ fn why_missing(what: &str, only: Option<&Path>) -> String {
     match (error, only) {
         (Some(error), _) if error.kind() == io::ErrorKind::PermissionDenied => {
             NO_INPUT_PERMISSION.into()
+        }
+        (Some(error), Some(path)) if error.kind() == io::ErrorKind::NotFound => {
+            format!("{} does not exist.", path.display())
         }
         (Some(error), Some(path)) => format!("Cannot open {}: {}", path.display(), error.kind()),
         (_, Some(path)) => format!("{} is not a {what}.", path.display()),
@@ -476,20 +504,12 @@ fn nodes(only: Option<&Path>) -> Vec<PathBuf> {
 }
 
 fn open(path: &Path) -> io::Result<RawDevice> {
-    let file = |write| {
-        File::options()
-            .read(true)
-            .write(write)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(path)
-    };
-    retry(|| {
-        let file = match file(true) {
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => file(false),
-            result => result,
-        }?;
-        RawDevice::from_fd(file.into())
-    })
+    open_with(path, File::options().read(true))
+}
+
+fn open_with(path: &Path, options: &mut OpenOptions) -> io::Result<RawDevice> {
+    options.custom_flags(libc::O_NONBLOCK);
+    retry(|| RawDevice::from_fd(options.open(path)?.into()))
 }
 
 /// The kernel may interrupt any request to an input device, even without a signal handler.
@@ -629,12 +649,15 @@ mod tests {
             .name("Rimkey test touchpad")
             .with_properties(&AttributeSet::from_iter([PropType::POINTER]))?
             .with_keys(&AttributeSet::from_iter([
+                KeyCode::BTN_TOUCH,
                 KeyCode::BTN_TOOL_FINGER,
                 KeyCode::BTN_LEFT,
             ]))?
             .with_absolute_axis(&axis(Abs::ABS_X, 1000, 10))?
             .with_absolute_axis(&axis(Abs::ABS_MT_SLOT, 1, 0))?
             .with_absolute_axis(&axis(Abs::ABS_MT_TRACKING_ID, 65535, 0))?
+            .with_absolute_axis(&axis(Abs::ABS_MT_TOOL_TYPE, 2, 0))?
+            .with_absolute_axis(&axis(Abs::ABS_MT_PRESSURE, 255, 0))?
             .with_absolute_axis(&axis(Abs::ABS_MT_POSITION_X, 1000, 10))?
             .with_absolute_axis(&axis(Abs::ABS_MT_POSITION_Y, 500, 10))?
             .build()
@@ -688,12 +711,43 @@ mod tests {
             assert!(!is_free(&path));
 
             pad.emit(&[down]).unwrap();
+            assert!(!touchpad.set_grab(false).unwrap());
             touchpad.read().unwrap();
             assert!(!touchpad.set_grab(false).unwrap());
             pad.emit(&[up]).unwrap();
             touchpad.read().unwrap();
             assert!(touchpad.set_grab(false).unwrap());
         }
+    }
+
+    /// Clicks arrive all the time, so some fall between the grab and the check after it.
+    #[test]
+    fn a_refused_grab_is_undone() {
+        let Some((mut pad, path)) = plug_pad() else {
+            return;
+        };
+        let mut touchpad = touchpad(&path);
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let clicks = thread::spawn(move || {
+            while stopped.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
+                for value in [1, 0] {
+                    let button = InputEvent::new(EventType::KEY.0, KeyCode::BTN_LEFT.0, value);
+                    pad.emit(&[button]).unwrap();
+                }
+            }
+            pad
+        });
+        for _ in 0..20_000 {
+            touchpad.read().unwrap();
+            let grabbed = touchpad.set_grab(true).unwrap();
+            assert_eq!(touchpad.is_grabbed(), grabbed);
+            while !touchpad.set_grab(false).unwrap() {
+                touchpad.read().unwrap();
+            }
+        }
+        drop(stop);
+        let _pad = clicks.join().unwrap();
+        assert!(is_free(&path));
     }
 
     fn tap(pad: &mut VirtualDevice, slot: i32, id: i32) {
@@ -707,45 +761,163 @@ mod tests {
         }
     }
 
+    fn touchpad(path: &Path) -> Touchpad {
+        let (_, mut touchpad) = find_touchpad(Some(path)).unwrap();
+        touchpad.resync().unwrap();
+        touchpad
+    }
+
+    /// The compositor adds up the changes it gets, so after every release it must know what the
+    /// kernel knows, whatever happened during the grab.
     #[test]
-    fn the_compositor_finds_its_slot_again_after_a_grab() {
+    fn the_compositor_misses_nothing_of_a_grab() {
+        let Some((mut pad, path)) = plug_pad() else {
+            return;
+        };
+        let mut compositor = touchpad(&path);
+        let mut rimkey = touchpad(&path);
+        let mut seed = 1u32;
+        let mut random = |below: i32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as i32 % below
+        };
+        // Tracking id and palm of each slot.
+        let mut contacts = [(-1, false); 2];
+        let (mut releases, mut palms) = (0, 0);
+        for id in 1..2000 {
+            let slot = random(2) as usize;
+            let (down, palm) = contacts[slot];
+            contacts[slot] = if down < 0 {
+                (id, random(2) == 0)
+            } else if random(2) == 0 {
+                (-1, palm)
+            } else {
+                (down, palm || random(4) == 0)
+            };
+            let (tracking_id, palm) = contacts[slot];
+            let mut changes = vec![
+                (Abs::ABS_MT_SLOT, slot as i32),
+                (Abs::ABS_MT_TRACKING_ID, tracking_id),
+            ];
+            if tracking_id >= 0 {
+                changes.extend([
+                    (Abs::ABS_MT_TOOL_TYPE, if palm { 2 } else { 0 }),
+                    (Abs::ABS_MT_PRESSURE, random(255)),
+                    (Abs::ABS_MT_POSITION_X, random(1000)),
+                    (Abs::ABS_MT_POSITION_Y, random(500)),
+                ]);
+            }
+            let any = contacts.iter().any(|&(id, _)| id >= 0);
+            let changes = changes
+                .into_iter()
+                .map(|(axis, value)| InputEvent::new(EventType::ABSOLUTE.0, axis.0, value));
+            let keys = [KeyCode::BTN_TOUCH, KeyCode::BTN_TOOL_FINGER]
+                .map(|key| InputEvent::new(EventType::KEY.0, key.0, any.into()));
+            pad.emit(&changes.chain(keys).collect::<Vec<_>>()).unwrap();
+            rimkey.read().unwrap();
+
+            if random(3) == 0 {
+                let was_grabbed = rimkey.is_grabbed();
+                if random(20) == 0 {
+                    drop(rimkey);
+                    rimkey = touchpad(&path);
+                } else if !rimkey.set_grab(!was_grabbed).unwrap() {
+                    // A palm is lifted first.
+                    rimkey.read().unwrap();
+                    if !rimkey.set_grab(!was_grabbed).unwrap() {
+                        continue;
+                    }
+                }
+                rimkey.read().unwrap();
+                if was_grabbed {
+                    releases += 1;
+                    palms += i32::from(any);
+                }
+            }
+            if !rimkey.is_grabbed() && random(3) == 0 {
+                compositor.read().unwrap();
+                assert_eq!(
+                    compositor.now(),
+                    touchpad(&path).now(),
+                    "{id}: {contacts:?}"
+                );
+            }
+        }
+        assert!(releases > 100 && palms > 20, "{releases} {palms}");
+    }
+
+    #[test]
+    fn a_slot_does_not_stay_a_palm_because_of_a_finger_nobody_read() {
+        let Some((mut pad, path)) = plug_pad() else {
+            return;
+        };
+        let mut compositor = touchpad(&path);
+        let mut rimkey = touchpad(&path);
+        let mut touch = |tracking_id, tool| {
+            for tracking_id in [tracking_id, -1] {
+                pad.emit(&[
+                    InputEvent::new(
+                        EventType::ABSOLUTE.0,
+                        Abs::ABS_MT_TRACKING_ID.0,
+                        tracking_id,
+                    ),
+                    InputEvent::new(EventType::ABSOLUTE.0, Abs::ABS_MT_TOOL_TYPE.0, tool),
+                ])
+                .unwrap();
+            }
+        };
+        touch(1, 2);
+        rimkey.read().unwrap();
+        assert!(rimkey.set_grab(true).unwrap());
+        touch(2, 0);
+        drop(rimkey);
+        touch(3, 0);
+        let phases: Vec<_> = compositor
+            .read()
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, input)| match input {
+                Input::Touch { id: 3, phase, .. } => Some(phase),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(phases, [Phase::Down, Phase::Up]);
+    }
+
+    /// Two ids in a row without a lift between them would be one too many for the compositor.
+    #[test]
+    fn a_palm_that_takes_the_place_of_another_during_a_grab_is_a_lift_and_a_landing() {
         let Some((mut pad, path)) = plug_pad() else {
             return;
         };
         let mut compositor = open(&path).unwrap();
-        let mut slot = 0;
-        let mut landed = || {
-            let mut landed = Vec::new();
-            for event in read_events(&mut compositor).unwrap().unwrap() {
-                match (event.event_type(), Abs(event.code())) {
-                    (EventType::ABSOLUTE, Abs::ABS_MT_SLOT) => slot = event.value(),
-                    (EventType::ABSOLUTE, Abs::ABS_MT_TRACKING_ID) if event.value() >= 0 => {
-                        landed.push((slot, event.value()));
-                    }
-                    _ => {}
-                }
-            }
-            landed
+        let mut rimkey = touchpad(&path);
+        let mut set = |tracking_id| {
+            let event = |axis: Abs, value| InputEvent::new(EventType::ABSOLUTE.0, axis.0, value);
+            pad.emit(&[
+                event(Abs::ABS_MT_TRACKING_ID, tracking_id),
+                event(Abs::ABS_MT_TOOL_TYPE, 2),
+            ])
+            .unwrap();
         };
-        let new = || Touchpad::new(open(&path).unwrap()).unwrap().unwrap();
-        let mut touchpad = new();
-        touchpad.resync().unwrap();
-        for (id, dropped) in [(10, false), (20, true)] {
-            tap(&mut pad, 0, id);
-            touchpad.read().unwrap();
-            assert_eq!(landed(), [(0, id)]);
-            assert!(touchpad.set_grab(true).unwrap());
-            tap(&mut pad, 1, id + 1);
-            touchpad.read().unwrap();
-            if dropped {
-                touchpad = new();
-            } else {
-                assert!(touchpad.set_grab(false).unwrap());
-                assert_eq!(touchpad.read().unwrap(), []);
-            }
-            tap(&mut pad, 1, id + 2);
-            assert_eq!(landed(), [(1, id + 2)]);
-        }
+        set(1);
+        rimkey.read().unwrap();
+        assert!(!rimkey.set_grab(true).unwrap(), "the palm is lifted first");
+        rimkey.read().unwrap();
+        assert!(rimkey.set_grab(true).unwrap());
+        set(-1);
+        set(2);
+        rimkey.read().unwrap();
+        assert!(rimkey.set_grab(false).unwrap());
+        set(2);
+        let ids: Vec<_> = read_events(&mut compositor)
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.code() == Abs::ABS_MT_TRACKING_ID.0)
+            .map(|event| event.value())
+            .collect();
+        assert_eq!(ids, [1, -1, 2]);
     }
 
     #[test]
@@ -753,13 +925,7 @@ mod tests {
         let Some((mut pad, path)) = plug_pad() else {
             return;
         };
-        let file = File::options()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&path)
-            .unwrap();
-        let device = retry(|| RawDevice::from_fd(file.try_clone()?.into())).unwrap();
-        let mut touchpad = Touchpad::new(device).unwrap().unwrap();
+        let mut touchpad = Touchpad::new(open(&path).unwrap()).unwrap().unwrap();
         touchpad.resync().unwrap();
         assert!(touchpad.set_grab(true).unwrap());
         tap(&mut pad, 1, 5);

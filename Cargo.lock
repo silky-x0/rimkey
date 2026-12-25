@@ -2076,6 +2076,7 @@ dependencies = [
  "libc",
  "serde",
  "toml",
+ "wayland-client",
  "windows",
  "windows-future",
  "winit-core",

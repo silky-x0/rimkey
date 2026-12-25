@@ -1,6 +1,8 @@
 //! Drives the real binary in a dry run with a virtual touchpad and keyboard.
 #![cfg(target_os = "linux")]
 
+mod compositor;
+
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::symlink;
@@ -223,6 +225,16 @@ impl Rig {
         );
     }
 
+    /// Returns only once the daemon has stopped. Until then it could still see a part of what
+    /// happens next.
+    fn stall(&self) {
+        self.signal(libc::SIGSTOP);
+        let mut status = 0;
+        // SAFETY: `status` is valid, and `Child` has not waited for the process.
+        unsafe { libc::waitpid(self.daemon.id() as i32, &mut status, libc::WUNTRACED) };
+        assert!(libc::WIFSTOPPED(status), "{status}");
+    }
+
     fn write_config(&self, text: &str) {
         let folder = self.folder.join("config/rimkey");
         fs::create_dir_all(&folder).unwrap();
@@ -430,7 +442,7 @@ fn a_finger_that_lands_right_after_a_lift_delays_the_grab() {
     };
     rig.key(ALT, true);
     rig.expect_silence();
-    rig.signal(libc::SIGSTOP);
+    rig.stall();
     rig.up();
     rig.down(CANVAS);
     rig.signal(libc::SIGCONT);
@@ -446,7 +458,7 @@ fn a_finger_that_lands_right_after_a_lift_delays_the_grab() {
 #[test]
 fn a_tap_that_the_pointer_got_runs_nothing() {
     let Some(mut rig) = Rig::start() else { return };
-    rig.signal(libc::SIGSTOP);
+    rig.stall();
     rig.key(ALT, true);
     rig.down(PLAY_PAUSE);
     rig.up();
@@ -540,6 +552,53 @@ fn the_touchpad_is_free_after_every_kind_of_exit() {
     }
 }
 
+/// The kernel names a slot only when it changes, so another program must not lose track of it.
+#[test]
+fn a_signal_in_zone_mode_leaves_the_touchpad_as_it_was() {
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let Some(mut rig) = Rig::start() else { return };
+        let mut other = retry(|| RawDevice::open(rig.folder.join("pad"))).unwrap();
+        rig.enter();
+        rig.frame(&[(Abs::ABS_MT_SLOT, 1)]);
+        rig.down(CANVAS);
+        rig.up();
+        rig.signal(signal);
+        assert!(rig.daemon.wait().unwrap().success());
+        rig.frame(&[(Abs::ABS_MT_SLOT, 1)]);
+        rig.down(PLAY_PAUSE);
+        let events: Vec<_> = other.fetch_events().unwrap().collect();
+        let of = |axis: Abs| {
+            let events = events.iter().enumerate();
+            events.filter(move |(_, event)| {
+                event.event_type() == EventType::ABSOLUTE && event.code() == axis.0
+            })
+        };
+        let (landed, _) = of(Abs::ABS_MT_TRACKING_ID).next().unwrap();
+        let slot = of(Abs::ABS_MT_SLOT).take_while(|(at, _)| *at < landed);
+        assert_eq!(slot.last().map(|(_, event)| event.value()), Some(1));
+    }
+}
+
+#[test]
+fn only_the_touchpad_is_opened_for_writing() {
+    let Some(rig) = Rig::start() else { return };
+    let process = PathBuf::from(format!("/proc/{}", rig.daemon.id()));
+    let writable = |link: &str| {
+        let node = fs::canonicalize(rig.folder.join(link)).unwrap();
+        let open: Vec<_> = fs::read_dir(process.join("fd"))
+            .unwrap()
+            .map(|fd| fd.unwrap())
+            .filter(|fd| fs::read_link(fd.path()).is_ok_and(|to| to == node))
+            .map(|fd| fs::read_to_string(process.join("fdinfo").join(fd.file_name())).unwrap())
+            .collect();
+        assert_eq!(open.len(), 1, "{link}");
+        let flags = open[0].lines().find_map(|line| line.strip_prefix("flags:"));
+        !flags.unwrap().trim().ends_with('0')
+    };
+    assert!(writable("pad"));
+    assert!(!writable("keyboard"));
+}
+
 #[test]
 fn survives_unplugging() {
     let Some(mut rig) = Rig::start() else { return };
@@ -594,7 +653,7 @@ fn survives_dropped_events() {
     let Some(mut rig) = Rig::start() else { return };
     rig.enter();
     rig.down(RIGHT);
-    rig.signal(libc::SIGSTOP);
+    rig.stall();
     for i in 0..5000 {
         rig.slide([96.0, 20.0 + (i % 10) as f32]);
     }
@@ -606,7 +665,7 @@ fn survives_dropped_events() {
     rig.expect(&["Adjust { level: Volume, percent: 2 }"]);
     rig.up();
 
-    rig.signal(libc::SIGSTOP);
+    rig.stall();
     for _ in 0..5000 {
         rig.key(OTHER, true);
         rig.key(OTHER, false);
@@ -776,7 +835,11 @@ fn says_why_it_cannot_start() {
     for (flag, path, problem) in [
         ("--touchpad", &keyboard, "is not a touchpad."),
         ("--keyboard", &pad, "is not a keyboard."),
-        ("--touchpad", &elsewhere.join("none"), "entity not found"),
+        (
+            "--touchpad",
+            &elsewhere.join("none"),
+            "elsewhere/none does not exist.",
+        ),
     ] {
         let mut command = rig.command();
         command
@@ -819,4 +882,41 @@ fn latency() {
     println!("median {:?}, worst {:?}", delays[100], delays[199]);
     // Only the fastest tenth says something about Rimkey when the computer is busy.
     assert!(delays[20] < Duration::from_millis(5));
+}
+
+/// Outside a dry run, with a compositor that goes away.
+#[test]
+fn a_lost_wayland_connection_ends_rimkey_with_a_message() {
+    const GLOBALS: [(&str, u32); 6] = [
+        compositor::LAYER_SHELL,
+        ("wl_compositor", 5),
+        ("wl_shm", 1),
+        ("wl_seat", 1),
+        ("xdg_wm_base", 2),
+        ("zxdg_output_manager_v1", 3),
+    ];
+    let Some(rig) = Rig::start() else { return };
+    // While the Overlay connects, and once it runs.
+    for asks in [1, 2] {
+        let session = rig.folder.join(asks.to_string());
+        fs::create_dir(&session).unwrap();
+        compositor::start(&session.join("wayland"), &GLOBALS, asks);
+        let output = Command::new(env!("CARGO_BIN_EXE_rimkey"))
+            .arg("daemon")
+            .arg("--touchpad")
+            .arg(rig.folder.join("pad"))
+            .arg("--keyboard")
+            .arg(rig.folder.join("keyboard"))
+            .env("XDG_CONFIG_HOME", rig.folder.join("config"))
+            .env("XDG_RUNTIME_DIR", &session)
+            .env("WAYLAND_DISPLAY", "wayland")
+            .env_remove("WAYLAND_SOCKET")
+            .output()
+            .unwrap();
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{log}");
+        assert!(!log.contains("panicked"), "{log}");
+        let lost = "The connection to the Wayland session was lost.\n";
+        assert!(log.ends_with(lost), "{log}");
+    }
 }

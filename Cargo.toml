@@ -14,6 +14,7 @@ toml = "1.2.3"
 evdev = "0.13"
 iced_layershell = { version = "=0.19.1", default-features = false }
 libc = "0.2"
+wayland-client = "0.31"
 # iced_exdevtools 0.19 does not compile against later betas.
 winit-core = "=0.31.0-beta.2"
 

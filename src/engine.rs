@@ -147,7 +147,7 @@ impl Engine {
             Input::Touch { id, phase, at } => match phase {
                 Phase::Down => self.touch_down(id, at, &mut out),
                 Phase::Move => self.touch_move(id, at, &mut out),
-                Phase::Up => self.touch_up(id, at, &mut out),
+                Phase::Up => self.touch_up(id, &mut out),
                 Phase::Cancel => drop(self.touch_cancel(id)),
             },
             Input::PadButtons { held } => self.pad_button_held = held,
@@ -178,10 +178,10 @@ impl Engine {
         out
     }
 
-    /// The last `Grab` or `Release` did not happen, because the touchpad is in use after all. The
+    /// Whether the touchpad really is taken, after a `Grab` or `Release`. If that did not happen, the
     /// next input asks again.
-    pub fn grab_refused(&mut self) {
-        self.grabbed = !self.grabbed;
+    pub fn set_grabbed(&mut self, grabbed: bool) {
+        self.grabbed = grabbed;
     }
 
     /// When to send the next `Tick`.
@@ -311,8 +311,7 @@ impl Engine {
             .and_then(|zone_mode| zone_mode.touch.take_if(|touch| touch.id == id))
     }
 
-    fn touch_up(&mut self, id: i32, at: Point, out: &mut Vec<Output>) {
-        self.touch_move(id, at, out);
+    fn touch_up(&mut self, id: i32, out: &mut Vec<Output>) {
         let Some(touch) = self.touch_cancel(id) else {
             return;
         };
@@ -518,13 +517,13 @@ mod tests {
     fn a_refused_grab_is_asked_again_and_its_touch_does_nothing() {
         let mut rig = Rig::new();
         assert_eq!(rig.trigger(), [Grab]);
-        rig.engine.grab_refused();
+        rig.engine.set_grabbed(false);
         assert_eq!(rig.engine.deadline(), None);
         assert_eq!(rig.at_ms(200).down(1, PLAY), []);
         assert_eq!(rig.up(1, PLAY), [Grab]);
         assert_eq!(rig.send(Input::Tick), [ShowOverlay]);
         assert_eq!(rig.send(Input::TriggerUp), [HideOverlay, Release]);
-        rig.engine.grab_refused();
+        rig.engine.set_grabbed(true);
         assert_eq!(rig.send(Input::Tick), [Release]);
     }
 
@@ -944,15 +943,6 @@ mod tests {
         assert_eq!(rig.engine.config(), &config);
         assert_eq!(rig.trigger(), [Grab]);
         assert_eq!(rig.send(Input::Tick), [ShowOverlay]);
-    }
-
-    #[test]
-    fn the_position_in_up_counts() {
-        let mut rig = Rig::in_zone_mode(|_| {});
-        rig.down(1, PLAY);
-        assert_eq!(rig.up(1, CANVAS), []);
-        rig.down(1, RIGHT);
-        assert_eq!(rig.up(1, [95.0, 29.0]), [volume(2)]);
     }
 
     #[test]
