@@ -443,6 +443,16 @@ impl Contacts {
                 Some(_) => {}
             }
         }
+        // The engine follows a landing finger only if no other is down.
+        touches.sort_by_key(|input| {
+            matches!(
+                input,
+                Input::Touch {
+                    phase: Phase::Down,
+                    ..
+                }
+            )
+        });
         touches
     }
 
@@ -482,6 +492,24 @@ mod tests {
 
     fn touch(id: i32, phase: Phase, at: Point) -> Input {
         Input::Touch { id, phase, at }
+    }
+
+    #[test]
+    fn a_lift_and_a_landing_in_one_frame_report_the_lift_first() {
+        for (leaves, phase) in [((ID, -1), Phase::Up), ((TOOL, 2), Phase::Cancel)] {
+            let mut contacts = contacts();
+            feed(&mut contacts, &[(SLOT, 1), (ID, 1), (X, 320), (Y, 420)]);
+            assert_eq!(
+                feed(
+                    &mut contacts,
+                    &[leaves, (SLOT, 0), (ID, 2), (X, 640), (Y, 420)]
+                ),
+                [
+                    touch(1, phase, [10.0, 10.0]),
+                    touch(2, Phase::Down, [20.0, 10.0])
+                ]
+            );
+        }
     }
 
     #[test]
