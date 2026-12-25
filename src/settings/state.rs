@@ -8,7 +8,7 @@ use crate::config::{
     self, Action, BUTTON_COUNT, Behavior, Button, Color, Config, Edge, Edges, MAX_SAMPLE_POINTS,
     MIN_CANVAS_MM, Shape, TriggerKey,
 };
-use crate::geometry::{Layout, Pad, Point, Side};
+use crate::geometry::{Layout, Pad, Point, Side, Zone};
 use crate::overlay::Status;
 use crate::platform::RecordEvent;
 use crate::shapes;
@@ -754,6 +754,13 @@ impl Settings {
             RecordEvent::Lift => {
                 // Thinning shortens a stroke a little, and the file gets the thinned one.
                 let stroke = thinned(std::mem::take(&mut recording.stroke));
+                let on_canvas = stroke.first().is_some_and(|&first| {
+                    Layout::new(&self.draft.edges, self.pad).zone_at(first) == Zone::Canvas
+                });
+                if recording.take == Take::Try && !on_canvas {
+                    recording.too_short = false;
+                    return;
+                }
                 recording.too_short = shapes::length(&stroke) < shapes::MIN_LENGTH_MM;
                 if recording.too_short {
                     return;
@@ -1343,10 +1350,13 @@ mod tests {
         assert_eq!(settings.selection, Selection::Shape(3));
         settings.update(Message::ShapeName("Cup".into()));
 
+        let on_canvas = |stroke: &[Point]| -> Vec<Point> {
+            stroke.iter().map(|p| [p[0] + 20.0, p[1] + 15.0]).collect()
+        };
         rig.send([Message::Record(Take::Try)]);
-        rig.draw(&cup());
-        rig.draw(&[[0.0, 0.0], [30.0, 0.0]]);
-        let settings = rig.draw(&tick());
+        rig.draw(&on_canvas(&cup()));
+        rig.draw(&[[20.0, 15.0], [50.0, 15.0]]);
+        let settings = rig.draw(&on_canvas(&tick()));
         assert!(settings.is_capturing());
         let expected = [
             Status::Ran("Cup".into()),
@@ -1774,6 +1784,27 @@ mod tests {
         assert_eq!(recording.strokes, Vec::<Vec<Point>>::new());
         assert_eq!(recording.results, []);
         assert!(recording.stroke.is_empty());
+    }
+
+    /// A tick small enough to fit into the right Edge Zone (x >= 89 on PAD).
+    #[test]
+    fn hunt_a_test_stroke_on_an_edge_matches_no_shape() {
+        let mut rig = Rig::new("hunt-edge");
+        let stroke: Vec<Point> = tick()
+            .iter()
+            .map(|p| [90.0 + p[0] * 0.4, 20.0 + p[1] * 0.4])
+            .collect();
+        let layout = Layout::new(&rig.settings.draft.edges, PAD);
+        let zone = layout.zone_at(stroke[0]);
+        assert_eq!(zone, crate::geometry::Zone::Edge(Side::Right));
+        rig.send([Message::Record(Take::Try)]);
+        rig.draw(&stroke);
+        let results = &rig.settings.recording.as_ref().unwrap().results;
+        assert_ne!(
+            results,
+            &[Status::Ran("Tick".into())],
+            "the daemon adjusts the volume here"
+        );
     }
 }
 
