@@ -74,7 +74,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
       - run: cargo build --locked --release
       - if: runner.os == 'Linux'
-        run: tar czf rimkey-linux-x86_64.tar.gz LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.txt Makefile packaging/rimkey.* target/release/rimkey
+        run: tar czf rimkey-linux-x86_64.tar.gz $(ls README.md) LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.txt Makefile packaging/rimkey.* target/release/rimkey
       - if: runner.os == 'Windows'
         run: |
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DVersion=$env:VERSION" packaging\windows\rimkey.iss
