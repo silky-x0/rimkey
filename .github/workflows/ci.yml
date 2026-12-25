@@ -101,6 +101,16 @@ jobs:
       - run: |
           find dist -type f -exec mv -t . {} +
           sha256sum rimkey-* > SHA256SUMS
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$GITHUB_REF_NAME" -q .sha)
+          if [ "$commit" != "$GITHUB_SHA" ]; then
+            echo "::error::$GITHUB_REF_NAME is now at $commit, but these files were built from $GITHUB_SHA."
+            exit 1
+          fi
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" -q '.[].tag_name')
+          if grep -qxF "$GITHUB_REF_NAME" <<< "$releases"; then
+            echo "::error::A release for $GITHUB_REF_NAME already exists. Delete it first."
+            exit 1
+          fi
           gh release create "$GITHUB_REF_NAME" rimkey-* SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --title "Rimkey $GITHUB_REF_NAME" \
             --draft --verify-tag --generate-notes
