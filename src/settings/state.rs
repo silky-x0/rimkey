@@ -36,8 +36,8 @@ pub struct Settings {
     pub running: bool,
     /// Why the config file could not be read. Nothing is saved while this is set.
     pub broken: Option<String>,
-    /// The text of the file when it was last read or written.
-    file: Option<String>,
+    /// What was in the file when it was last read or written.
+    file: DiskFile,
     pub saved: Config,
     pub draft: Config,
     pub delay_text: String,
@@ -49,6 +49,13 @@ pub struct Settings {
     pub question: Option<Question>,
     pub notice: Option<Notice>,
     pub closing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DiskFile {
+    Missing,
+    Bytes(Vec<u8>),
+    Unreadable,
 }
 
 /// Text being typed. It reaches the draft only while it is valid.
@@ -320,7 +327,7 @@ impl Settings {
             pad,
             pad_problem,
             broken: None,
-            file: None,
+            file: DiskFile::Missing,
             delay_text: String::new(),
             edge_texts: Side::ALL.map(|side| config.edges.get(side).text()),
             shape_commands: Vec::new(),
@@ -335,12 +342,16 @@ impl Settings {
         settings
     }
 
-    fn text_on_disk(&self) -> Option<String> {
-        fs::read_to_string(&self.path).ok()
+    fn disk_file(&self) -> DiskFile {
+        match fs::read(&self.path) {
+            Ok(bytes) => DiskFile::Bytes(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => DiskFile::Missing,
+            Err(_) => DiskFile::Unreadable,
+        }
     }
 
     fn load(&mut self) {
-        self.file = self.text_on_disk();
+        self.file = self.disk_file();
         let mut loaded = Config::load(&self.path, self.pad);
         // The size of the touchpad is only a guess then, and so is a problem with it.
         if self.pad_problem.is_some()
@@ -362,7 +373,7 @@ impl Settings {
 
     /// Reads the file again, unless that would lose what was done in this window.
     fn file_changed(&mut self) {
-        if self.text_on_disk() != self.file
+        if self.disk_file() != self.file
             && self.question.is_none()
             && self.recording.is_none()
             && !self.is_unsaved()
@@ -407,7 +418,7 @@ impl Settings {
                 self.notice = Some(Notice::Done("Touchpad found".into()));
                 if reload {
                     self.load();
-                } else if self.text_on_disk() == self.file
+                } else if self.disk_file() == self.file
                     && let Ok(config) = Config::load(&self.path, pad)
                 {
                     // The defaults of missing settings depend on the size.
@@ -812,10 +823,9 @@ impl Settings {
         if !self.changed() || !self.problems().is_empty() {
             return;
         }
-        if self.text_on_disk() == self.file {
-            self.write();
-        } else {
-            self.question = Some(Question::Overwrite);
+        match self.disk_file() {
+            disk if disk != DiskFile::Unreadable && disk == self.file => self.write(),
+            _ => self.question = Some(Question::Overwrite),
         }
     }
 
@@ -823,7 +833,7 @@ impl Settings {
         match self.draft.save(&self.path, self.pad) {
             Ok(()) => {
                 self.broken = None;
-                self.file = self.text_on_disk();
+                self.file = self.disk_file();
                 self.saved = self.draft.clone();
                 let text = match self.pad_problem {
                     Some(_) => "Saved, but the sizes are not checked against your touchpad",
@@ -1717,5 +1727,35 @@ mod tests {
         let settings = rig.send([Message::Resize(Side::Right, 5.0)]);
         assert_eq!(settings.problems(), []);
         assert_eq!(settings.draft.edges.left.size_mm, 80.0);
+    }
+}
+
+#[cfg(test)]
+mod hunt_state {
+    use super::*;
+
+    const PAD: Pad = Pad {
+        width_mm: 101.0,
+        height_mm: 52.0,
+    };
+
+    fn path(name: &str) -> PathBuf {
+        let p =
+            std::env::temp_dir().join(format!("rimkey-hunt-{}-{name}.toml", std::process::id()));
+        let _ = fs::remove_file(&p);
+        p
+    }
+
+    #[test]
+    fn save_asks_before_replacing_a_file_it_cannot_read() {
+        let p = path("unread");
+        let mut settings = Settings::new(p.clone(), Ok(PAD));
+        let theirs = b"# caf\xe9\noverlay_delay_ms = 3\n";
+        fs::write(&p, theirs).unwrap();
+        settings.update(Message::Delay("300".into()));
+        settings.update(Message::Save);
+        let after = fs::read(&p).unwrap();
+        fs::remove_file(&p).unwrap();
+        assert_eq!(after, theirs, "replaced without a question");
     }
 }
