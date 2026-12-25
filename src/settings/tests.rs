@@ -848,6 +848,12 @@ fn is_cut(text: &str, bounds: Rectangle) -> bool {
     // Windows may take each weight of a name in another script from another font.
     let widths = [SANS, MONO, view::medium()].map(|font| text_width(text, size, font));
     let room = lines * bounds.width + 1.0;
+    if cfg!(target_os = "linux") {
+        // Medium is the widest but for Mono. A box may only be too small for it if it was made for
+        // the text in another font.
+        let is_own = |width: &f32| (width - bounds.width).abs() < 0.1;
+        return widths[2] > room && !widths[..2].iter().any(is_own);
+    }
     widths.iter().all(|width| *width > room)
 }
 
