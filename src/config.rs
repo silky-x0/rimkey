@@ -1265,4 +1265,16 @@ mod hunt_config {
             "3rd coordinate silently dropped"
         );
     }
+
+    #[test]
+    fn second_behavior_is_the_one_marked() {
+        let text = b"[edges.left.behavior]\nseek = { seconds = 9 }\nbuttons = [{ label = \"a\", action = \"mute\" }]\n";
+        let error = load("two", text).unwrap_err();
+        assert!(
+            error.problem.contains("remove this one"),
+            "{}",
+            error.problem
+        );
+        assert!(error.problem.contains("at line 3,"), "{}", error.problem);
+    }
 }
