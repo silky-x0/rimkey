@@ -864,10 +864,20 @@ impl Settings {
             }
             let text = &self.edge_texts[side as usize];
             let largest = largest_size(&self.draft.edges, side, self.pad);
-            if let Err(text) = decimal(&text.size, *config::EDGE_SIZE_MM.start()..=largest) {
+            let size = if text.size == one_decimal(edge.size_mm) {
+                in_range(Some(edge.size_mm), *config::EDGE_SIZE_MM.start()..=largest)
+            } else {
+                decimal(&text.size, *config::EDGE_SIZE_MM.start()..=largest)
+            };
+            if let Err(text) = size {
                 add(Field::Size(side), text);
             }
-            if let Err(text) = decimal(&text.sensitivity, config::SENSITIVITY) {
+            let sensitivity = if text.sensitivity == one_decimal(edge.sensitivity) {
+                in_range(Some(edge.sensitivity), config::SENSITIVITY)
+            } else {
+                decimal(&text.sensitivity, config::SENSITIVITY)
+            };
+            if let Err(text) = sensitivity {
                 add(Field::Sensitivity(side), text);
             }
             if Color::try_from(text.color.clone()).is_err() {
@@ -1012,12 +1022,15 @@ fn one_decimal(value: f32) -> String {
     format!("{value:.1}")
 }
 
-fn decimal(text: &str, range: RangeInclusive<f32>) -> Result<f32, String> {
-    let value = text.trim().replace(',', ".").parse().ok();
+fn in_range(value: Option<f32>, range: RangeInclusive<f32>) -> Result<f32, String> {
     value.filter(|value| range.contains(value)).ok_or_else(|| {
         let (min, max) = range.into_inner();
         format!("Write a number from {min} to {max}")
     })
+}
+
+fn decimal(text: &str, range: RangeInclusive<f32>) -> Result<f32, String> {
+    in_range(text.trim().replace(',', ".").parse().ok(), range)
 }
 
 /// Sliders give values such as 1.1000001.
@@ -1744,6 +1757,21 @@ mod hunt_state {
             std::env::temp_dir().join(format!("rimkey-hunt-{}-{name}.toml", std::process::id()));
         let _ = fs::remove_file(&p);
         p
+    }
+
+    #[test]
+    fn a_size_that_loads_has_no_problem_in_the_window() {
+        let p = path("size");
+        fs::write(
+            &p,
+            "[edges.left]\nsize_mm = 78.46\n[edges.right]\nsize_mm = 12.5\n",
+        )
+        .unwrap();
+        Config::load(&p, PAD).unwrap();
+        let settings = Settings::new(p.clone(), Ok(PAD));
+        fs::remove_file(&p).unwrap();
+        let problems: Vec<_> = settings.problems().into_iter().map(|p| p.text).collect();
+        assert!(problems.is_empty(), "{problems:?}");
     }
 
     #[test]
