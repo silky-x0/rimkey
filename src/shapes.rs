@@ -57,6 +57,7 @@ pub fn differ(samples: &[Vec<Point>]) -> bool {
 /// Like `recognise`, but also finds a disabled Shape.
 pub fn closest<'a>(stroke: &[Point], shapes: &'a [Shape]) -> Option<&'a Shape> {
     let stroke = Outline::new(stroke)?;
+    let own = stroke.allowance();
     shapes
         .iter()
         .filter_map(|shape| {
@@ -66,7 +67,8 @@ pub fn closest<'a>(stroke: &[Point], shapes: &'a [Shape]) -> Option<&'a Shape> {
                 .filter_map(|sample| {
                     let sample = Outline::new(sample)?;
                     let mismatch = stroke.mismatch(&sample);
-                    (mismatch < sample.allowance()).then_some(mismatch)
+                    // A stroke without corners has none that could have come early or late.
+                    (mismatch < sample.allowance().min(own)).then_some(mismatch)
                 })
                 .min_by(f32::total_cmp)
                 .map(|mismatch| (mismatch, shape))
@@ -700,10 +702,37 @@ mod tests {
     #[test]
     fn the_closest_shape_wins_whatever_the_order() {
         let circle = arc(0.3, 1.0);
-        assert!(recognise(&circle, &[exact_square()]).is_some());
+        let octagon = (0..=8)
+            .map(|k| {
+                let angle = k as f32 * TAU / 8.0;
+                [10.0 * angle.cos(), 10.0 * angle.sin()]
+            })
+            .collect();
+        let octagon = exact("Octagon", octagon);
+        assert!(recognise(&circle, std::slice::from_ref(&octagon)).is_some());
         let mut shapes = Config::default().shapes;
-        shapes.insert(0, exact_square());
+        shapes.insert(0, octagon);
         assert_eq!(recognise(&circle, &shapes).unwrap().name, "Circle");
+    }
+
+    #[test]
+    fn a_curve_without_a_corner_matches_no_cornered_shape() {
+        let curve = vec![
+            [60.0, 25.0],
+            [59.0, 28.0],
+            [57.0, 31.0],
+            [54.0, 33.0],
+            [50.0, 34.0],
+            [46.0, 33.0],
+        ];
+        let reversed = curve.iter().rev().copied().collect();
+        let mut strokes = vec![turned(&curve, -20.0), turned(&curve, 20.0), reversed, curve];
+        strokes.extend([0.25, 0.3, 0.35, 0.4].map(|turns| arc(0.0, turns)));
+        strokes.extend([-0.2, -0.3].map(|turns| arc(2.0, turns)));
+        for stroke in strokes {
+            assert_eq!(name_of(&stroke), None, "{stroke:?}");
+        }
+        assert_eq!(recognise(&arc(0.3, 1.0), &[exact_square()]), None);
     }
 
     #[test]
