@@ -7,7 +7,9 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{DeserializeOwned, DeserializeSeed, Error, IntoDeserializer, MapAccess, Visitor};
+use serde::de::{
+    DeserializeOwned, DeserializeSeed, Error, IntoDeserializer, MapAccess, SeqAccess, Visitor,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::geometry::{Layout, Pad, Point, Side};
@@ -117,6 +119,7 @@ pub struct Shape {
     pub action: Action,
     #[serde(default = "enabled")]
     pub enabled: bool,
+    #[serde(deserialize_with = "samples")]
     pub samples: [Vec<Point>; 3],
 }
 
@@ -199,9 +202,152 @@ struct Refuse(&'static str);
 impl<'de> DeserializeSeed<'de> for Refuse {
     type Value = ();
 
-    fn deserialize<D: Deserializer<'de>>(self, _: D) -> Result<(), D::Error> {
-        Err(D::Error::custom(self.0))
+    fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<(), D::Error> {
+        struct Any(&'static str);
+
+        impl<'de> Visitor<'de> for Any {
+            type Value = ();
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("nothing")
+            }
+
+            fn visit_bool<E: Error>(self, _: bool) -> Result<(), E> {
+                Err(E::custom(self.0))
+            }
+
+            fn visit_i64<E: Error>(self, _: i64) -> Result<(), E> {
+                Err(E::custom(self.0))
+            }
+
+            fn visit_i128<E: Error>(self, _: i128) -> Result<(), E> {
+                Err(E::custom(self.0))
+            }
+
+            fn visit_u64<E: Error>(self, _: u64) -> Result<(), E> {
+                Err(E::custom(self.0))
+            }
+
+            fn visit_u128<E: Error>(self, _: u128) -> Result<(), E> {
+                Err(E::custom(self.0))
+            }
+
+            fn visit_f64<E: Error>(self, _: f64) -> Result<(), E> {
+                Err(E::custom(self.0))
+            }
+
+            fn visit_str<E: Error>(self, _: &str) -> Result<(), E> {
+                Err(E::custom(self.0))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<(), A::Error> {
+                Err(A::Error::custom(self.0))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, _: A) -> Result<(), A::Error> {
+                Err(A::Error::custom(self.0))
+            }
+        }
+
+        from.deserialize_any(Any(self.0))
     }
+}
+
+fn exact_array<'de, D, S, const N: usize>(
+    from: D,
+    make_seed: impl FnMut() -> S,
+    expected: &'static str,
+    extra: &'static str,
+) -> Result<[S::Value; N], D::Error>
+where
+    D: Deserializer<'de>,
+    S: DeserializeSeed<'de>,
+{
+    struct Exact<F, S, const N: usize> {
+        make_seed: F,
+        expected: &'static str,
+        extra: &'static str,
+        _seed: std::marker::PhantomData<S>,
+    }
+
+    impl<'de, F, S, const N: usize> Visitor<'de> for Exact<F, S, N>
+    where
+        F: FnMut() -> S,
+        S: DeserializeSeed<'de>,
+    {
+        type Value = [S::Value; N];
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str(self.expected)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut items = Vec::with_capacity(N);
+            while items.len() < N {
+                let Some(item) = seq.next_element_seed((self.make_seed)())? else {
+                    return Err(A::Error::invalid_length(items.len(), &self.expected));
+                };
+                items.push(item);
+            }
+            seq.next_element_seed(Refuse(self.extra))?;
+            Ok(items.try_into().unwrap_or_else(|_| unreachable!()))
+        }
+    }
+
+    from.deserialize_seq(Exact {
+        make_seed,
+        expected,
+        extra,
+        _seed: std::marker::PhantomData,
+    })
+}
+
+fn samples<'de, D: Deserializer<'de>>(from: D) -> Result<[Vec<Point>; 3], D::Error> {
+    struct PointSeed;
+    impl<'de> DeserializeSeed<'de> for PointSeed {
+        type Value = Point;
+
+        fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<Point, D::Error> {
+            exact_array(
+                from,
+                || std::marker::PhantomData::<f32>,
+                "2 numbers [x, y]",
+                "a point has only 2 coordinates [x, y], remove this one",
+            )
+        }
+    }
+
+    struct SampleSeed;
+    impl<'de> DeserializeSeed<'de> for SampleSeed {
+        type Value = Vec<Point>;
+
+        fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<Vec<Point>, D::Error> {
+            struct Points;
+            impl<'de> Visitor<'de> for Points {
+                type Value = Vec<Point>;
+
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a list of points in [ ]")
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<Point>, A::Error> {
+                    let mut points = Vec::new();
+                    while let Some(point) = seq.next_element_seed(PointSeed)? {
+                        points.push(point);
+                    }
+                    Ok(points)
+                }
+            }
+            from.deserialize_seq(Points)
+        }
+    }
+
+    exact_array(
+        from,
+        || SampleSeed,
+        "3 samples",
+        "a shape has only 3 samples, remove this one",
+    )
 }
 
 fn behavior<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Behavior>, D::Error> {
@@ -842,6 +988,14 @@ mod tests {
                 "[[shapes]]\nname = \"a\"\naction = \"mute\"\nsamples = [[[0,0],[9,0]]]",
                 "3",
             ),
+            (
+                "[[shapes]]\nname = \"a\"\naction = \"mute\"\nsamples = [\n[[0,0],[9,0]],\n[[0,0],[9,0]],\n[[0,0],[9,0]],\n[[0,0],[9,0]]\n]",
+                "line 8",
+            ),
+            (
+                "[[shapes]]\nname = \"a\"\naction = \"mute\"\nsamples = [\n[[0,0,9],[9,0]],\n[[0,0],[9,0]],\n[[0,0],[9,0]]\n]",
+                "line 5",
+            ),
         ] {
             let error = dir.load(text).unwrap_err().to_string();
             assert!(error.contains("config.toml"), "{text}: {error}");
@@ -1069,5 +1223,46 @@ mod tests {
         let error = Config::default().save(&dir.file(), PAD).unwrap_err();
         assert!(error.problem.contains("symbolic links"), "{error}");
         assert!(dir.file().is_symlink());
+    }
+}
+
+#[cfg(test)]
+mod hunt_config {
+    use super::*;
+    const PAD: Pad = Pad {
+        width_mm: 101.0,
+        height_mm: 52.0,
+    };
+    const S: &str = "[[0, 0], [20, 0]]";
+
+    fn load(name: &str, bytes: &[u8]) -> Result<Config, ConfigError> {
+        let p =
+            std::env::temp_dir().join(format!("rimkey-hunt-{}-{name}.toml", std::process::id()));
+        fs::write(&p, bytes).unwrap();
+        let loaded = Config::load(&p, PAD);
+        fs::remove_file(&p).unwrap();
+        loaded
+    }
+
+    #[test]
+    fn a_fourth_sample_is_refused() {
+        let text = format!(
+            "[[shapes]]\nname = \"a\"\naction = \"mute\"\nsamples = [{S}, {S}, {S}, [[0, 0], [0, 30]]]\n"
+        );
+        assert!(
+            load("four", text.as_bytes()).is_err(),
+            "4th sample silently dropped"
+        );
+    }
+
+    #[test]
+    fn a_third_coordinate_is_refused() {
+        let text = format!(
+            "[[shapes]]\nname = \"a\"\naction = \"mute\"\nsamples = [[[0, 0, 9], [20, 0, 9]], {S}, {S}]\n"
+        );
+        assert!(
+            load("coord", text.as_bytes()).is_err(),
+            "3rd coordinate silently dropped"
+        );
     }
 }
