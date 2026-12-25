@@ -289,7 +289,12 @@ impl Strokes {
 
 /// Makes this the only daemon until the result is dropped.
 pub fn lock_instance() -> Result<impl Sized, String> {
-    claim(DAEMON)?.ok_or_else(|| "Rimkey is already running.".into())
+    let lock = claim(DAEMON)?;
+    // Windows may run the startup entry more than a minute after the user opened Rimkey.
+    if lock.is_none() && !can_print() {
+        std::process::exit(0);
+    }
+    lock.ok_or_else(|| "Rimkey is already running.".into())
 }
 
 pub fn daemon_running() -> bool {
