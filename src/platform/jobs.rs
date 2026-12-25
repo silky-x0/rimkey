@@ -87,8 +87,10 @@ fn work(jobs: &Receiver<Job>, events: &Events) {
     }
 }
 
-/// Merges steps that wait behind a slow command, so the level keeps up with the finger.
+/// Merges steps that wait behind a slow command, so the level keeps up with the finger. Steps that
+/// turn back stay apart, because a limit reached on the way would not hold for their sum.
 fn enqueue(queue: &mut VecDeque<Job>, job: Job) {
+    let same_way = |step: i32, more: i32| (step < 0) == (more < 0);
     match (queue.back_mut(), &job) {
         (
             Some(Job::Adjust { level, percent }),
@@ -96,8 +98,10 @@ fn enqueue(queue: &mut VecDeque<Job>, job: Job) {
                 level: same,
                 percent: more,
             },
-        ) if level == same => *percent += more,
-        (Some(Job::Seek { seconds }), Job::Seek { seconds: more }) => *seconds += more,
+        ) if level == same && same_way(*percent, *more) => *percent += more,
+        (Some(Job::Seek { seconds }), Job::Seek { seconds: more }) if same_way(*seconds, *more) => {
+            *seconds += more;
+        }
         _ => queue.push_back(job),
     }
 }
@@ -183,12 +187,15 @@ mod tests {
             volume(1),
             volume(2),
             volume(-1),
+            volume(-3),
             brightness(4),
+            brightness(-2),
             volume(5),
             play(),
             play(),
             volume(1),
             seek(5),
+            seek(10),
             seek(-10),
         ] {
             enqueue(&mut queue, job);
@@ -196,13 +203,16 @@ mod tests {
         assert_eq!(
             queue,
             [
-                volume(2),
+                volume(3),
+                volume(-4),
                 brightness(4),
+                brightness(-2),
                 volume(5),
                 play(),
                 play(),
                 volume(1),
-                seek(-5),
+                seek(15),
+                seek(-10),
             ]
         );
     }

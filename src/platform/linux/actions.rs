@@ -1291,4 +1291,33 @@ mod tests {
         let opened = std::fs::read_to_string(folder.join("opened")).unwrap();
         assert_eq!(opened, "open\n");
     }
+
+    #[test]
+    fn hunt_merged_volume_steps_respect_the_limit_in_order() {
+        // Volume in percent; `-l 1.0` caps at 100 as the real tool does.
+        let wpctl = "read now < now
+            if [ $1 = set-volume ]; then
+              /bin/sleep 0.5
+              for last; do :; done
+              n=${last%\\%*}
+              case $last in *+) now=$((now + n));; *) now=$((now - n));; esac
+              [ $2 = -l ] && [ $now -gt 100 ] && now=100
+              echo $now > now
+            fi
+            echo Volume: $((now / 100)).$((now / 10 % 10))$((now % 10))";
+        let programs = [("wpctl", wpctl)];
+        let test = "hunt_merged_volume_steps_respect_the_limit_in_order";
+        let Some(folder) = with_programs(test, &programs) else {
+            return;
+        };
+        std::fs::write(folder.join("now"), "99\n").unwrap();
+        let rig = Rig::new();
+        rig.send(volume(1));
+        thread::sleep(Duration::from_millis(200));
+        rig.send(volume(20));
+        rig.send(volume(-10));
+        rig.rest();
+        // 99 +1 = 100, +20 stays 100, -10 = 90.
+        assert_eq!(std::fs::read_to_string(folder.join("now")).unwrap(), "90\n");
+    }
 }
