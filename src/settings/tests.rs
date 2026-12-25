@@ -1303,15 +1303,23 @@ fn a_button_moves_on_with_each_press_of_enter() {
         assert_eq!(labels(&rig)[i], first);
         assert_eq!(rig.focused(), Some(Id::new("Right")));
     }
-    // At the end only the way back is left.
+    // At the end, holding Enter must not bounce the Button back.
     rig.key(Named::Enter);
     assert_eq!(labels(&rig)[last], first);
-    assert_eq!(rig.focused(), Some(Id::new("Left")));
+    assert_ne!(rig.focused(), Some(Id::new("Left")));
+    rig.key(Named::Enter);
+    assert_eq!(labels(&rig)[last], first);
+
+    rig.focus(Id::new("Left"));
     for _ in 0..last {
+        assert_eq!(rig.focused(), Some(Id::new("Left")));
         rig.key(Named::Enter);
     }
     assert_eq!(labels(&rig)[0], first);
-    assert_eq!(rig.focused(), Some(Id::new("Right")));
+    assert_ne!(rig.focused(), Some(Id::new("Right")));
+    rig.key(Named::Enter);
+    assert_eq!(labels(&rig)[0], first);
+
     rig.select(Selection::Button(Side::Top, last));
     rig.focus(Id::new("Remove"));
     for _ in 0..last {
@@ -1319,7 +1327,9 @@ fn a_button_moves_on_with_each_press_of_enter() {
         rig.key(Named::Enter);
     }
     assert_eq!(labels(&rig).len(), 1);
-    assert_eq!(rig.focused(), Some(Id::new("Add")));
+    assert_ne!(rig.focused(), Some(Id::new("Add")));
+    rig.key(Named::Enter);
+    assert_eq!(labels(&rig).len(), 1);
 }
 
 #[test]

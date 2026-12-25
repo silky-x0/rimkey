@@ -103,15 +103,16 @@ impl App {
                 return ask_focus(message);
             }
             Message::From(id, message) => {
-                let others: &[&'static str] = match *message {
-                    Message::SwapButton(_) => &["Left", "Right", "Up", "Down"],
-                    Message::RemoveButton(_) => &["Add"],
-                    _ => &["Reset to defaults"],
-                };
+                let is_button_edit =
+                    matches!(*message, Message::SwapButton(_) | Message::RemoveButton(_));
                 self.settings.update(*message);
                 if id.is_some() {
-                    let others = others.iter().map(|&other| Id::new(other));
-                    next = focus::focus_if_lost(others.collect());
+                    let others = if is_button_edit {
+                        view::first_controls(&self.settings)
+                    } else {
+                        vec![Id::new("Reset to defaults")]
+                    };
+                    next = focus::focus_if_lost(others);
                 }
                 self.asked_from = id;
             }
