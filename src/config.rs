@@ -810,8 +810,14 @@ impl Config {
     /// A missing file gives the defaults. The result is valid for `pad`.
     pub fn load(path: &Path, pad: Pad) -> Result<Self, ConfigError> {
         let read = || {
-            let (partial, text): (PartialConfig, Option<String>) = match fs::read_to_string(path) {
-                Ok(text) => {
+            let (partial, text): (PartialConfig, Option<String>) = match fs::read(path) {
+                Ok(bytes) => {
+                    let text = String::from_utf8(bytes).map_err(|e| {
+                        let valid = &e.as_bytes()[..e.utf8_error().valid_up_to()];
+                        let prefix = std::str::from_utf8(valid).unwrap_or("");
+                        let (line, column) = line_and_column(prefix);
+                        format!("The file is not valid UTF-8 text at line {line}, column {column}.")
+                    })?;
                     let partial = toml::from_str(&text).map_err(|e| {
                         let problem = e.to_string();
                         // The parser's words for a value where a name stands alone, and for `{}`.
@@ -995,11 +1001,17 @@ fn locate(
     }
 }
 
+fn line_and_column(prefix: &str) -> (usize, usize) {
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let tail = prefix.rsplit_once('\n').map_or(prefix, |(_, after)| after);
+    let column = tail.chars().count() + 1;
+    (line, column)
+}
+
 fn format_span(text: &str, span: Span, message: &str) -> String {
     let start = span.start.min(text.len());
     let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
-    let line_num = text[..line_start].bytes().filter(|&b| b == b'\n').count() + 1;
-    let col_num = text[line_start..start].chars().count() + 1;
+    let (line_num, col_num) = line_and_column(&text[..start]);
     let line_end = text[line_start..]
         .find('\n')
         .map_or(text.len(), |i| line_start + i);
@@ -1629,5 +1641,11 @@ mod hunt_config {
     fn out_of_range_error_gives_the_line() {
         let error = load("range", b"\n\n[edges.left]\nsize_mm = 500\n").unwrap_err();
         assert!(error.problem.contains("line 4"), "{}", error.problem);
+    }
+
+    #[test]
+    fn not_utf8_error_gives_the_line() {
+        let error = load("latin1", b"overlay_delay_ms = 3\n# caf\xe9\n").unwrap_err();
+        assert!(error.problem.contains("line 2"), "{}", error.problem);
     }
 }
