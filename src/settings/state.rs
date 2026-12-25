@@ -747,6 +747,10 @@ impl Settings {
                     without_code(&problem)
                 )));
             }
+            RecordEvent::Cancel => {
+                recording.stroke.clear();
+                recording.too_short = false;
+            }
             RecordEvent::Lift => {
                 // Thinning shortens a stroke a little, and the file gets the thinned one.
                 let stroke = thinned(std::mem::take(&mut recording.stroke));
@@ -1740,6 +1744,36 @@ mod tests {
         let settings = rig.send([Message::Resize(Side::Right, 5.0)]);
         assert_eq!(settings.problems(), []);
         assert_eq!(settings.draft.edges.left.size_mm, 80.0);
+    }
+
+    #[test]
+    fn a_cancelled_stroke_is_discarded_in_recording_and_test() {
+        let mut rig = Rig::new("cancel-stroke");
+        let cancel = |rig: &mut Rig, stroke: &[Point]| {
+            let points = stroke.iter().map(|&point| RecordEvent::Point(point));
+            let events: Vec<_> = points.chain([RecordEvent::Cancel]).collect();
+            rig.send(events.into_iter().map(Message::Recorder));
+        };
+
+        rig.send([Message::Record(Take::NewShape)]);
+        cancel(&mut rig, &cup());
+        let recording = rig.settings.recording.as_ref().unwrap();
+        assert_eq!(recording.strokes, Vec::<Vec<Point>>::new());
+        assert!(recording.stroke.is_empty());
+        // A real stroke afterwards does not carry any points from the cancelled one.
+        rig.draw(&cup());
+        assert_eq!(
+            rig.settings.recording.as_ref().unwrap().strokes,
+            vec![cup()]
+        );
+
+        rig.send([Message::Escape, Message::Record(Take::Try)]);
+        let on_canvas: Vec<Point> = tick().iter().map(|p| [35.0 + p[0], 15.0 + p[1]]).collect();
+        cancel(&mut rig, &on_canvas);
+        let recording = rig.settings.recording.as_ref().unwrap();
+        assert_eq!(recording.strokes, Vec::<Vec<Point>>::new());
+        assert_eq!(recording.results, []);
+        assert!(recording.stroke.is_empty());
     }
 }
 

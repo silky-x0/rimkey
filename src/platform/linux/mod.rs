@@ -391,7 +391,7 @@ fn record(
                 Phase::Down | Phase::Move => RecordEvent::Point(at),
                 Phase::Up | Phase::Cancel => {
                     finger = None;
-                    RecordEvent::Lift
+                    RecordEvent::end(phase)
                 }
             };
             let _ = events.unbounded_send(event);

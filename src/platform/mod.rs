@@ -26,7 +26,18 @@ pub enum RecordEvent {
     Point(Point),
     /// The finger lifted, so the stroke is complete.
     Lift,
+    /// The touchpad cancelled the touch, e.g. for a palm.
+    Cancel,
     Failed(String),
+}
+
+impl RecordEvent {
+    pub(crate) fn end(phase: crate::engine::Phase) -> Self {
+        match phase {
+            crate::engine::Phase::Cancel => Self::Cancel,
+            _ => Self::Lift,
+        }
+    }
 }
 
 /// Work for `Actions`.

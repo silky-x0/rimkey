@@ -255,7 +255,7 @@ impl Recorder {
             }
             let event = if lifted {
                 finger = None;
-                RecordEvent::Lift
+                RecordEvent::end(phase)
             } else {
                 RecordEvent::Point(at)
             };
