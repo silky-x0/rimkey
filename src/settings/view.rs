@@ -764,7 +764,7 @@ fn recording_pad<'a>(
         status: recording.results.last(),
         failure: recording.too_short.then_some("Too short, draw it larger"),
         shape: None,
-        hint: if recording.is_complete() {
+        hint: if recording.is_complete() || recording.needs_touchpad {
             "The touchpad moves the pointer again"
         } else {
             "Draw on the touchpad"
@@ -813,16 +813,33 @@ fn capture(recording: &Recording) -> (Element<'_, Message>, Element<'_, Message>
             sample_slots(recording),
         )
     };
+    let status = if recording.needs_touchpad {
+        (
+            "The touchpad is needed to record another.",
+            keys.to_string(),
+        )
+    } else {
+        (
+            "The touchpad does not move the pointer now.",
+            format!("{keys} Stops in {left_seconds} {seconds} without a touch."),
+        )
+    };
+    let check = recording
+        .needs_touchpad
+        .then(|| action_button("Check again", Tone::Quiet, Some(Message::CheckTouchpad)));
     let left = column![
         title(heading, TITLE_SIZES[0]),
-        note("The touchpad does not move the pointer now.", INK),
+        note(status.0, INK),
         note(how, SECONDARY),
-        note(
-            format!("{keys} Stops in {left_seconds} {seconds} without a touch."),
-            SECONDARY
-        ),
+        note(status.1, SECONDARY),
         space().height(4),
-        action_button(stop, Tone::Quiet, Some(Message::StopRecording)),
+        row![action_button(
+            stop,
+            Tone::Quiet,
+            Some(Message::StopRecording)
+        )]
+        .push(check)
+        .spacing(8),
     ]
     .spacing(6);
     (left.into(), column![space().height(4), drawn].into())

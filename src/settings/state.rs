@@ -122,6 +122,7 @@ pub struct Recording {
     pub stroke: Vec<Point>,
     pub idle_seconds: u8,
     pub too_short: bool,
+    pub needs_touchpad: bool,
     /// What the Overlay would say to each stroke of a test.
     pub results: Vec<Status>,
     /// What speaks against the finished Samples.
@@ -136,6 +137,7 @@ impl Recording {
             stroke: Vec::new(),
             idle_seconds: 0,
             too_short: false,
+            needs_touchpad: false,
             results: Vec::new(),
             warnings: Vec::new(),
         }
@@ -144,6 +146,10 @@ impl Recording {
     /// All Samples are drawn and wait for an answer. The touchpad is free again.
     pub fn is_complete(&self) -> bool {
         self.take != Take::Try && self.strokes.len() == SAMPLES
+    }
+
+    fn holds_touchpad(&self) -> bool {
+        !self.is_complete() && !self.needs_touchpad
     }
 }
 
@@ -414,6 +420,9 @@ impl Settings {
                 let reload = pad != self.pad && (self.broken.is_some() || !self.changed());
                 self.pad = pad;
                 self.pad_problem = None;
+                if let Some(recording) = &mut self.recording {
+                    recording.needs_touchpad = false;
+                }
                 self.keep_selection();
                 self.notice = Some(Notice::Done("Touchpad found".into()));
                 if reload {
@@ -503,6 +512,7 @@ impl Settings {
                     }
                     recording.too_short = false;
                     recording.idle_seconds = 0;
+                    recording.needs_touchpad = false;
                 }
                 return;
             }
@@ -726,7 +736,9 @@ impl Settings {
 
     /// Whether the touchpad belongs to a recording.
     pub fn is_capturing(&self) -> bool {
-        self.recording.as_ref().is_some_and(|r| !r.is_complete())
+        self.recording
+            .as_ref()
+            .is_some_and(Recording::holds_touchpad)
     }
 
     fn recorded(&mut self, event: RecordEvent) {
@@ -741,11 +753,18 @@ impl Settings {
                 recording.stroke.push(point);
             }
             RecordEvent::Failed(problem) => {
-                self.recording = None;
-                self.notice = Some(Notice::Problem(format!(
-                    "Recording failed: {}",
-                    without_code(&problem)
-                )));
+                if recording.strokes.is_empty() {
+                    self.recording = None;
+                    self.notice = Some(Notice::Problem(format!(
+                        "Recording failed: {}",
+                        without_code(&problem)
+                    )));
+                } else {
+                    recording.stroke.clear();
+                    recording.too_short = false;
+                    recording.needs_touchpad = true;
+                    self.notice = Some(Notice::Problem(without_code(&problem).into()));
+                }
             }
             RecordEvent::Cancel => {
                 recording.stroke.clear();
@@ -808,7 +827,7 @@ impl Settings {
     }
 
     fn second_passed(&mut self) {
-        let Some(recording) = self.recording.as_mut().filter(|r| !r.is_complete()) else {
+        let Some(recording) = self.recording.as_mut().filter(|r| r.holds_touchpad()) else {
             return;
         };
         if recording.stroke.is_empty() {

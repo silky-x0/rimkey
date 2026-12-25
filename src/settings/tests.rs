@@ -14,7 +14,7 @@ use crate::headless::{Picture, RIGHT_TO_LEFT, Screen, is_ink};
 use crate::pad_view::{
     ERROR, FLAT, INK, KEY, MONO, RAISED, REST, SANS, SECONDARY, TRACK, WHITE, shorten, text_width,
 };
-use state::{BehaviorKind, Question, SAMPLES, Take};
+use state::{BehaviorKind, Notice, Question, SAMPLES, Take};
 
 const PAD: Pad = Pad {
     width_mm: 101.0,
@@ -841,6 +841,16 @@ fn states() -> Vec<(&'static str, Rig)> {
     });
     add("record-failed", &|rig| {
         rig.send(Message::Record(Take::NewShape));
+    });
+    add("record-needs-touchpad", &|rig| {
+        record(rig, Take::NewShape);
+        stroke(rig, &circle);
+        lift(rig);
+        rig.app
+            .settings
+            .update(Message::Recorder(RecordEvent::Failed(
+                "The touchpad was disconnected".into(),
+            )));
     });
     add("ask-reset", &|rig| {
         _ = rig.send(Message::Ask(Question::Reset))
@@ -2075,4 +2085,101 @@ fn the_values_of_an_edge_end_where_the_keys_end() {
             "{size:?} {unit:?}"
         );
     }
+}
+
+fn hunt_recorder() -> Started {
+    let (_, events) = mpsc::unbounded();
+    Ok((Box::new(()), events))
+}
+
+#[test]
+fn hunt_backspace_on_the_review_without_a_touchpad_keeps_the_good_samples() {
+    let mut rig = Rig::new("hunt-unplugged");
+    rig.app.record = hunt_recorder;
+    rig.send(Message::Record(Take::NewShape));
+    for _ in 0..3 {
+        for point in [[20.0, 10.0], [27.0, 30.0], [45.0, 8.0]] {
+            rig.send(Message::Recorder(RecordEvent::Point(point)));
+        }
+        rig.send(Message::Recorder(RecordEvent::Lift));
+    }
+    // Unplugged while the question about the Samples is on screen.
+    rig.app.record = || Err("The touchpad was disconnected".into());
+    rig.key(Named::Backspace);
+    let recording = rig.app.settings.recording.as_ref();
+    assert_eq!(
+        recording.map(|r| r.strokes.len()),
+        Some(2),
+        "{:?}",
+        rig.app.settings.notice
+    );
+    assert_eq!(
+        rig.app.settings.notice,
+        Some(Notice::Problem("The touchpad was disconnected".into()))
+    );
+    assert!(rig.look().has("The touchpad is needed to record another"));
+    for _ in 0..25 {
+        rig.send(Message::Second);
+    }
+    assert_eq!(
+        rig.app.settings.recording.as_ref().map(|r| r.strokes.len()),
+        Some(2)
+    );
+}
+
+#[test]
+fn hunt_a_touchpad_lost_mid_stroke_keeps_the_strokes_before_it() {
+    let mut rig = Rig::new("hunt-lost-mid-stroke");
+    rig.app.record = hunt_recorder;
+    rig.send(Message::Record(Take::NewShape));
+    for point in [[20.0, 10.0], [27.0, 30.0], [45.0, 8.0]] {
+        rig.send(Message::Recorder(RecordEvent::Point(point)));
+    }
+    rig.send(Message::Recorder(RecordEvent::Lift));
+    rig.send(Message::Recorder(RecordEvent::Point([20.0, 10.0])));
+    let lost = "Another program is using the touchpad (os error 16)";
+    rig.send(Message::Recorder(RecordEvent::Failed(lost.into())));
+    assert!(rig.app.recorder.is_none() && !rig.app.settings.is_capturing());
+    assert_eq!(
+        rig.app.settings.notice,
+        Some(Notice::Problem(
+            "Another program is using the touchpad".into()
+        ))
+    );
+    for _ in 0..25 {
+        rig.send(Message::Second);
+    }
+    let recording = rig.app.settings.recording.as_ref();
+    assert_eq!(
+        recording.map(|r| (r.strokes.len(), r.stroke.len())),
+        Some((1, 0))
+    );
+}
+
+#[test]
+fn hunt_checking_for_the_touchpad_again_keeps_the_samples_until_it_records_on() {
+    let mut rig = Rig::new("hunt-check-again");
+    rig.app.record = hunt_recorder;
+    rig.send(Message::Record(Take::NewShape));
+    for point in [[20.0, 10.0], [27.0, 30.0], [45.0, 8.0]] {
+        rig.send(Message::Recorder(RecordEvent::Point(point)));
+    }
+    rig.send(Message::Recorder(RecordEvent::Lift));
+    rig.send(Message::Recorder(RecordEvent::Failed("gone".into())));
+    let kept = |rig: &Rig| rig.app.settings.recording.as_ref().map(|r| r.strokes.len());
+
+    rig.app.record = || Err("gone".into());
+    rig.send(Message::Pad(Err("gone".into())));
+    rig.send(Message::Unfocused);
+    assert_eq!(kept(&rig), Some(1));
+    assert!(rig.app.recorder.is_none());
+
+    rig.app.record = hunt_recorder;
+    let other = Pad {
+        width_mm: 90.0,
+        ..PAD
+    };
+    rig.send(Message::Pad(Ok(other)));
+    assert_eq!((kept(&rig), rig.app.settings.pad), (Some(1), other));
+    assert!(rig.app.recorder.is_some() && rig.app.settings.is_capturing());
 }
