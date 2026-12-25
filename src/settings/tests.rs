@@ -1063,9 +1063,14 @@ fn the_focus_returns_to_where_it_was_before_a_question() {
                 rig.send(answer.clone());
                 assert_eq!(rig.app.settings.question, None);
                 let controls = rig.look().controls;
-                let is_there = controls.iter().any(|c| Some(&c.id) == before.as_ref());
                 let case = format!("{question:?} {answer:?} {before:?}");
-                let expected = before.filter(|_| is_there);
+                let expected = before.map(|id| {
+                    if controls.iter().any(|c| c.id == id) {
+                        id
+                    } else {
+                        Id::new("Reset to defaults")
+                    }
+                });
                 assert_eq!(rig.focused(), expected, "{case}");
             }
         }
@@ -1085,6 +1090,19 @@ fn the_focus_returns_to_where_it_was_before_a_question() {
         assert_eq!(rig.app.settings.question, None);
         assert_eq!(rig.focused(), Some(id));
     }
+    // Answering Overwrite with Yes removes Save, so focus moves to Reset to defaults.
+    let mut rig = Rig::new("focus-overwrite-yes");
+    fs::write(&rig.app.settings.path, "overlay_delay_ms = 7").unwrap();
+    rig.send(Message::Delay("300".into()));
+    let save = Id::new("Save");
+    while rig.focused().as_ref() != Some(&save) {
+        rig.key(Named::Tab);
+    }
+    rig.key(Named::Enter);
+    assert_eq!(rig.app.settings.question, Some(Question::Overwrite));
+    rig.send(Message::Yes);
+    assert_eq!(rig.app.settings.question, None);
+    assert_eq!(rig.focused(), Some(Id::new("Reset to defaults")));
     for answer in [Message::No, Message::Escape] {
         let mut rig = Rig::with_file("focus-broken", Some("trigger_key = 7"), Ok(PAD));
         let id = Id::new("Replace with defaults");

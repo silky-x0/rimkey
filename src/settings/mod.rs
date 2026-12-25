@@ -133,7 +133,11 @@ impl App {
                     next = operation::scroll_to(view::SCROLL, top);
                 }
                 if is_answer && question.is_some() && self.settings.question.is_none() {
-                    next = focus(self.asked_from.take());
+                    next = match self.asked_from.take() {
+                        Some(id) => focus(Some(id))
+                            .chain(focus::focus_if_lost(vec![Id::new("Reset to defaults")])),
+                        None => focus(None),
+                    };
                 } else {
                     let ids = self.focus_after(&message, selection, was_recording);
                     if let Some(first) = ids.first().cloned() {
