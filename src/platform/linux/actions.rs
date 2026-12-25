@@ -456,17 +456,27 @@ fn finish(
         .process_group(0)
         .spawn()
         .map_err(|error| cannot_start(&program, &error))?;
-    let ended = wait_until(&child, deadline);
+    let mut pipes = [
+        child.stdout.take().map(OwnedFd::from),
+        child.stderr.take().map(OwnedFd::from),
+    ]
+    .map(|pipe| pipe.map(File::from));
+    let mut output = [Vec::new(), Vec::new()];
+    let ended = wait_until(&child, deadline, &mut pipes, &mut output);
     if !matches!(ended, Ok(true)) {
         // SAFETY: no memory is involved, and the child was not waited for, so its id is still its own.
         unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
     }
     let status = child.wait();
-    let printed = child.stdout.take().map(read_ready).unwrap_or_default();
+    for (pipe, text) in pipes.iter_mut().zip(&mut output) {
+        if let Some(pipe) = pipe {
+            read_ready(pipe, text);
+        }
+    }
+    let [printed, problems] = output.map(|text| String::from_utf8_lossy(&text).into_owned());
     if matches!(ended, Ok(true)) && status.is_ok_and(|status| status.success()) {
         return Ok(printed.trim().to_owned());
     }
-    let problems = child.stderr.take().map(read_ready).unwrap_or_default();
     eprintln!("{program} failed: {}", (problems.clone() + &printed).trim());
     Err(match ended {
         Ok(false) => format!("{program} {NO_ANSWER}"),
@@ -474,8 +484,14 @@ fn finish(
     })
 }
 
-/// `false` if `child` still runs at the deadline.
-fn wait_until(child: &Child, deadline: Option<Instant>) -> io::Result<bool> {
+/// `false` if `child` still runs at the deadline. Meanwhile it reads `pipes` into `output`, so that
+/// a child that prints more than a pipe holds can go on. A pipe that has ended becomes `None`.
+fn wait_until(
+    child: &Child,
+    deadline: Option<Instant>,
+    pipes: &mut [Option<File>; 2],
+    output: &mut [Vec<u8>; 2],
+) -> io::Result<bool> {
     // SAFETY: no pointers are passed, and the new descriptor has no other owner.
     let ended = unsafe {
         let fd = libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0);
@@ -484,21 +500,46 @@ fn wait_until(child: &Child, deadline: Option<Instant>) -> io::Result<bool> {
         }
         OwnedFd::from_raw_fd(fd as libc::c_int)
     };
-    Ok(!poll(&[ended.as_raw_fd()], deadline)?.is_empty())
+    loop {
+        let open = pipes.iter().flatten().map(AsRawFd::as_raw_fd);
+        let fds: Vec<_> = [ended.as_raw_fd()].into_iter().chain(open).collect();
+        let ready = poll(&fds, deadline)?;
+        if ready.contains(&ended.as_raw_fd()) {
+            return Ok(true);
+        }
+        if ready.is_empty() {
+            return Ok(false);
+        }
+        for (pipe, text) in pipes.iter_mut().zip(output.iter_mut()) {
+            if let Some(file) = pipe
+                && ready.contains(&file.as_raw_fd())
+                && !read_some(file, text)
+            {
+                *pipe = None;
+            }
+        }
+    }
 }
 
 /// What an ended program left in its pipe. A child it left behind, like that of wl-copy, may keep
 /// the pipe open.
-fn read_ready(mut pipe: impl Read + AsRawFd) -> String {
-    let mut text = Vec::new();
+fn read_ready(pipe: &mut File, text: &mut Vec<u8>) {
+    while poll(&[pipe.as_raw_fd()], Some(Instant::now())).is_ok_and(|ready| !ready.is_empty())
+        && read_some(pipe, text)
+    {}
+}
+
+/// `false` once the pipe has ended.
+fn read_some(pipe: &mut File, text: &mut Vec<u8>) -> bool {
     let mut buffer = [0; 4096];
-    while poll(&[pipe.as_raw_fd()], Some(Instant::now())).is_ok_and(|ready| !ready.is_empty()) {
-        match pipe.read(&mut buffer) {
-            Ok(read @ 1..) => text.extend(&buffer[..read]),
-            _ => break,
+    match pipe.read(&mut buffer) {
+        Ok(0) => false,
+        Ok(read) => {
+            text.extend(&buffer[..read]);
+            true
         }
+        Err(error) => error.kind() == io::ErrorKind::Interrupted,
     }
-    String::from_utf8_lossy(&text).into_owned()
 }
 
 /// Starts a program that outlives Rimkey. `ended` gets its exit status and how long it ran.
@@ -1319,5 +1360,19 @@ mod tests {
         rig.rest();
         // 99 +1 = 100, +20 stays 100, -10 = 90.
         assert_eq!(std::fs::read_to_string(folder.join("now")).unwrap(), "90\n");
+    }
+
+    #[test]
+    fn hunt_a_tool_that_prints_more_than_a_pipe_holds_still_answers() {
+        // About 9000 processes of this user.
+        let ps = "i=0; while [ $i -lt 9000 ]; do echo kworker; i=$((i+1)); done";
+        let programs = [UNLOCKED[0], UNLOCKED[1], ("ps", ps), ("sh", "")];
+        let test = "hunt_a_tool_that_prints_more_than_a_pipe_holds_still_answers";
+        let Some(_) = with_programs(test, &programs) else {
+            return;
+        };
+        let mut rig = Rig::new();
+        rig.run("Mine", command("true"));
+        assert_eq!(rig.status(), Status::Ran("Mine".into()));
     }
 }
