@@ -28,6 +28,9 @@ const LAUNCHERS: [&[&str]; 3] = [
 const START_TIME: Duration = Duration::from_secs(5);
 /// How long the screen may take to lock.
 const LOCK_TIME: Duration = Duration::from_secs(3);
+/// How long grim may take to save a screenshot. It encodes a PNG, which for a large region on a
+/// slow laptop takes longer than a tool that only answers.
+const SAVE_TIME: Duration = Duration::from_secs(15);
 /// Lockers that do not tell logind that the screen is locked.
 const LOCKERS: [&str; 5] = ["hyprlock", "swaylock", "waylock", "gtklock", "i3lock"];
 
@@ -400,7 +403,9 @@ fn screenshot(selecting: &AtomicBool) -> Result<bool, String> {
     let time = run("date", &["+%Y-%m-%d_%H-%M-%S"], failed)?;
     let (path, image) =
         reserve(&folder, &time).map_err(|_| format!("Cannot save to {}", folder.display()))?;
-    if let Err(problem) = run("grim", &["-g", &region, &path.to_string_lossy()], failed) {
+    let mut grim = Command::new("grim");
+    grim.args(["-g", &region]).arg(&path).stdin(Stdio::null());
+    if let Err(problem) = finish(grim, Some(SAVE_TIME), failed) {
         let _ = std::fs::remove_file(&path);
         return Err(problem);
     }
@@ -1182,6 +1187,28 @@ mod tests {
             // SAFETY: no memory is involved.
             unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
         }
+    }
+
+    #[test]
+    fn a_screenshot_that_takes_long_to_save_is_kept() {
+        let programs = [
+            ("slurp", "echo 0,0 10x10"),
+            ("date", "echo now"),
+            ("grim", "/bin/sleep 3; echo shot > \"$3\""),
+            ("wl-copy", "/bin/cat > copied"),
+        ];
+        let programs = [&programs[..], &UNLOCKED].concat();
+        let test = "a_screenshot_that_takes_long_to_save_is_kept";
+        let Some(folder) = with_programs(test, &programs) else {
+            return;
+        };
+        let pictures = format!("XDG_PICTURES_DIR=\"{}\"\n", folder.join("pics").display());
+        std::fs::write(folder.join("user-dirs.dirs"), pictures).unwrap();
+        let rig = Rig::new();
+        rig.run("Shot", Action::Screenshot);
+        assert_eq!(rig.rest(), [Status::Ran("Shot".into())]);
+        let shot = folder.join("pics/Screenshots/now.png");
+        assert_eq!(std::fs::read_to_string(shot).unwrap(), "shot\n");
     }
 
     #[test]
