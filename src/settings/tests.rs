@@ -344,6 +344,18 @@ fn the_window_follows_the_daemon_and_the_file_while_it_keeps_the_focus() {
 }
 
 #[test]
+fn not_running_says_how_to_start_rimkey_however_it_is_started() {
+    let mut rig = Rig::new("how-to-start");
+    rig.app.settings.running = false;
+    let how = if cfg!(windows) {
+        "open Rimkey from the Start menu"
+    } else {
+        "run rimkey daemon, or see Start at login in the README"
+    };
+    assert!(rig.look().has(&format!("Not running. To start it, {how}")));
+}
+
+#[test]
 fn esc_works_wherever_the_focus_is() {
     for status in [event::Status::Captured, event::Status::Ignored] {
         let message = shortcut(&pressed(Key::Named(Named::Escape)), status);

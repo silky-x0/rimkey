@@ -14,5 +14,5 @@ pub const LAUNCHER: &str = if cfg!(windows) {
 pub const START_RIMKEY: &str = if cfg!(windows) {
     "open Rimkey from the Start menu"
 } else {
-    "run systemctl --user start rimkey"
+    "run rimkey daemon, or see Start at login in the README"
 };
