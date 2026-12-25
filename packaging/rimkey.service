@@ -7,8 +7,6 @@ StartLimitBurst=5
 
 [Service]
 Type=exec
-# Hyprland imports its environment and starts the session target in parallel, so the first start can come too early.
-ExecStartPre=test -n ${WAYLAND_DISPLAY}
 ExecStart=rimkey daemon
 Restart=on-failure
 RestartSec=2
