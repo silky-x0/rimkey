@@ -305,12 +305,13 @@ fn press(keys: &[VIRTUAL_KEY]) -> Result<(), String> {
     let by_keyboards = held_modifiers();
     let mut held = MODIFIERS.to_vec();
     held.retain(|modifier| is_down(modifier.0));
-    let inputs: Vec<_> = chord(&held, keys)
+    let again = still_held(&held, &by_keyboards);
+    let inputs: Vec<_> = chord(&held, &again, keys)
         .into_iter()
         .map(|(pressed, down)| key(pressed, down))
         .collect();
     let sent = send_input(&inputs);
-    let released: Vec<_> = released_meanwhile(&held, &by_keyboards, &held_modifiers())
+    let released: Vec<_> = released_meanwhile(&again, &by_keyboards, &held_modifiers())
         .map(|modifier| key(modifier, false))
         .collect();
     if !released.is_empty() {
@@ -323,15 +324,28 @@ fn press(keys: &[VIRTUAL_KEY]) -> Result<(), String> {
     }
 }
 
-/// The mask keeps Alt and Win from opening a menu.
-fn chord(held: &[VIRTUAL_KEY], keys: &[VIRTUAL_KEY]) -> Vec<(VIRTUAL_KEY, bool)> {
+/// Which modifiers to put down again. Windows takes a key for held while another program's hook
+/// still looks at its release, and that release would come before this press.
+fn still_held(held: &[VIRTUAL_KEY], by_keyboards: &[VIRTUAL_KEY]) -> Vec<VIRTUAL_KEY> {
+    let by_keyboards: Vec<_> = by_keyboards.iter().copied().flat_map(up_with).collect();
+    let mut again = held.to_vec();
+    again.retain(|modifier| by_keyboards.contains(modifier));
+    again
+}
+
+/// Puts `held` up and `again` down after the keys. The mask keeps Alt and Win from opening a menu.
+fn chord(
+    held: &[VIRTUAL_KEY],
+    again: &[VIRTUAL_KEY],
+    keys: &[VIRTUAL_KEY],
+) -> Vec<(VIRTUAL_KEY, bool)> {
     let mask = [(MASK_KEY, true), (MASK_KEY, false)];
     let mask = if held.is_empty() { &[][..] } else { &mask };
     let mut inputs = mask.to_vec();
     inputs.extend(held.iter().map(|&held| (held, false)));
     inputs.extend(keys.iter().map(|&pressed| (pressed, true)));
     inputs.extend(keys.iter().rev().map(|&pressed| (pressed, false)));
-    inputs.extend(held.iter().map(|&held| (held, true)));
+    inputs.extend(again.iter().map(|&held| (held, true)));
     inputs.extend(mask);
     inputs
 }
@@ -507,7 +521,7 @@ mod tests {
     #[test]
     fn a_chord_puts_held_modifiers_up_and_down_again() {
         let alone = [(VK_LWIN, true), (VK_LWIN, false)];
-        assert_eq!(chord(&[], &[VK_LWIN]), alone);
+        assert_eq!(chord(&[], &[], &[VK_LWIN]), alone);
         let mask = [(MASK_KEY, true), (MASK_KEY, false)];
         let pressed = [
             (VK_LMENU, false),
@@ -518,7 +532,97 @@ mod tests {
             (VK_LMENU, true),
         ];
         let expected = [&mask[..], &pressed, &mask].concat();
-        assert_eq!(chord(&[VK_LMENU], &[VK_LWIN, VK_D]), expected);
+        let alt = [VK_LMENU];
+        assert_eq!(chord(&alt, &alt, &[VK_LWIN, VK_D]), expected);
+    }
+
+    #[test]
+    fn only_modifiers_that_keyboards_hold_go_down_again() {
+        assert_eq!(still_held(&[VK_LMENU], &[VK_LMENU]), [VK_LMENU]);
+        assert!(still_held(&[VK_LMENU], &[]).is_empty(), "its release waits");
+        assert!(still_held(&[], &[VK_LMENU]).is_empty(), "a hook took it");
+        let alt_gr = [VK_RMENU, VK_LCONTROL];
+        assert_eq!(still_held(&alt_gr, &[VK_RMENU]), alt_gr);
+    }
+
+    /// The steps of a release and of `press` in every order that threads can mix them. Other
+    /// programs' hooks delay when Windows takes the key for released.
+    #[test]
+    fn no_order_of_a_release_and_a_chord_leaves_the_modifier_down() {
+        #[derive(Clone, Default)]
+        struct Run {
+            steps: [usize; 3],
+            // What Windows and the input thread take for held.
+            down: Vec<VIRTUAL_KEY>,
+            by_keyboards: Vec<VIRTUAL_KEY>,
+            before: Vec<VIRTUAL_KEY>,
+            held: Vec<VIRTUAL_KEY>,
+            again: Vec<VIRTUAL_KEY>,
+            sent: Vec<(VIRTUAL_KEY, bool)>,
+        }
+        const STEPS: [usize; 3] = [1, 3, 5];
+
+        impl Run {
+            fn send(&mut self, (key, down): (VIRTUAL_KEY, bool)) {
+                self.down.retain(|&other| other != key);
+                if down {
+                    self.down.push(key);
+                }
+            }
+
+            fn step(&mut self, thread: usize) {
+                match (thread, self.steps[thread]) {
+                    (0, _) => self.send((VK_LMENU, false)),
+                    (1, 0) => self.by_keyboards.clear(),
+                    (1, 1) => self.sent = self.down.iter().map(|&key| (key, false)).collect(),
+                    (1, _) => {
+                        for input in std::mem::take(&mut self.sent) {
+                            self.send(input);
+                        }
+                    }
+                    (_, 0) => self.before = self.by_keyboards.clone(),
+                    (_, 1) => self.held = self.down.clone(),
+                    (_, 2) => {
+                        self.again = still_held(&self.held, &self.before);
+                        for input in chord(&self.held, &self.again, &[VK_LWIN]) {
+                            self.send(input);
+                        }
+                    }
+                    (_, 3) => {
+                        let up = released_meanwhile(&self.again, &self.before, &self.by_keyboards);
+                        self.before = up.collect();
+                    }
+                    (_, _) => {
+                        for key in std::mem::take(&mut self.before) {
+                            self.send((key, false));
+                        }
+                    }
+                }
+                self.steps[thread] += 1;
+            }
+        }
+
+        let mut runs = vec![Run {
+            down: vec![VK_LMENU],
+            by_keyboards: vec![VK_LMENU],
+            ..Run::default()
+        }];
+        let mut ended = 0;
+        while let Some(run) = runs.pop() {
+            let threads = (0..3).filter(|&thread| run.steps[thread] < STEPS[thread]);
+            let next = threads.map(|thread| {
+                let mut next = run.clone();
+                next.step(thread);
+                next
+            });
+            let before = runs.len();
+            runs.extend(next);
+            if runs.len() == before {
+                assert!(run.down.is_empty(), "{:?} stay down", run.down);
+                ended += 1;
+            }
+        }
+        assert_eq!(ended, 504);
     }
 
     #[test]
