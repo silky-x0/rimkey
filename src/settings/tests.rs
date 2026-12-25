@@ -1966,6 +1966,41 @@ fn a_zone_never_has_two_frames() {
 }
 
 #[test]
+fn a_small_buttons_focus_frame_leaves_its_label_readable() {
+    let mut rig = Rig::new("small-button-frame");
+    rig.app.settings.draft.edges.left.behavior = Behavior::Buttons(ten_buttons());
+    rig.app.settings.edge_texts[Side::Left as usize].commands = vec![String::new(); 10];
+    rig.resize(SMALLEST);
+    let button = Selection::Button(Side::Left, 1);
+    let area = cell(&mut rig, button);
+    rig.focus(Id::unique());
+    let unfocused = rig.draw();
+    let center = Rectangle::new(
+        Point::new(area.x + 12.0, area.y + 1.0),
+        Size::new(area.width - 24.0, area.height - 2.0),
+    );
+    let label = unfocused.find(center, is_ink).unwrap();
+
+    let frame_top = Rectangle::new(Point::new(area.x + 6.0, area.y + 1.5), Size::ZERO).expand(1.0);
+    assert_eq!(unfocused.find(frame_top, is_ink), None);
+
+    rig.focus(Id::from(format!("{button:?}")));
+    let focused = rig.draw();
+    assert!(
+        focused.find(frame_top, is_ink).is_some(),
+        "focus frame missing"
+    );
+    let is_dark = |[r, g, b]: [u8; 3]| r.max(g).max(b) < 0x60;
+    for y in [label.y, label.y + label.height - 1.0] {
+        let strip = Rectangle::new(Point::new(label.x, y), Size::new(label.width, 1.0));
+        assert!(
+            focused.find(strip, is_dark).is_some(),
+            "focus frame covered label row {y} in {area:?} (label {label:?})"
+        );
+    }
+}
+
+#[test]
 fn the_values_of_an_edge_end_where_the_keys_end() {
     for size in [SMALLEST, USUAL, LARGE] {
         let mut rig = Rig::new("value-margin");
