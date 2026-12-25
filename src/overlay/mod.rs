@@ -124,6 +124,9 @@ impl State {
     }
 
     fn handle(&mut self, event: Event) {
+        if matches!(event, Event::Status(_)) {
+            self.failure = None;
+        }
         match event {
             Event::Show {
                 config,
@@ -367,6 +370,20 @@ mod tests {
         );
         assert_eq!(state([show(), seek(5), Event::Hide]).surface(), None);
         assert_eq!(state([show(), Event::Hide, seek(5)]).surface(), None);
+    }
+
+    #[test]
+    fn a_new_result_takes_the_failure_away() {
+        let ran = || Event::Status(Status::Ran("Launcher".into()));
+        for result in [ran(), seek(5), Event::Status(Status::ShapeUnknown)] {
+            assert_eq!(state([show(), failed(), result]).failure, None);
+        }
+        let touch = view(Some([50.0, 25.0]));
+        let mut state = state([show(), failed(), ran(), failed(), touch]);
+        assert_eq!(state.failure.as_deref(), Some("no player"));
+        // The time of the first failure is over.
+        state.finish(Waited::Failure(1));
+        assert!(state.failure.is_some());
     }
 
     #[test]
