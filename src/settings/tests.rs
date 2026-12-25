@@ -1478,6 +1478,46 @@ fn a_finger_on_a_touchscreen_selects_and_drags() {
         finger(&mut rig, touch::Event::FingerLifted { id, position });
         assert_eq!(rig.app.settings.selection, selection);
     }
+    // A tap near a border with no movement still selects what it lands on.
+    let area = cell(&mut rig, button);
+    let near_bottom = Point::new(area.center_x(), area.y + area.height - 2.0);
+    rig.select(Selection::Shapes);
+    finger(
+        &mut rig,
+        touch::Event::FingerPressed {
+            id,
+            position: near_bottom,
+        },
+    );
+    finger(
+        &mut rig,
+        touch::Event::FingerLifted {
+            id,
+            position: near_bottom,
+        },
+    );
+    assert_eq!(rig.app.settings.selection, button);
+    rig.select(Selection::Shapes);
+    rig.click(near_bottom);
+    assert_eq!(rig.app.settings.selection, button);
+    // Tapping on the Canvas near a border does not select the Edge.
+    let on_canvas = Point::new(area.center_x(), area.y + area.height + 2.0);
+    rig.select(Selection::Edge(Side::Left));
+    finger(
+        &mut rig,
+        touch::Event::FingerPressed {
+            id,
+            position: on_canvas,
+        },
+    );
+    finger(
+        &mut rig,
+        touch::Event::FingerLifted {
+            id,
+            position: on_canvas,
+        },
+    );
+    assert_eq!(rig.app.settings.selection, Selection::Shapes);
     let left = |rig: &Rig| rig.app.settings.draft.edges.left.size_mm;
     let before = left(&rig);
     let area = cell(&mut rig, Selection::Edge(Side::Left));

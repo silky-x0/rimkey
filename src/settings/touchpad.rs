@@ -26,13 +26,21 @@ struct Touchpad<'a> {
     picture: PadView<'a>,
 }
 
+struct BorderDrag {
+    side: Side,
+    beside: f32,
+    finger: Option<Finger>,
+    start: Point,
+    moved: bool,
+}
+
 /// The border being dragged, how many millimetres beside it it was grabbed, and the finger that
 /// did, if it was not the pointer.
-type Drag = Option<(Side, f32, Option<Finger>)>;
+type Drag = Option<BorderDrag>;
 
 enum Target {
     Border(Side),
-    Select(Selection),
+    Select,
 }
 
 /// `size` has the proportions of the pad.
@@ -152,7 +160,7 @@ fn border(side: Side, area: &ZoneArea, pad: geometry::Pad, at: geometry::Point) 
 }
 
 impl Touchpad<'_> {
-    fn target(&self, bounds: Rectangle, at: Point, grab: f32) -> Option<Target> {
+    fn selection_at(&self, bounds: Rectangle, at: Point) -> Option<Selection> {
         if !bounds.contains(at) {
             return None;
         }
@@ -160,28 +168,39 @@ impl Touchpad<'_> {
         let to_px = Projection::new(layout.pad, bounds.size());
         let at = to_px.mm(at - Vector::new(bounds.x, bounds.y));
         let zone = layout.zone_at(at);
-        for area in &layout.areas {
-            let Zone::Edge(side) = area.zone else {
-                continue;
-            };
-            let along = side.long_axis();
-            let (size, reached) = border(side, area, layout.pad, at);
-            // Another edge can end at the border, and its Buttons can be hardly larger than `grab`.
-            if (zone == area.zone || zone == Zone::Canvas)
-                && self.settings.draft.edges.get(side).enabled
-                && (size - reached).abs() * to_px.scale() <= grab
-                && (area.rect.min[along]..=area.rect.max[along]).contains(&at[along])
-            {
-                return Some(Target::Border(side));
-            }
-        }
-        Some(Target::Select(match zone {
+        Some(match zone {
             Zone::Canvas => Selection::Shapes,
             Zone::Edge(side) => match layout.button_at(zone, at) {
                 Some(i) if has_buttons(self.settings, side) => Selection::Button(side, i),
                 _ => Selection::Edge(side),
             },
-        }))
+        })
+    }
+
+    fn target(&self, bounds: Rectangle, at: Point, grab: f32) -> Option<Target> {
+        if !bounds.contains(at) {
+            return None;
+        }
+        let layout = &self.picture.layout;
+        let to_px = Projection::new(layout.pad, bounds.size());
+        let at_mm = to_px.mm(at - Vector::new(bounds.x, bounds.y));
+        let zone = layout.zone_at(at_mm);
+        for area in &layout.areas {
+            let Zone::Edge(side) = area.zone else {
+                continue;
+            };
+            let along = side.long_axis();
+            let (size, reached) = border(side, area, layout.pad, at_mm);
+            // Another edge can end at the border, and its Buttons can be hardly larger than `grab`.
+            if (zone == area.zone || zone == Zone::Canvas)
+                && self.settings.draft.edges.get(side).enabled
+                && (size - reached).abs() * to_px.scale() <= grab
+                && (area.rect.min[along]..=area.rect.max[along]).contains(&at_mm[along])
+            {
+                return Some(Target::Border(side));
+            }
+        }
+        self.selection_at(bounds, at).map(|_| Target::Select)
     }
 }
 
@@ -212,30 +231,40 @@ impl canvas::Program<Message> for Touchpad<'_> {
             canvas::Event::Touch(FingerPressed { id, position }) => (position, Some(id), true),
             canvas::Event::Touch(FingerMoved { id, position }) => (position, Some(id), false),
             canvas::Event::Mouse(ButtonReleased(mouse::Button::Left)) => {
-                drag.take_if(|(.., by)| by.is_none());
+                drag.take_if(|drag| drag.finger.is_none());
                 return None;
             }
             canvas::Event::Touch(FingerLifted { id, .. } | FingerLost { id, .. }) => {
-                drag.take_if(|(.., by)| *by == Some(id));
+                drag.take_if(|drag| drag.finger == Some(id));
                 return None;
             }
             _ => return None,
         };
         let message = if is_press {
+            let selection = self.selection_at(bounds, at)?;
             let grab = finger.map_or(GRAB, |_| FINGER_GRAB);
-            match self.target(bounds, at, grab)? {
-                Target::Border(side) => {
-                    let size = self.settings.draft.edges.get(side).size_mm;
-                    *drag = Some((side, reached(side, at)? - size, finger));
-                    Message::Resize(side, size)
-                }
-                Target::Select(selection) => Message::Select(selection),
+            if let Some(Target::Border(side)) = self.target(bounds, at, grab)
+                && let Some(reached) = reached(side, at)
+            {
+                let size = self.settings.draft.edges.get(side).size_mm;
+                *drag = Some(BorderDrag {
+                    side,
+                    beside: reached - size,
+                    finger,
+                    start: at,
+                    moved: false,
+                });
             }
+            Message::Select(selection)
         } else {
-            let (side, beside, _) = drag.filter(|&(side, _, by)| {
-                by == finger && self.settings.draft.edges.get(side).enabled
+            let state = drag.as_mut().filter(|drag| {
+                drag.finger == finger && self.settings.draft.edges.get(drag.side).enabled
             })?;
-            Message::Resize(side, reached(side, at)? - beside)
+            if !state.moved && at == state.start {
+                return None;
+            }
+            state.moved = true;
+            Message::Resize(state.side, reached(state.side, at)? - state.beside)
         };
         Some(canvas::Action::publish(message).and_capture())
     }
@@ -285,7 +314,7 @@ impl canvas::Program<Message> for Touchpad<'_> {
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
         let target = match drag {
-            Some((side, ..)) => Some(Target::Border(*side)),
+            Some(drag) => Some(Target::Border(drag.side)),
             None => cursor
                 .position()
                 .and_then(|at| self.target(bounds, at, GRAB)),
@@ -295,7 +324,7 @@ impl canvas::Program<Message> for Touchpad<'_> {
                 mouse::Interaction::ResizingHorizontally
             }
             Some(Target::Border(_)) => mouse::Interaction::ResizingVertically,
-            Some(Target::Select(_)) => mouse::Interaction::Pointer,
+            Some(Target::Select) => mouse::Interaction::Pointer,
             None => mouse::Interaction::None,
         }
     }
