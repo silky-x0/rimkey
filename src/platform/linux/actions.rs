@@ -4,6 +4,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,6 +35,7 @@ const LOCKERS: [&str; 5] = ["hyprlock", "swaylock", "waylock", "gtklock", "i3loc
 #[derive(Default)]
 pub struct Worker {
     brightness_carry: i64,
+    selecting_region: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -62,13 +65,15 @@ impl Worker {
                 media(&["position", &step(seconds, "")])?;
                 Status::Seek { seconds }
             }
-            Job::Run { name, action } => return act(name, action, events),
+            Job::Run { name, action } => {
+                return act(name, action, events, &self.selecting_region);
+            }
         };
         Ok(Some(status))
     }
 }
 
-fn act(name: String, action: Action, events: &Events) -> Done {
+fn act(name: String, action: Action, events: &Events, selecting: &Arc<AtomicBool>) -> Done {
     check_session(&action, why_not_usable)?;
     match action {
         Action::PlayPause => media(&["play-pause"])?,
@@ -109,10 +114,15 @@ fn act(name: String, action: Action, events: &Events) -> Done {
             .map_err(|error| cannot_start("sh", &error))?;
         }
         Action::Screenshot => {
+            // The selector that is open already takes this tap.
+            if selecting.swap(true, Ordering::SeqCst) {
+                return Ok(None);
+            }
             let events = events.clone();
+            let selecting = selecting.clone();
             thread::spawn(move || {
                 let _close = CloseOnPanic(events.clone());
-                let taken = screenshot().map(|taken| taken.then_some(Status::Ran(name)));
+                let taken = screenshot(&selecting).map(|taken| taken.then_some(Status::Ran(name)));
                 report(&events, taken);
             });
             return Ok(None);
@@ -373,10 +383,12 @@ fn open_launcher(name: &str, events: &Events) -> Result<(), String> {
 }
 
 /// `false` if the user cancelled the selection.
-fn screenshot() -> Result<bool, String> {
+fn screenshot(selecting: &AtomicBool) -> Result<bool, String> {
     let failed = |_: &str| "Cannot take the screenshot".to_owned();
     // The user takes as long as they like.
-    let region = match finish(Command::new("slurp"), None, |printed| printed.into()) {
+    let selected = finish(Command::new("slurp"), None, |printed| printed.into());
+    selecting.store(false, Ordering::SeqCst);
+    let region = match selected {
         Ok(region) => region,
         Err(problem) if problem.contains("cancelled") => return Ok(false),
         Err(problem) if problem == not_installed("slurp") => return Err(problem),
@@ -1101,10 +1113,13 @@ mod tests {
         };
         let pictures = format!("XDG_PICTURES_DIR=\"{}\"\n", folder.join("pics").display());
         std::fs::write(folder.join("user-dirs.dirs"), pictures).unwrap();
-        let rig = Rig::new();
-        (0..3).for_each(|_| rig.run("Shot", Action::Screenshot));
+        let mut rig = Rig::new();
         let start = Instant::now();
-        assert_eq!(rig.rest(), vec![Status::Ran("Shot".into()); 3]);
+        for _ in 0..3 {
+            rig.run("Shot", Action::Screenshot);
+            assert_eq!(rig.status(), Status::Ran("Shot".into()));
+        }
+        assert_eq!(rig.rest(), []);
         assert!(
             start.elapsed() < Duration::from_secs(30),
             "waited for wl-copy"
@@ -1259,5 +1274,21 @@ mod tests {
         let rig = Rig::new();
         rig.run("Apps", Action::Launcher);
         assert_eq!(rig.rest(), [Status::Ran("Apps".into())]);
+    }
+
+    #[test]
+    fn hunt_a_second_screenshot_tap_opens_no_second_selector() {
+        let programs = [("slurp", "echo open >> opened; /bin/sleep 1; exit 1")];
+        let programs = [&programs[..], &UNLOCKED].concat();
+        let test = "hunt_a_second_screenshot_tap_opens_no_second_selector";
+        let Some(folder) = with_programs(test, &programs) else {
+            return;
+        };
+        let rig = Rig::new();
+        rig.run("Shot", Action::Screenshot);
+        rig.run("Shot", Action::Screenshot);
+        rig.rest();
+        let opened = std::fs::read_to_string(folder.join("opened")).unwrap();
+        assert_eq!(opened, "open\n");
     }
 }
