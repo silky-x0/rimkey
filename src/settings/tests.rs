@@ -294,6 +294,56 @@ fn losing_the_focus_ends_a_recording_and_frees_the_touchpad() {
 }
 
 #[test]
+fn the_window_follows_the_daemon_and_the_file_while_it_keeps_the_focus() {
+    use iced::futures::FutureExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static RUNNING: AtomicBool = AtomicBool::new(true);
+    let mut rig = Rig::new("watch");
+    let path = rig.app.settings.path.clone();
+    let mut watch = watch(&(path.clone(), || RUNNING.load(Ordering::Relaxed)));
+    let mut next = |rig: &mut Rig| {
+        let message = iced::futures::executor::block_on(watch.next()).unwrap();
+        let name = format!("{message:?}");
+        rig.send(message);
+        name
+    };
+    let write = |text: &str| {
+        let whole = path.with_extension("new");
+        fs::write(&whole, text).unwrap();
+        fs::rename(whole, &path).unwrap();
+    };
+    assert_eq!(next(&mut rig), "Running(true)");
+    assert_eq!(next(&mut rig), "FileChanged");
+    assert!(rig.look().has("Running"));
+
+    RUNNING.store(false, Ordering::Relaxed);
+    assert_eq!(next(&mut rig), "Running(false)");
+    assert!(rig.look().has("Not running"));
+
+    write("trigger_key = 7");
+    assert_eq!(next(&mut rig), "FileChanged");
+    let look = rig.look();
+    assert!(rig.app.settings.broken.is_some());
+    assert!(look.has("cannot read its config file") && !look.has("To start it"));
+
+    write("overlay_delay_ms = 300");
+    assert_eq!(next(&mut rig), "FileChanged");
+    assert!(rig.app.settings.broken.is_none());
+    assert_eq!(rig.app.settings.draft.overlay_delay_ms, 300);
+
+    // What was typed here stays, and Save asks before it replaces the file.
+    rig.send(Message::Delay("400".into()));
+    write("overlay_delay_ms = 500");
+    assert_eq!(next(&mut rig), "FileChanged");
+    assert_eq!(rig.app.settings.draft.overlay_delay_ms, 400);
+
+    // Nothing to say, so nothing to draw.
+    thread::sleep(Duration::from_millis(2500));
+    let mut watch = watch;
+    assert!(watch.next().now_or_never().is_none());
+}
+
+#[test]
 fn esc_works_wherever_the_focus_is() {
     for status in [event::Status::Captured, event::Status::Ignored] {
         let message = shortcut(&pressed(Key::Named(Named::Escape)), status);
@@ -943,7 +993,6 @@ fn tab_reaches_every_control_in_reading_order() {
     for size in [SMALLEST, USUAL] {
         for (name, mut rig) in states() {
             rig.resize(size);
-            rig.send(Message::Focused);
             let all: Vec<_> = rig.look().controls.into_iter().map(|c| c.id).collect();
             let mut reached = Vec::new();
             rig.event(&Event::Mouse(mouse::Event::CursorLeft));

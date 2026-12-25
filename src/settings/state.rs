@@ -196,8 +196,9 @@ pub enum Message {
     Redo,
     Accept,
     Unfocused,
-    Focused,
     Running(bool),
+    /// The config file may have changed outside this window.
+    FileChanged,
     CopyCommand,
     CheckTouchpad,
     Pad(Result<Pad, String>),
@@ -359,6 +360,17 @@ impl Settings {
         }
     }
 
+    /// Reads the file again, unless that would lose what was done in this window.
+    fn file_changed(&mut self) {
+        if self.text_on_disk() != self.file
+            && self.question.is_none()
+            && self.recording.is_none()
+            && !self.is_unsaved()
+        {
+            self.load();
+        }
+    }
+
     fn set_draft(&mut self, config: Config) {
         self.delay_text = config.overlay_delay_ms.to_string();
         self.edge_texts = Side::ALL.map(|side| config.edges.get(side).text());
@@ -422,6 +434,7 @@ impl Settings {
         match message {
             Message::Running(running) => return self.running = running,
             Message::Pad(pad) => return self.pad_checked(pad),
+            Message::FileChanged => return self.file_changed(),
             _ => {}
         }
         // While the file is broken there is no draft to change, only the choice to replace it.
@@ -516,7 +529,6 @@ impl Settings {
             Message::FocusNext
             | Message::FocusPrevious
             | Message::ScrollToFocus(_)
-            | Message::Focused
             | Message::From(..)
             | Message::CheckTouchpad => return,
             _ => {}

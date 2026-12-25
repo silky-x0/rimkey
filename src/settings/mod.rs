@@ -6,6 +6,8 @@ mod view;
 mod windows;
 
 use std::any::Any;
+use std::fs;
+use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
@@ -114,10 +116,6 @@ impl App {
                 self.asked_from = id;
             }
             Message::CheckTouchpad => self.settings.update(Message::Pad(platform::pad())),
-            Message::Focused => {
-                let running = platform::daemon_running();
-                self.settings.update(Message::Running(running));
-            }
             message => {
                 let is_answer = matches!(
                     message,
@@ -204,9 +202,11 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
+        let running: fn() -> bool = platform::daemon_running;
         Subscription::batch([
             event::listen_with(|event, status, _| shortcut(&event, status)),
             window::close_requests().map(|_| Message::CloseRequested),
+            Subscription::run_with((self.settings.path.clone(), running), watch),
             if self.settings.is_capturing() {
                 Subscription::run(seconds)
             } else {
@@ -224,7 +224,6 @@ fn ask_focus(message: Message) -> Task<Message> {
 fn shortcut(event: &Event, status: event::Status) -> Option<Message> {
     match event {
         Event::Window(window::Event::Unfocused) => Some(Message::Unfocused),
-        Event::Window(window::Event::Focused) => Some(Message::Focused),
         Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => match key.as_ref() {
             Key::Named(Named::Tab) if modifiers.shift() => Some(Message::FocusPrevious),
             Key::Named(Named::Tab) => Some(Message::FocusNext),
@@ -249,6 +248,28 @@ fn seconds() -> impl Stream<Item = Message> {
     });
     // The first one comes at once, before any second has passed.
     rx.skip(1).map(|()| Message::Second)
+}
+
+/// Says when the daemon starts or stops and when the config file changes, and nothing else.
+fn watch((path, running): &(PathBuf, fn() -> bool)) -> UnboundedReceiver<Message> {
+    let (path, running) = (path.clone(), *running);
+    let (tx, rx) = mpsc::unbounded();
+    thread::spawn(move || {
+        let (mut was_running, mut text) = (None, None);
+        while !tx.is_closed() {
+            let is_running = running();
+            if was_running.replace(is_running) != Some(is_running) {
+                let _ = tx.unbounded_send(Message::Running(is_running));
+            }
+            let read = Some(fs::read(&path).ok());
+            if read != text {
+                text = read;
+                let _ = tx.unbounded_send(Message::FileChanged);
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+    });
+    rx
 }
 
 #[cfg(test)]
