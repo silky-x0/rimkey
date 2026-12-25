@@ -359,6 +359,16 @@ impl Contacts {
                 Some(_) => {}
             }
         }
+        // The engine follows a landing finger only if no other is down.
+        touches.sort_by_key(|input| {
+            matches!(
+                input,
+                Input::Touch {
+                    phase: Phase::Down,
+                    ..
+                }
+            )
+        });
         if was_touched && self.down.is_empty() {
             return or_tick(touches);
         }
@@ -558,6 +568,18 @@ mod tests {
         assert_eq!(report(&mut contacts, 1, &[finger(1, 4.0)]), []);
         assert_eq!(report(&mut contacts, 1, &[lifted(1, 4.0)]), [Input::Tick]);
         assert_eq!(report(&mut contacts, 1, &[palm(2, 1.0)]), []);
+    }
+
+    #[test]
+    fn a_finger_that_lands_is_told_after_those_that_left() {
+        for (left, phase) in [(lifted(1, 1.0), Phase::Up), (palm(1, 1.0), Phase::Cancel)] {
+            let mut contacts = Contacts::default();
+            report(&mut contacts, 1, &[finger(1, 1.0)]);
+            assert_eq!(
+                report(&mut contacts, 2, &[finger(2, 2.0), left]),
+                [touch(1, phase, 1.0), touch(2, Phase::Down, 2.0)]
+            );
+        }
     }
 
     #[test]
