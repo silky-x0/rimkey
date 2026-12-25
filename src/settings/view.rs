@@ -911,14 +911,11 @@ fn touchpad_problem(settings: &Settings) -> Element<'_, Message> {
     let copy = settings
         .commands()
         .map(|_| action_button("Copy command", Tone::Quiet, Some(Message::CopyCommand)));
-    // Whoever is in this group reads every key, so the way back belongs next to the way in.
-    let is_group = |commands: &String| commands.contains(" input ");
-    let warning = settings.commands().filter(is_group).map(|_| {
-        note(
-            "In this group, every program you run can read all your keys.\nTo undo it, run sudo gpasswd -d $USER input, delete /etc/udev/rules.d/60-rimkey.rules and log out.",
-            INK,
-        )
-    });
+    let warning = settings
+        .pad_problem
+        .as_deref()
+        .and_then(words::input_group_warning)
+        .map(|warning| note(warning, INK));
     let check = action_button("Check again", Tone::Quiet, Some(Message::CheckTouchpad));
     let head = row![title("No touchpad", TITLE_SIZES[0]), space::horizontal()]
         .push(copy)

@@ -425,9 +425,7 @@ impl Settings {
 
     /// The shell commands in the touchpad problem, which are its indented lines.
     pub fn commands(&self) -> Option<String> {
-        let lines = self.pad_problem.as_deref()?.lines();
-        let commands: Vec<_> = lines.filter_map(|line| line.strip_prefix("  ")).collect();
-        (!commands.is_empty()).then(|| commands.join("\n"))
+        self.pad_problem.as_deref().and_then(crate::words::commands)
     }
 
     pub fn update(&mut self, message: Message) {

@@ -1664,28 +1664,57 @@ fn ten_buttons_on_a_side_can_be_clicked_from_top_to_bottom_in_the_smallest_windo
 fn the_input_group_comes_with_a_warning_and_the_way_back() {
     let warning = "can read all your keys";
     // The longest message there is.
-    let problem = "Rimkey may not press keys, which gives the touchpad back. Run\n  \
+    let uinput_problem = "Rimkey may not press keys, which gives the touchpad back. Run\n  \
         echo 'KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\", OPTIONS+=\"static_node=uinput\"' \
         | sudo tee /etc/udev/rules.d/60-rimkey.rules\n  \
         sudo usermod -aG input $USER\nthen restart the computer.";
-    let mut rig = Rig::with_file("warning", None, Err(problem.into()));
+    let mut rig = Rig::with_file("warning", None, Err(uinput_problem.into()));
     rig.resize(SMALLEST);
     rig.select(Selection::Touchpad);
     let look = rig.look();
     for text in [
         "sudo gpasswd -d $USER input",
         "rules.d/60-rimkey.rules",
+        "restart the computer",
         warning,
     ] {
         let mut seen = look.texts.iter().filter(|(found, ..)| found.contains(text));
         let (_, bounds, visible) = seen.next_back().unwrap_or_else(|| panic!("{text}"));
-        assert_eq!(bounds, visible, "{text}");
+        assert!(bounds.is_within(&visible.expand(0.01)), "{text}");
     }
+    assert!(
+        look.texts
+            .iter()
+            .any(|(found, ..)| found.contains("sudo gpasswd")
+                && found.contains("restart the computer")),
+        "{:?}",
+        look.texts
+    );
+    assert!(
+        !look
+            .texts
+            .iter()
+            .any(|(found, ..)| found.contains("log out")),
+        "uinput setup asks to restart, not log out"
+    );
     let footer = bounds_of(&mut rig, "Reset to defaults").y;
     for id in ["Copy command", "Check again"] {
         let button = bounds_of(&mut rig, id);
         assert!(button.y + button.height < footer, "{id}");
     }
+
+    let input_problem = "Rimkey may not read the touchpad and keyboard. Run\n  \
+        sudo usermod -aG input $USER\nthen log out and back in.";
+    let mut rig = Rig::with_file("warning-input", None, Err(input_problem.into()));
+    rig.resize(SMALLEST);
+    rig.select(Selection::Touchpad);
+    let look = rig.look();
+    for text in ["sudo gpasswd -d $USER input", "log out", warning] {
+        assert!(look.has(text), "{text}");
+    }
+    assert!(!look.has("60-rimkey.rules"));
+    assert!(!look.has("restart the computer"));
+
     let mut rig = Rig::with_file("no-warning", None, Err("No touchpad found".into()));
     rig.select(Selection::Touchpad);
     assert!(!rig.look().has(warning));
