@@ -122,6 +122,7 @@ impl App {
                     Message::Yes | Message::No | Message::Escape | Message::Reload
                 );
                 let was_recording = self.settings.recording.is_some();
+                let shapes = self.settings.draft.shapes.len();
                 self.settings.update(message.clone());
                 if self.settings.selection != selection {
                     let top = operation::AbsoluteOffset {
@@ -134,8 +135,15 @@ impl App {
                     next = focus(self.asked_from.take());
                 } else {
                     let ids = self.focus_after(&message, selection, was_recording);
-                    if !ids.is_empty() {
-                        next = next.chain(focus::focus_first(ids)).chain(find());
+                    if let Some(first) = ids.first().cloned() {
+                        next = next.chain(focus::focus_first(ids));
+                        // The name of a new Button or Shape is made up, so typing replaces it.
+                        if matches!(message, Message::AddButton)
+                            || self.settings.draft.shapes.len() > shapes
+                        {
+                            next = next.chain(operation::select_all(first));
+                        }
+                        next = next.chain(find());
                     }
                 }
             }

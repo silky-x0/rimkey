@@ -1322,6 +1322,47 @@ fn a_click_on_the_selected_button_keeps_its_name_ready_to_type() {
 }
 
 #[test]
+fn typing_replaces_the_made_up_name_of_a_new_shape_or_button() {
+    let mut rig = Rig::new("new-name");
+    rig.app.record = || {
+        let (events, receiver) = mpsc::unbounded();
+        Ok((Box::new(events), receiver))
+    };
+    let write = |rig: &mut Rig, text: &str| {
+        for c in text.chars() {
+            let mut event = pressed(Key::Character(c.to_string().into()));
+            if let Event::Keyboard(keyboard::Event::KeyPressed { text: typed, .. }) = &mut event {
+                *typed = Some(c.to_string().into());
+            }
+            rig.event(&event);
+        }
+    };
+    rig.send(Message::Record(Take::NewShape));
+    for x in [0.0, 20.0, 0.0, 20.0, 0.0, 20.0] {
+        rig.send(Message::Recorder(RecordEvent::Point([x, 0.0])));
+        if x > 0.0 {
+            rig.send(Message::Recorder(RecordEvent::Lift));
+        }
+    }
+    rig.send(Message::Accept);
+    write(&mut rig, "Slash");
+    assert_eq!(rig.app.settings.draft.shapes.last().unwrap().name, "Slash");
+
+    rig.select(Selection::Button(Side::Top, 0));
+    rig.send(Message::AddButton);
+    write(&mut rig, "Mute");
+    let Behavior::Buttons(buttons) = &rig.app.settings.draft.edges.top.behavior else {
+        panic!("no buttons");
+    };
+    assert_eq!(buttons.last().unwrap().label, "Mute");
+
+    // A name that was chosen is kept.
+    rig.select(Selection::Shape(0));
+    write(&mut rig, "!");
+    assert!(rig.app.settings.draft.shapes[0].name.ends_with('!'));
+}
+
+#[test]
 fn the_focus_finds_a_place_when_the_shapes_go() {
     let mut rig = Rig::new("shapes-go");
     for (selected, next) in [(1, "tile 1"), (1, "tile 0"), (0, "Record a new shape")] {
