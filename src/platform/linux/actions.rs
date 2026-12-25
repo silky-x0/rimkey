@@ -162,8 +162,12 @@ fn hyprland_locked() -> Result<Option<bool>, String> {
     let Some(instance) = hyprland()? else {
         return Ok(None);
     };
-    let locked = run("hyprctl", &["-i", &instance, "locked"], lock_state_unknown)?;
-    Ok(Some(locked != "false"))
+    // It also succeeds when Hyprland does not know the request.
+    match run("hyprctl", &["-i", &instance, "locked"], lock_state_unknown)?.as_str() {
+        "true" => Ok(Some(true)),
+        "false" => Ok(Some(false)),
+        unknown => Err(lock_state_unknown(unknown)),
+    }
 }
 
 /// The running Hyprland, even if Rimkey was not started by it.
@@ -894,6 +898,7 @@ mod tests {
             return;
         };
         let locked = "The screen is locked";
+        let unknown = "Cannot tell whether the screen is locked";
         let unlocked = "Active=yes,LockedHint=no";
         let write = |name: &str, text: &str| {
             std::fs::write(folder.join(name), format!("{text}\n")).unwrap();
@@ -912,6 +917,8 @@ mod tests {
             ),
             ("", "false", "", "Another session is on the screen"),
             ("Active=yes", "false", "", locked),
+            (unlocked, "unknown request", "", unknown),
+            (unlocked, "", "", unknown),
         ] {
             write("session", session);
             write("hyprland", hyprland);
@@ -965,6 +972,7 @@ mod tests {
             (
                 "hyprctl",
                 "[ $1 = instances ] && { [ -e hyprland ] && echo instance test:; exit 0; }
+                 [ -e too_old ] && { echo unknown request; exit; }
                  [ -e locked ] && echo true || echo false",
             ),
             ("ps", "[ -e idle_daemon ] && echo hypridle; [ -e runs ] && echo hyprlock; exit 0"),
@@ -979,17 +987,19 @@ mod tests {
         let Some(folder) = with_programs(test, &programs) else {
             return;
         };
-        for (files, locks, called) in [
-            ("hyprland idle_daemon has_command", true, "asked\n"),
-            ("hyprland idle_daemon", true, "asked\nhyprlock\n"),
-            ("hyprland idle_daemon refuses", true, "asked\nhyprlock\n"),
-            ("hyprland hint", true, "hyprlock\n"),
-            ("hyprland gives_up", false, "hyprlock\n"),
-            ("hyprland locked", true, ""),
-            ("", true, "hyprlock\n"),
-            ("idle_daemon hints", true, "asked\n"),
-            ("gives_up hint", false, "hyprlock\n"),
-            ("runs", true, ""),
+        let unknown = "Cannot tell whether the screen is locked";
+        for (files, problem, called) in [
+            ("hyprland too_old", unknown, "hyprlock\n"),
+            ("hyprland idle_daemon has_command", "", "asked\n"),
+            ("hyprland idle_daemon", "", "asked\nhyprlock\n"),
+            ("hyprland idle_daemon refuses", "", "asked\nhyprlock\n"),
+            ("hyprland hint", "", "hyprlock\n"),
+            ("hyprland gives_up", "The screen did not lock", "hyprlock\n"),
+            ("hyprland locked", "", ""),
+            ("", "", "hyprlock\n"),
+            ("idle_daemon hints", "", "asked\n"),
+            ("gives_up hint", "The screen did not lock", "hyprlock\n"),
+            ("runs", "", ""),
         ] {
             for file in files.split_whitespace().chain(["calls"]) {
                 std::fs::write(folder.join(file), "").unwrap();
@@ -1000,10 +1010,9 @@ mod tests {
                 rig.run("Other", command("true"));
                 assert_eq!(rig.status(), Status::Ran("Other".into()), "held up");
             }
-            let expected = if locks {
-                Status::Ran("Lock".into())
-            } else {
-                failed("The screen did not lock")
+            let expected = match problem {
+                "" => Status::Ran("Lock".into()),
+                _ => failed(problem),
             };
             assert_eq!(rig.status(), expected, "{files:?}");
             let calls = std::fs::read_to_string(folder.join("calls")).unwrap();
