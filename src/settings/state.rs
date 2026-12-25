@@ -851,6 +851,9 @@ impl Settings {
         }
         for side in Side::ALL {
             let edge = self.draft.edges.get(side);
+            if !edge.enabled {
+                continue;
+            }
             let text = &self.edge_texts[side as usize];
             let largest = largest_size(&self.draft.edges, side, self.pad);
             if let Err(text) = decimal(&text.size, *config::EDGE_SIZE_MM.start()..=largest) {
@@ -911,7 +914,7 @@ impl Settings {
     }
 
     fn show(&mut self, field: Field) {
-        self.selection = match field {
+        let selection = match field {
             Field::Delay | Field::Other => return,
             Field::Size(side)
             | Field::Sensitivity(side)
@@ -919,7 +922,14 @@ impl Settings {
             | Field::Seek(side) => Selection::Edge(side),
             Field::Command(side, i) => Selection::Button(side, i),
             Field::ShapeName(i) | Field::ShapeCommand(i) => Selection::Shape(i),
+        };
+        if selection
+            .side()
+            .is_some_and(|side| !self.draft.edges.get(side).enabled)
+        {
+            return;
         }
+        self.selection = selection;
     }
 }
 

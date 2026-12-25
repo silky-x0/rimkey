@@ -1452,6 +1452,38 @@ fn show_goes_to_the_field_that_is_wrong() {
 }
 
 #[test]
+fn an_off_edge_never_blocks_saving_or_opens_on_show() {
+    let mut rig = Rig::new("off-empty-command");
+    rig.select(Selection::Button(Side::Top, 1));
+    rig.send(Message::ButtonAction(1, command("")));
+    rig.select(Selection::Edge(Side::Top));
+    rig.send(Message::Enabled(false));
+    assert_eq!(rig.app.settings.problems(), []);
+    assert!(!rig.look().has_control("Show"));
+
+    // Another problem exists: Show goes to it, never to the Off edge.
+    rig.send(Message::Delay("x".into()));
+    rig.select(Selection::Shapes);
+    rig.press("Show");
+    assert_eq!(rig.app.settings.selection, Selection::Shapes);
+    assert_eq!(rig.focused(), Some(Id::new(view::DELAY)));
+
+    // Without other problems, Save succeeds even with the empty command on the Off edge.
+    rig.send(Message::Delay("200".into()));
+    rig.press("Save");
+    assert!(!rig.app.settings.changed());
+    assert!(rig.app.settings.path.exists());
+
+    // Turning the edge back on brings the problem back.
+    rig.select(Selection::Edge(Side::Top));
+    rig.send(Message::Behavior(BehaviorKind::Buttons));
+    assert!(!rig.app.settings.problems().is_empty());
+    rig.select(Selection::Shapes);
+    rig.press("Show");
+    assert_eq!(rig.app.settings.selection, Selection::Button(Side::Top, 1));
+}
+
+#[test]
 fn a_reverted_edge_that_is_off_shows_no_button() {
     let mut rig = Rig::with_file(
         "revert-off",
