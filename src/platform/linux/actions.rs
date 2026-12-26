@@ -26,6 +26,9 @@ const LAUNCHERS: [&[&str]; 3] = [
 ];
 /// A command that fails later than this did start, so its exit status says little.
 const START_TIME: Duration = Duration::from_secs(5);
+/// What a tool may print before it counts as broken. Well above what a pipe holds, which a long
+/// list of programs from ps can pass.
+const MAX_OUTPUT: usize = 256 * 1024;
 /// How long the screen may take to lock.
 const LOCK_TIME: Duration = Duration::from_secs(3);
 /// How long grim may take to save a screenshot. It encodes a PNG, which for a large region on a
@@ -518,6 +521,10 @@ fn finish(
             read_ready(pipe, text);
         }
     }
+    if output.iter().map(Vec::len).sum::<usize>() > MAX_OUTPUT {
+        eprintln!("{program} failed: it printed more than {MAX_OUTPUT} bytes");
+        return Err(format!("{program} printed too much"));
+    }
     let [printed, problems] = output.map(|text| String::from_utf8_lossy(&text).into_owned());
     if matches!(ended, Ok(true)) && status.is_ok_and(|status| status.success()) {
         return Ok(printed.trim().to_owned());
@@ -529,8 +536,9 @@ fn finish(
     })
 }
 
-/// `false` if `child` still runs at the deadline. Meanwhile it reads `pipes` into `output`, so that
-/// a child that prints more than a pipe holds can go on. A pipe that has ended becomes `None`.
+/// `false` if `child` still runs at the deadline, or has printed more than `MAX_OUTPUT`. Meanwhile
+/// it reads `pipes` into `output`, so that a child that prints more than a pipe holds can go on. A
+/// pipe that has ended becomes `None`.
 fn wait_until(
     child: &Child,
     deadline: Option<Instant>,
@@ -563,13 +571,17 @@ fn wait_until(
                 *pipe = None;
             }
         }
+        if output.iter().map(Vec::len).sum::<usize>() > MAX_OUTPUT {
+            return Ok(false);
+        }
     }
 }
 
 /// What an ended program left in its pipe. A child it left behind, like that of wl-copy, may keep
 /// the pipe open.
 fn read_ready(pipe: &mut File, text: &mut Vec<u8>) {
-    while poll(&[pipe.as_raw_fd()], Some(Instant::now())).is_ok_and(|ready| !ready.is_empty())
+    while text.len() <= MAX_OUTPUT
+        && poll(&[pipe.as_raw_fd()], Some(Instant::now())).is_ok_and(|ready| !ready.is_empty())
         && read_some(pipe, text)
     {}
 }
@@ -1318,6 +1330,30 @@ mod tests {
         assert_eq!(rig.rest(), [Status::Ran("Shot".into())]);
         let shot = folder.join("pics/Screenshots/now.png");
         assert_eq!(std::fs::read_to_string(shot).unwrap(), "shot\n");
+    }
+
+    #[test]
+    fn a_tool_that_prints_without_end_is_stopped() {
+        let slurp = "echo $$ > pid; line=$(printf '%01024d' 0)
+            i=0; while [ $i -lt 2048 ]; do echo $line; i=$((i+1)); done
+            exec /bin/sleep 30";
+        let programs = [("slurp", slurp)];
+        let programs = [&programs[..], &UNLOCKED].concat();
+        let test = "a_tool_that_prints_without_end_is_stopped";
+        let Some(folder) = with_programs(test, &programs) else {
+            return;
+        };
+        let start = Instant::now();
+        let rig = Rig::new();
+        rig.run("Shot", Action::Screenshot);
+        assert_eq!(rig.rest(), [failed("Cannot take the screenshot")]);
+        assert!(start.elapsed() < Duration::from_secs(10));
+        let pid = std::fs::read_to_string(folder.join("pid")).unwrap();
+        let state = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()));
+        assert!(
+            state.is_err() || state.unwrap().contains(") Z "),
+            "slurp runs"
+        );
     }
 
     #[test]
