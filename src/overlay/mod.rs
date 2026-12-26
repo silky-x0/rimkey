@@ -288,7 +288,7 @@ mod tests {
 
     use super::*;
     use crate::geometry::{Pad, Side};
-    use crate::headless::{RIGHT_TO_LEFT, Screen};
+    use crate::headless::{Picture, RIGHT_TO_LEFT, Screen};
     use crate::words::LAUNCHER;
 
     const PAD: Pad = Pad {
@@ -488,6 +488,42 @@ mod tests {
             after(Zone::Canvas, &twice, "Circle"),
             ("Circle".into(), None)
         );
+    }
+
+    /// The Overlay after the first Shape, renamed to `shape`, ran its Action.
+    fn ran_by(shape: &str, compact: bool) -> Picture {
+        let Event::Show {
+            mut config, layout, ..
+        } = show()
+        else {
+            unreachable!()
+        };
+        config.shapes[0].name = shape.into();
+        let touch = Event::View(View {
+            zone: Some(Zone::Canvas),
+            touch: Some([50.0, 25.0]),
+            ..View::default()
+        });
+        let show = Event::Show {
+            config,
+            layout,
+            compact,
+        };
+        let ran = Event::Status(Status::Ran(shape.into()));
+        let state = state([show, touch, view(None), ran]);
+        assert_eq!(state.shape.as_deref(), Some(shape));
+        let size = state.surface().unwrap().size();
+        Screen::new(size).draw(state.view::<()>())
+    }
+
+    #[test]
+    fn the_full_overlay_names_the_shape_that_ran() {
+        assert!(ran_by("Circle", false) != ran_by("Zigzag", false));
+    }
+
+    #[test]
+    fn the_compact_overlay_names_the_shape_that_ran() {
+        assert!(ran_by("Circle", true) != ran_by("Zigzag", true));
     }
 
     #[test]
