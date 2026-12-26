@@ -379,7 +379,7 @@ impl<Message> canvas::Program<Message> for Compact<'_> {
         let area = plate.shrink([8.0, 20.0]);
         let mut name = |name: &str| {
             let at = Point::new(area.x, area.center_y());
-            if let Some((lines, size)) = fit(name, area.size(), &[16.0, 13.0]) {
+            if let Some((lines, size, _)) = fit(name, area.size(), &[16.0, 13.0]) {
                 draw_text(
                     &mut frame,
                     Text {
@@ -492,7 +492,7 @@ fn draw_ran(frame: &mut Frame, area: Rectangle, name: &str, shape: Option<&str>)
 }
 
 fn draw_title(frame: &mut Frame, area: Rectangle, name: &str) {
-    if let Some((lines, size)) = fit(name, area.size(), &[24.0, 20.0, 16.0, 13.0]) {
+    if let Some((lines, size, _)) = fit(name, area.size(), &[24.0, 20.0, 16.0, 13.0]) {
         draw_text(frame, label(lines, area.center(), size, INK, SANS));
     }
 }
@@ -608,7 +608,7 @@ fn draw_failure(frame: &mut Frame, area: Rectangle, align: Vertical, failure: Op
         _ => area.center_y(),
     };
     let room = Size::new(area.width, FAILURE_HEIGHT);
-    if let Some((lines, size)) = fit(failure, room, &[13.0, 12.0]) {
+    if let Some((lines, size, _)) = fit(failure, room, &[13.0, 12.0]) {
         draw_text(
             frame,
             Text {
@@ -994,7 +994,7 @@ fn draw_label(
     if upright {
         room = Size::new(room.height, room.width);
     }
-    let Some((content, size)) = fit(content, room, sizes) else {
+    let Some((content, size, _)) = fit(content, room, sizes) else {
         return;
     };
     if upright {
@@ -1026,9 +1026,9 @@ pub fn text_width(content: &str, size: f32, font: Font) -> f32 {
 /// The largest size at which every label of a Button Row fits, so that a row has one size.
 fn shared_size<'a>(labels: impl Iterator<Item = (&'a str, Size)> + Clone) -> f32 {
     let fits = |size: f32| {
-        labels.clone().all(|(content, room)| {
-            fit(content, room, &[size]).is_none_or(|(lines, _)| !lines.contains('…'))
-        })
+        labels
+            .clone()
+            .all(|(content, room)| fit(content, room, &[size]).is_none_or(|(_, _, cut)| !cut))
     };
     let smallest = LABEL_SIZES[LABEL_SIZES.len() - 1];
     LABEL_SIZES
@@ -1038,8 +1038,9 @@ fn shared_size<'a>(labels: impl Iterator<Item = (&'a str, Size)> + Clone) -> f32
 }
 
 /// Breaks `content` between words at the largest size that fits `room`, or cuts it at the
-/// smallest, down to one letter and an ellipsis. `None` without `content`.
-fn fit(content: &str, room: Size, sizes: &[f32]) -> Option<(String, f32)> {
+/// smallest, down to one letter and an ellipsis. `None` without `content`. The flag tells whether
+/// it was cut.
+fn fit(content: &str, room: Size, sizes: &[f32]) -> Option<(String, f32, bool)> {
     let width = |line: &str, size| text_width(line, size, SANS);
     let wrap = |size: f32| {
         let mut lines: Vec<String> = Vec::new();
@@ -1060,7 +1061,7 @@ fn fit(content: &str, room: Size, sizes: &[f32]) -> Option<(String, f32)> {
         if lines.len() <= max_lines(size)
             && lines.iter().all(|line| width(line, size) <= room.width)
         {
-            return Some((lines.join("\n"), size));
+            return Some((lines.join("\n"), size, false));
         }
     }
 
@@ -1069,14 +1070,17 @@ fn fit(content: &str, room: Size, sizes: &[f32]) -> Option<(String, f32)> {
     let last = max_lines(size).max(1).min(lines.len()).checked_sub(1)?;
     let rest = lines.split_off(last).join(" ");
     lines.push(rest);
+    let mut was_cut = false;
     for line in &mut lines {
         let cut = shorten(line, size, SANS, room.width);
-        *line = match line.chars().next() {
+        let cut = match line.chars().next() {
             Some(first) if cut.is_empty() => format!("{first}…"),
             _ => cut,
         };
+        was_cut |= cut != *line;
+        *line = cut;
     }
-    Some((lines.join("\n"), size))
+    Some((lines.join("\n"), size, was_cut))
 }
 
 /// One line, cut with an ellipsis if it is wider than `width`. Empty if nothing fits.
@@ -1433,6 +1437,15 @@ mod tests {
     }
 
     #[test]
+    fn an_ellipsis_typed_in_a_label_is_not_a_cut() {
+        load_fonts();
+        let room = Size::new(100.0, 40.0);
+        let size = |labels: &[&'static str]| shared_size(labels.iter().map(|&l| (l, room)));
+        assert_eq!(size(&["Mute", "More"]), 13.0);
+        assert_eq!(size(&["Mute", "More…"]), 13.0);
+    }
+
+    #[test]
     fn the_default_labels_are_never_cut() {
         load_fonts();
         let config = Config::default();
@@ -1462,7 +1475,7 @@ mod tests {
                     }
                 };
                 for (label, room) in labels {
-                    let (shown, _) = fit(label, room, &LABEL_SIZES).expect(label);
+                    let (shown, ..) = fit(label, room, &LABEL_SIZES).expect(label);
                     assert_eq!(shown.replace('\n', " "), label, "{width}");
                 }
             }
@@ -1479,16 +1492,19 @@ mod tests {
     fn labels_fit_their_room() {
         load_fonts();
         let fits = |content, width, height| fit(content, Size::new(width, height), &LABEL_SIZES);
-        assert_eq!(fits("Mute", 100.0, 40.0), Some(("Mute".into(), 13.0)));
+        assert_eq!(
+            fits("Mute", 100.0, 40.0),
+            Some(("Mute".into(), 13.0, false))
+        );
         assert_eq!(
             fits("Empty workspace", 80.0, 40.0),
-            Some(("Empty\nworkspace".into(), 13.0))
+            Some(("Empty\nworkspace".into(), 13.0, false))
         );
         let long = "Donaudampfschifffahrtsgesellschaft ".repeat(50);
-        let (cut, size) = fits(&long, 60.0, 40.0).unwrap();
+        let (cut, size, _) = fits(&long, 60.0, 40.0).unwrap();
         assert!(cut.ends_with('…'));
         assert!(cut.lines().all(|line| text_width(line, size, SANS) <= 60.0));
-        let (cut, _) = fits(
+        let (cut, ..) = fits(
             "The command could not be started because it was not found",
             90.0,
             30.0,
@@ -1499,13 +1515,16 @@ mod tests {
             "{cut}"
         );
         assert_eq!(shorten("Volume", 13.0, SANS, 0.0), "");
-        assert_eq!(fits("Volume", 60.0, 5.0), Some(("Volume".into(), 11.0)));
+        assert_eq!(
+            fits("Volume", 60.0, 5.0),
+            Some(("Volume".into(), 11.0, false))
+        );
         for name in ["Volume", "暗い画面"] {
-            let (cut, _) = fits(name, 5.0, 40.0).unwrap();
+            let (cut, ..) = fits(name, 5.0, 40.0).unwrap();
             let first = name.chars().next().unwrap();
             assert_eq!(cut, format!("{first}…"));
         }
-        assert_eq!(fits(" ", 60.0, 40.0), Some((String::new(), 13.0)));
+        assert_eq!(fits(" ", 60.0, 40.0), Some((String::new(), 13.0, false)));
     }
 
     #[test]
