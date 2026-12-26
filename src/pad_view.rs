@@ -1085,7 +1085,32 @@ fn fit(content: &str, room: Size, sizes: &[f32]) -> Option<(String, f32, bool)> 
 
 /// One line, cut with an ellipsis if it is wider than `width`. Empty if nothing fits.
 pub fn shorten(content: &str, size: f32, font: Font, width: f32) -> String {
-    if text_width(content, size, font) <= width {
+    cut_to_fit(content, |text| text_width(text, size, font) <= width)
+}
+
+/// Wrapped as a text widget wraps it, and cut with an ellipsis if it is taller than `room`.
+pub fn shorten_lines(content: &str, size: f32, font: Font, room: Size) -> String {
+    let height = |content: &str| {
+        Paragraph::with_text(text::Text {
+            content,
+            bounds: Size::new(room.width, f32::INFINITY),
+            size: size.into(),
+            line_height: text::LineHeight::default(),
+            font,
+            align_x: text::Alignment::Default,
+            align_y: Vertical::Top,
+            shaping: text::Shaping::default(),
+            wrapping: text::Wrapping::WordOrGlyph,
+        })
+        .min_bounds()
+        .height
+    };
+    cut_to_fit(content, |text| height(text) <= room.height)
+}
+
+/// `content` if it `fits`, or its longest start that fits with an ellipsis. Empty if nothing does.
+fn cut_to_fit(content: &str, fits: impl Fn(&str) -> bool) -> String {
+    if fits(content) {
         return content.into();
     }
     let chars: Vec<char> = content.chars().collect();
@@ -1093,19 +1118,19 @@ pub fn shorten(content: &str, size: f32, font: Font, width: f32) -> String {
         let start: String = chars[..count].iter().collect();
         format!("{}…", start.trim_end())
     };
-    let (mut fits, mut too_long) = (0, chars.len());
-    while too_long - fits > 1 {
-        let middle = (fits + too_long) / 2;
-        if text_width(&cut(middle), size, font) <= width {
-            fits = middle;
+    let (mut fitting, mut too_long) = (0, chars.len());
+    while too_long - fitting > 1 {
+        let middle = (fitting + too_long) / 2;
+        if fits(&cut(middle)) {
+            fitting = middle;
         } else {
             too_long = middle;
         }
     }
-    if fits == 0 {
+    if fitting == 0 {
         return String::new();
     }
-    cut(fits)
+    cut(fitting)
 }
 
 #[cfg(test)]
