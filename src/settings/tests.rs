@@ -2056,6 +2056,35 @@ fn a_zone_never_has_two_frames() {
 }
 
 #[test]
+fn a_tap_hides_the_focus_frame_until_the_next_key() {
+    let mut rig = Rig::new("tap-frame");
+    let selection = Selection::Edge(Side::Right);
+    let area = cell(&mut rig, selection);
+    let id = Id::from(format!("{selection:?}"));
+    let frame = beside(area, Side::Top, -4.0);
+    rig.focus(id.clone());
+    assert!(rig.draw().find(frame, is_white).is_some());
+    let finger = touch::Finger(3);
+    let position = area.center();
+    rig.event(&Event::Touch(touch::Event::FingerPressed {
+        id: finger,
+        position,
+    }));
+    rig.event(&Event::Touch(touch::Event::FingerLifted {
+        id: finger,
+        position,
+    }));
+    assert_eq!(rig.focused().as_ref(), Some(&id));
+    assert_eq!(
+        rig.draw().find(frame, is_white),
+        None,
+        "the tap left the frame"
+    );
+    rig.key(Named::ArrowUp);
+    assert!(rig.draw().find(frame, is_white).is_some());
+}
+
+#[test]
 fn a_small_buttons_focus_frame_leaves_its_label_readable() {
     let mut rig = Rig::new("small-button-frame");
     rig.app.settings.draft.edges.left.behavior = Behavior::Buttons(ten_buttons());
