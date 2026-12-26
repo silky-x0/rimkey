@@ -1280,6 +1280,29 @@ fn arrows_resize_only_the_edge_whose_place_has_the_focus() {
 }
 
 #[test]
+fn arrows_leave_a_selected_button_and_its_edge_alone() {
+    let mut rig = Rig::new("arrow-button");
+    let button = Selection::Button(Side::Top, 1);
+    let place = Id::from(format!("{button:?}"));
+    let before = rig.app.settings.draft.clone();
+    let sizes_before = sizes(&rig);
+    let at = cell(&mut rig, button).center();
+    rig.click(at);
+    rig.focus(place.clone());
+    for key in ARROWS {
+        rig.key(key);
+        assert_eq!(sizes(&rig), sizes_before, "{key:?}");
+        assert!(rig.app.settings.draft == before, "{key:?}");
+    }
+    assert_eq!(rig.app.settings.selection, button);
+    // While all of the edge is selected, the same place moves its border.
+    rig.select(Selection::Edge(Side::Top));
+    rig.focus(place);
+    rig.key(Named::ArrowDown);
+    assert_ne!(rig.app.settings.draft, before);
+}
+
+#[test]
 fn arrows_leave_a_question_and_every_other_control_alone() {
     for question in [Question::Reset, Question::Close, Question::Overwrite] {
         for place in ["Edge(Right)", view::CANCEL] {
