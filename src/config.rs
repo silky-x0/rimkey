@@ -1,5 +1,6 @@
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Write};
 use std::ops::RangeInclusive;
 #[cfg(unix)]
@@ -1107,28 +1108,43 @@ fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
-    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
     let mut options = File::options();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     // The commands in a new one are nobody else's business.
     let permissions =
         fs::metadata(&path).map_or(fs::Permissions::from_mode(0o600), |old| old.permissions());
     #[cfg(unix)]
     options.mode(permissions.mode());
-    let result = options
-        .open(&temp)
-        .and_then(|mut file| {
-            #[cfg(unix)]
-            file.set_permissions(permissions)?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()
-        })
-        .and_then(|()| fs::rename(&temp, &path));
+    let (temp, mut file) = create_beside(&path, &options)?;
+    let result = (|| {
+        #[cfg(unix)]
+        file.set_permissions(permissions)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temp, &path)
+    })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+/// A new file with a name that others cannot guess. `create_new` follows no symlink that was put
+/// there and opens no file that is there already.
+fn create_beside(path: &Path, options: &OpenOptions) -> io::Result<(PathBuf, File)> {
+    let random = RandomState::new();
+    let mut attempt = 0_u32;
+    loop {
+        let suffix = random.hash_one(attempt);
+        let temp = path.with_extension(format!("tmp-{}-{suffix:016x}", std::process::id()));
+        match options.open(&temp) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempt < 100 => {
+                attempt += 1;
+            }
+            opened => return opened.map(|file| (temp, file)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1602,6 +1618,29 @@ mod tests {
         assert!(dir.0.join("second.toml").is_symlink());
         assert!(dir.0.join("dotfiles/real.toml").is_file());
         assert_eq!(Config::load(&dir.file(), PAD).unwrap(), Config::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_follows_no_symlink_put_in_place_of_its_temporary_file() {
+        let dir = TempDir::new("planted");
+        let victim = dir.0.join("victim");
+        fs::write(&victim, "mine").unwrap();
+        let planted = dir
+            .file()
+            .with_extension(format!("tmp-{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        Config::default().save(&dir.file(), PAD).unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "mine");
+        assert!(!dir.file().is_symlink());
+        assert_eq!(Config::load(&dir.file(), PAD).unwrap(), Config::default());
+        assert!(planted.is_symlink());
+        let left: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left.len(), 3, "{left:?}");
     }
 
     #[cfg(unix)]
