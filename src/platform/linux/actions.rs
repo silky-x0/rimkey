@@ -33,6 +33,9 @@ const LOCK_TIME: Duration = Duration::from_secs(3);
 const SAVE_TIME: Duration = Duration::from_secs(15);
 /// Lockers that do not tell logind that the screen is locked.
 const LOCKERS: [&str; 5] = ["hyprlock", "swaylock", "waylock", "gtklock", "i3lock"];
+/// Wayland desktops that set LockedHint whenever they lock. Their own locker is the only one,
+/// because neither Mutter nor KWin lets other programs lock the session.
+const HINTING_DESKTOPS: [&str; 2] = ["gnome-shell", "kwin_wayland"];
 
 /// What one thread keeps between its jobs.
 #[derive(Default)]
@@ -152,8 +155,22 @@ fn why_not_usable() -> Result<Option<&'static str>, String> {
     }
     // Any hint is enough here.
     let locked = !session.contains(&"LockedHint=no".to_owned())
-        || hyprland_locked()? == Some(true)
-        || is_running(&LOCKERS)?;
+        || match hyprland_locked()? {
+            Some(locked) => locked || is_running(&LOCKERS)?,
+            None => {
+                let running = running_programs()?;
+                let runs = |programs: &[&str]| {
+                    running.iter().any(|name| programs.contains(&name.as_str()))
+                };
+                let tells = session.contains(&"Type=wayland".to_owned()) && runs(&HINTING_DESKTOPS);
+                if !tells && !runs(&LOCKERS) {
+                    return Ok(Some(
+                        "This desktop does not tell whether the screen is locked",
+                    ));
+                }
+                runs(&LOCKERS)
+            }
+        };
     Ok(locked.then_some("The screen is locked"))
 }
 
@@ -162,7 +179,16 @@ fn lock_state_unknown(_: &str) -> String {
 }
 
 fn session() -> Result<Vec<String>, String> {
-    let properties = ["show-session", "auto", "-p", "Active", "-p", "LockedHint"];
+    let properties = [
+        "show-session",
+        "auto",
+        "-p",
+        "Active",
+        "-p",
+        "LockedHint",
+        "-p",
+        "Type",
+    ];
     let session = run("loginctl", &properties, lock_state_unknown)?;
     Ok(session.lines().map(Into::into).collect())
 }
@@ -176,7 +202,8 @@ fn hyprland_locked() -> Result<Option<bool>, String> {
     Ok(Some(locked != "false"))
 }
 
-/// The running Hyprland, even if Rimkey was not started by it.
+/// The running Hyprland, even if Rimkey was not started by it. The one that started it, if any,
+/// because another one may be on another seat.
 fn hyprland() -> Result<Option<String>, String> {
     let listed = match run("hyprctl", &["instances"], |_| "Cannot ask Hyprland".into()) {
         Err(problem) if problem == not_installed("hyprctl") => return Ok(None),
@@ -186,21 +213,34 @@ fn hyprland() -> Result<Option<String>, String> {
         .lines()
         .filter_map(|line| line.strip_prefix("instance ")?.strip_suffix(':'));
     let own = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap_or_default();
-    Ok(instances
-        .clone()
+    let Some(first) = instances.next() else {
+        return Ok(None);
+    };
+    if own.is_empty() {
+        return Ok(Some(first.into()));
+    }
+    [first]
+        .into_iter()
+        .chain(instances)
         .find(|instance| *instance == own)
-        .or_else(|| instances.next())
-        .map(Into::into))
+        .map(|instance| Some(instance.into()))
+        .ok_or_else(|| "The Hyprland that started Rimkey has ended, restart Rimkey".into())
 }
 
 /// Whether this user runs one of `programs`.
 fn is_running(programs: &[&str]) -> Result<bool, String> {
+    Ok(running_programs()?
+        .iter()
+        .any(|name| programs.contains(&name.as_str())))
+}
+
+fn running_programs() -> Result<Vec<String>, String> {
     // SAFETY: the call has no requirements.
     let user = unsafe { libc::getuid() }.to_string();
     let running = run("ps", &["-U", &user, "-o", "comm="], |_| {
         "Cannot list the running programs".into()
     })?;
-    Ok(running.lines().any(|name| programs.contains(&name.trim())))
+    Ok(running.lines().map(|name| name.trim().into()).collect())
 }
 
 /// The dispatchers are called in one way with a Lua config and in another with the classic one.
@@ -893,8 +933,8 @@ mod tests {
     #[test]
     fn an_empty_workspace_needs_hyprland_with_either_config() {
         let programs = [
-            UNLOCKED[0],
-            UNLOCKED[2],
+            ("loginctl", "echo Active=yes; echo LockedHint=no; echo Type=wayland"),
+            ("ps", "echo gnome-shell"),
             (
                 "hyprctl",
                 "[ $1 = instances ] && { echo \"$instances\"; exit; }
@@ -972,8 +1012,11 @@ mod tests {
         let write = |name: &str, text: &str| {
             std::fs::write(folder.join(name), format!("{text}\n")).unwrap();
         };
-        // Not the one in the environment, which may be missing or out of date.
-        write("instances", "instance other:\n\tpid: 1");
+        // The one in the environment, not the first one.
+        write(
+            "instances",
+            "instance other:\n\tpid: 1\ninstance test:\n\tpid: 2",
+        );
         for (session, hyprland, programs, problem) in [
             ("Active=yes,LockedHint=yes", "false", "", locked),
             (unlocked, "true", "", locked),
@@ -1009,14 +1052,14 @@ mod tests {
         }
         let calls = std::fs::read_to_string(folder.join("calls")).unwrap();
         assert!(
-            calls.lines().all(|call| call == "-i other locked"),
+            calls.lines().all(|call| call == "-i test locked"),
             "{calls}"
         );
 
         write("calls", "");
-        write("session", unlocked);
+        write("session", "Active=yes,LockedHint=no,Type=wayland");
         write("instances", "");
-        write("programs", "swaylockish");
+        write("programs", "gnome-shell\nswaylockish");
         let mut rig = Rig::new();
         rig.run("Tap", command("true"));
         assert_eq!(rig.status(), Status::Ran("Tap".into()));
@@ -1026,6 +1069,72 @@ mod tests {
             assert_eq!(rig.status(), failed("loginctl is not installed"));
         }
         assert_eq!(rig.rest(), []);
+    }
+
+    #[test]
+    fn a_desktop_that_does_not_tell_the_lock_state_allows_only_sound_and_media() {
+        let programs = [
+            (
+                "loginctl",
+                "read answer < session; echo \"$answer\" | /usr/bin/tr , '\\n'",
+            ),
+            (
+                "hyprctl",
+                "[ $1 = instances ] && { /bin/cat instances; exit; }; echo false",
+            ),
+            ("ps", "/bin/cat programs"),
+            ("sh", ""),
+            ("wpctl", "echo Volume: 0.40"),
+            ("playerctl", ""),
+        ];
+        let test = "a_desktop_that_does_not_tell_the_lock_state_allows_only_sound_and_media";
+        let Some(folder) = with_programs(test, &programs) else {
+            return;
+        };
+        let write = |name: &str, text: &str| {
+            std::fs::write(folder.join(name), format!("{text}\n")).unwrap();
+        };
+        let wayland = "Active=yes,LockedHint=no,Type=wayland";
+        let unknown = failed("This desktop does not tell whether the screen is locked");
+        let ended = failed("The Hyprland that started Rimkey has ended, restart Rimkey");
+        let ran = Status::Ran("Tap".into());
+        for (session, instances, programs, status) in [
+            (wayland, "", "gnome-shell", &ran),
+            (wayland, "", "kwin_wayland", &ran),
+            (wayland, "", "sway\nswayidle", &unknown),
+            (wayland, "", "niri", &unknown),
+            (wayland, "", "gnome-shellish", &unknown),
+            (
+                "Active=yes,LockedHint=no,Type=x11",
+                "",
+                "gnome-shell",
+                &unknown,
+            ),
+            ("Active=yes,LockedHint=no", "", "kwin_wayland", &unknown),
+            (
+                wayland,
+                "",
+                "sway\nswaylock",
+                &failed("The screen is locked"),
+            ),
+            (wayland, "instance other:", "gnome-shell", &ended),
+        ] {
+            write("session", session);
+            write("instances", instances);
+            write("programs", programs);
+            let mut rig = Rig::new();
+            rig.run("Tap", command("true"));
+            assert_eq!(
+                rig.status(),
+                *status,
+                "{session} {programs:?} {instances:?}"
+            );
+            rig.run("Tap", Action::PlayPause);
+            assert_eq!(rig.status(), ran);
+            rig.run("Tap", Action::Mute);
+            assert!(matches!(rig.status(), Status::Level { .. }));
+            assert_eq!(rig.rest(), []);
+        }
     }
 
     #[test]
