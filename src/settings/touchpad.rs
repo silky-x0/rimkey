@@ -19,6 +19,9 @@ const RAIL: f32 = 16.0;
 /// How far from a border it can be grabbed.
 const GRAB: f32 = 5.0;
 const FINGER_GRAB: f32 = 12.0;
+/// How far a press must move before it drags a border, so that a tap or click that slips does not.
+const DRAG: f32 = 4.0;
+const FINGER_DRAG: f32 = 10.0;
 const HANDLE: Size = Size::new(6.0, 40.0);
 
 struct Touchpad<'a> {
@@ -260,7 +263,8 @@ impl canvas::Program<Message> for Touchpad<'_> {
             let state = drag.as_mut().filter(|drag| {
                 drag.finger == finger && self.settings.draft.edges.get(drag.side).enabled
             })?;
-            if !state.moved && at == state.start {
+            let threshold = finger.map_or(DRAG, |_| FINGER_DRAG);
+            if !state.moved && at.distance(state.start) <= threshold {
                 return None;
             }
             state.moved = true;

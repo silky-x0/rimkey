@@ -1642,6 +1642,48 @@ fn a_finger_on_a_touchscreen_selects_and_drags() {
 }
 
 #[test]
+fn a_tap_or_click_that_slips_a_little_resizes_nothing() {
+    use mouse::Event::{ButtonPressed, ButtonReleased, CursorMoved};
+    use touch::Event::{FingerLifted, FingerMoved, FingerPressed};
+    let mut rig = Rig::new("slip");
+    let area = cell(&mut rig, Selection::Button(Side::Top, 2));
+    let start = Point::new(area.center_x(), area.y + area.height + 2.0);
+    let before = sizes(&rig);
+    let id = touch::Finger(4);
+    let press = |rig: &mut Rig, by_finger: bool, slip: f32| {
+        let position = start + Vector::new(slip, slip);
+        if by_finger {
+            let finger = |rig: &mut Rig, event| rig.event(&Event::Touch(event));
+            finger(
+                rig,
+                FingerPressed {
+                    id,
+                    position: start,
+                },
+            );
+            finger(rig, FingerMoved { id, position });
+            finger(rig, FingerLifted { id, position });
+        } else {
+            rig.mouse(ButtonPressed(mouse::Button::Left), start);
+            rig.mouse(CursorMoved { position }, position);
+            rig.mouse(ButtonReleased(mouse::Button::Left), position);
+        }
+    };
+    for (by_finger, slip) in [(false, 0.5), (false, 2.5), (true, 0.5), (true, 6.0)] {
+        press(&mut rig, by_finger, slip);
+        assert_eq!(rig.app.settings.selection, Selection::Shapes, "{slip}");
+        assert_eq!(sizes(&rig), before, "{slip}");
+    }
+    for (by_finger, slip) in [(false, 4.0), (true, 9.0)] {
+        press(&mut rig, by_finger, slip);
+        assert_eq!(rig.app.settings.selection, Selection::Edge(Side::Top));
+        assert!(sizes(&rig)[Side::Top as usize] > before[Side::Top as usize]);
+        rig.send(Message::Revert);
+        rig.select(Selection::Shapes);
+    }
+}
+
+#[test]
 fn the_space_bar_names_the_key_with_its_side() {
     let super_key = crate::words::SUPER;
     for size in [SMALLEST, USUAL, LARGE] {
