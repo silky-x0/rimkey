@@ -1210,7 +1210,7 @@ mod tests {
             self.0.join("config.toml")
         }
 
-        fn load(&self, text: &str) -> Result<Config, ConfigError> {
+        fn load(&self, text: impl AsRef<[u8]>) -> Result<Config, ConfigError> {
             fs::write(self.file(), text).unwrap();
             Config::load(&self.file(), PAD)
         }
@@ -1736,25 +1736,8 @@ mod tests {
         assert!(error.problem.contains("symbolic links"), "{error}");
         assert!(dir.file().is_symlink());
     }
-}
 
-#[cfg(test)]
-mod hunt_config {
-    use super::*;
-    const PAD: Pad = Pad {
-        width_mm: 101.0,
-        height_mm: 52.0,
-    };
     const S: &str = "[[0, 0], [20, 0]]";
-
-    fn load(name: &str, bytes: &[u8]) -> Result<Config, ConfigError> {
-        let p =
-            std::env::temp_dir().join(format!("rimkey-hunt-{}-{name}.toml", std::process::id()));
-        fs::write(&p, bytes).unwrap();
-        let loaded = Config::load(&p, PAD);
-        fs::remove_file(&p).unwrap();
-        loaded
-    }
 
     #[test]
     fn a_fourth_sample_is_refused() {
@@ -1762,7 +1745,7 @@ mod hunt_config {
             "[[shapes]]\nname = \"a\"\naction = \"mute\"\nsamples = [{S}, {S}, {S}, [[0, 0], [0, 30]]]\n"
         );
         assert!(
-            load("four", text.as_bytes()).is_err(),
+            TempDir::new("four").load(&text).is_err(),
             "4th sample silently dropped"
         );
     }
@@ -1773,7 +1756,7 @@ mod hunt_config {
             "[[shapes]]\nname = \"a\"\naction = \"mute\"\nsamples = [[[0, 0, 9], [20, 0, 9]], {S}, {S}]\n"
         );
         assert!(
-            load("coord", text.as_bytes()).is_err(),
+            TempDir::new("coord").load(&text).is_err(),
             "3rd coordinate silently dropped"
         );
     }
@@ -1781,7 +1764,7 @@ mod hunt_config {
     #[test]
     fn second_behavior_is_the_one_marked() {
         let text = b"[edges.left.behavior]\nseek = { seconds = 9 }\nbuttons = [{ label = \"a\", action = \"mute\" }]\n";
-        let error = load("two", text).unwrap_err();
+        let error = TempDir::new("two").load(text).unwrap_err();
         assert!(
             error.problem.contains("remove this one"),
             "{}",
@@ -1792,19 +1775,25 @@ mod hunt_config {
 
     #[test]
     fn out_of_range_error_gives_the_line() {
-        let error = load("range", b"\n\n[edges.left]\nsize_mm = 500\n").unwrap_err();
+        let error = TempDir::new("range")
+            .load(b"\n\n[edges.left]\nsize_mm = 500\n")
+            .unwrap_err();
         assert!(error.problem.contains("line 4"), "{}", error.problem);
     }
 
     #[test]
     fn not_utf8_error_gives_the_line() {
-        let error = load("latin1", b"overlay_delay_ms = 3\n# caf\xe9\n").unwrap_err();
+        let error = TempDir::new("latin1")
+            .load(b"overlay_delay_ms = 3\n# caf\xe9\n")
+            .unwrap_err();
         assert!(error.problem.contains("line 2"), "{}", error.problem);
     }
 
     #[test]
     fn a_wrong_value_is_told_in_plain_words() {
-        let error = load("plain", b"overlay_delay_ms = -1\n").unwrap_err();
+        let error = TempDir::new("plain")
+            .load(b"overlay_delay_ms = -1\n")
+            .unwrap_err();
         assert!(!error.problem.contains("u32"), "{}", error.problem);
     }
 }

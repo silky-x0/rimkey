@@ -1547,10 +1547,10 @@ mod tests {
     }
 
     #[test]
-    fn hunt_a_launcher_that_fails_at_once_is_reported() {
+    fn a_launcher_that_fails_at_once_is_reported() {
         let programs = [("rofi", "echo 'config error' >&2; exit 1")];
         let programs = [&programs[..], &UNLOCKED].concat();
-        let test = "hunt_a_launcher_that_fails_at_once_is_reported";
+        let test = "a_launcher_that_fails_at_once_is_reported";
         let Some(_) = with_programs(test, &programs) else {
             return;
         };
@@ -1581,10 +1581,10 @@ mod tests {
     }
 
     #[test]
-    fn hunt_a_second_screenshot_tap_opens_no_second_selector() {
+    fn a_second_screenshot_tap_opens_no_second_selector() {
         let programs = [("slurp", "echo open >> opened; /bin/sleep 1; exit 1")];
         let programs = [&programs[..], &UNLOCKED].concat();
-        let test = "hunt_a_second_screenshot_tap_opens_no_second_selector";
+        let test = "a_second_screenshot_tap_opens_no_second_selector";
         let Some(folder) = with_programs(test, &programs) else {
             return;
         };
@@ -1597,7 +1597,7 @@ mod tests {
     }
 
     #[test]
-    fn hunt_merged_volume_steps_respect_the_limit_in_order() {
+    fn merged_volume_steps_respect_the_limit_in_order() {
         // Volume in percent; `-l 1.0` caps at 100 as the real tool does.
         let wpctl = "read now < now
             if [ $1 = set-volume ]; then
@@ -1610,7 +1610,7 @@ mod tests {
             fi
             echo Volume: $((now / 100)).$((now / 10 % 10))$((now % 10))";
         let programs = [("wpctl", wpctl)];
-        let test = "hunt_merged_volume_steps_respect_the_limit_in_order";
+        let test = "merged_volume_steps_respect_the_limit_in_order";
         let Some(folder) = with_programs(test, &programs) else {
             return;
         };
@@ -1626,11 +1626,11 @@ mod tests {
     }
 
     #[test]
-    fn hunt_a_tool_that_prints_more_than_a_pipe_holds_still_answers() {
+    fn a_tool_that_prints_more_than_a_pipe_holds_still_answers() {
         // About 9000 processes of this user.
         let ps = "i=0; while [ $i -lt 9000 ]; do echo kworker; i=$((i+1)); done";
         let programs = [UNLOCKED[0], UNLOCKED[1], ("ps", ps), ("sh", "")];
-        let test = "hunt_a_tool_that_prints_more_than_a_pipe_holds_still_answers";
+        let test = "a_tool_that_prints_more_than_a_pipe_holds_still_answers";
         let Some(_) = with_programs(test, &programs) else {
             return;
         };

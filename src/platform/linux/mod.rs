@@ -633,7 +633,8 @@ fn key_code(trigger_key: TriggerKey) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
 
     use evdev::{AbsInfo, AbsoluteAxisCode as Abs, PropType, UinputAbsSetup};
     use iced::futures::{StreamExt, executor::block_on};
@@ -1013,17 +1014,10 @@ mod tests {
             Some(RecordEvent::Failed(_))
         ));
     }
-}
-
-#[cfg(test)]
-mod hunt_watch {
-    use super::*;
-    use std::io::Read;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn a_permission_fix_is_noticed() {
-        let dir = std::env::temp_dir().join(format!("rimkey-hunt-watch-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rimkey-test-watch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("config.toml");
         std::fs::write(&file, "").unwrap();
