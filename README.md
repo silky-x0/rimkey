@@ -45,7 +45,7 @@ The touchpad has five zones: four edges, and the canvas in the middle. These are
 - A finger belongs to the zone where it landed until you lift it. You can slide past the end of an edge.
 - A button runs when you lift your finger. To change your mind, slide off the button before you lift.
 - Only the first finger counts. The others are ignored.
-- Screenshot waits until you release the trigger key. On Linux you then select a part of the screen, and the picture goes to the clipboard and to the `Screenshots` folder in your Pictures folder. On Windows it opens the screen selection of the Snipping Tool.
+- Screenshot waits until you release the trigger key, lift every finger and let go of any touchpad button. On Linux you then select a part of the screen, and the picture goes to the clipboard and to the `Screenshots` folder in your Pictures folder. On Windows it opens the screen selection of the Snipping Tool.
 
 ## What has been tested
 
