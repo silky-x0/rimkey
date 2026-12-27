@@ -327,7 +327,7 @@ impl PadView<'_> {
     fn draw_message(&self, frame: &mut Frame, area: Rectangle) {
         let failure = self.failure.map_or(0.0, |_| FAILURE_HEIGHT);
         let area_for_status = Rectangle {
-            height: area.height - failure,
+            height: (area.height - failure).max(0.0),
             ..area
         };
         match self.status {
@@ -493,6 +493,9 @@ fn draw_ran(frame: &mut Frame, area: Rectangle, name: &str, shape: Option<&str>)
 }
 
 fn draw_title(frame: &mut Frame, area: Rectangle, name: &str) {
+    if area.height < 13.0 * LINE_HEIGHT {
+        return;
+    }
     if let Some((lines, size, _)) = fit(name, area.size(), &[24.0, 20.0, 16.0, 13.0]) {
         draw_text(frame, label(lines, area.center(), size, INK, SANS));
     }
@@ -554,17 +557,35 @@ impl Readout {
         }
     }
 
+    fn figure_width(&self, big: f32) -> f32 {
+        let unit = (big * 0.45).max(11.0);
+        text_width(&self.figure, big, MONO) + 2.0 + text_width(self.unit, unit, SANS)
+    }
+
+    /// Drops the scale first, then the label, then shrinks the figure until it fits `area`.
     fn draw(&self, frame: &mut Frame, area: Rectangle) {
-        let big = (area.height * 0.27).clamp(13.0, 44.0);
+        if area.width <= 0.0 || area.height <= 0.0 {
+            return;
+        }
         let has_scale = area.height > 110.0;
-        let (top, scale) = (13.0 * LINE_HEIGHT, if has_scale { 28.0 } else { 0.0 });
+        let scale = if has_scale { 28.0 } else { 0.0 };
+        let preferred = (area.height * 0.27).clamp(13.0, 44.0);
+        let has_label = area.height >= (13.0 + preferred) * LINE_HEIGHT + scale;
+        let top = if has_label { 13.0 * LINE_HEIGHT } else { 0.0 };
+        let mut big = preferred.min((area.height - top - scale) / LINE_HEIGHT);
+        while big > 1.0 && self.figure_width(big) > area.width {
+            big -= 1.0;
+        }
+        if big <= 1.0 || self.figure_width(big) > area.width {
+            return;
+        }
         let y = area.center_y() - (top + big * LINE_HEIGHT + scale) / 2.0;
 
-        let above = Point::new(area.center_x(), y + top / 2.0);
-        draw_text(
-            frame,
-            label(self.label.clone(), above, 13.0, SECONDARY, SANS),
-        );
+        if has_label {
+            let above = Point::new(area.center_x(), y + top / 2.0);
+            let shown = shorten(&self.label, 13.0, SANS, area.width);
+            draw_text(frame, label(shown, above, 13.0, SECONDARY, SANS));
+        }
         let below = y + top + big * LINE_HEIGHT;
         self.draw_figure(frame, Point::new(area.center_x(), below), 0.5, big);
 
@@ -608,7 +629,10 @@ fn draw_failure(frame: &mut Frame, area: Rectangle, align: Vertical, failure: Op
         Vertical::Bottom => area.y + area.height,
         _ => area.center_y(),
     };
-    let room = Size::new(area.width, FAILURE_HEIGHT);
+    if area.height < 12.0 * LINE_HEIGHT {
+        return;
+    }
+    let room = Size::new(area.width, FAILURE_HEIGHT.min(area.height));
     if let Some((lines, size, _)) = fit(failure, room, &[13.0, 12.0]) {
         draw_text(
             frame,
