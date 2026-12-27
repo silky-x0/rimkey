@@ -314,7 +314,7 @@ To add your own:
   <img src="docs/images/settings-recording.png" width="760" alt="Recording a shape. The second circle is being drawn in the picture of the touchpad. Below it are the first circle, the second so far and an empty place for the third. The window says Draw it, 2 of 3, that the touchpad does not move the pointer now, that Esc cancels and Backspace undoes, and that recording stops in 20 seconds without a touch.">
 </p>
 
-**Test shapes** lets you draw as often as you like and shows what each drawing matches, without running anything.
+**Test shapes** lets you draw as often as you like and shows what each drawing matches, without running anything. A drawing that starts on an edge that is on is ignored, as it is while you hold the trigger key.
 
 What counts, and what does not:
 
