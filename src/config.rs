@@ -1143,16 +1143,13 @@ fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
     }
     let mut options = File::options();
     options.write(true).create_new(true);
-    #[cfg(unix)]
     // The commands in a new one are nobody else's business.
-    let permissions =
-        fs::metadata(&path).map_or(fs::Permissions::from_mode(0o600), |old| old.permissions());
     #[cfg(unix)]
-    options.mode(permissions.mode());
+    options.mode(0o600);
     let (temp, mut file) = create_beside(&path, &options)?;
     let result = (|| {
         #[cfg(unix)]
-        file.set_permissions(permissions)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         fs::rename(&temp, &path)
@@ -1626,16 +1623,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn save_makes_a_private_file_or_keeps_its_permissions() {
+    fn save_makes_a_private_file_whatever_it_was_before() {
         let dir = TempDir::new("permissions");
         let save = || {
             Config::default().save(&dir.file(), PAD).unwrap();
             fs::metadata(dir.file()).unwrap().permissions().mode() & 0o777
         };
         assert_eq!(save(), 0o600);
-        for mode in [0o644, 0o666, 0o640] {
+        for mode in [0o000, 0o644, 0o666, 0o640] {
             fs::set_permissions(dir.file(), fs::Permissions::from_mode(mode)).unwrap();
-            assert_eq!(save(), mode);
+            assert_eq!(save(), 0o600, "was {mode:o}");
         }
     }
 
