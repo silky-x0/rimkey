@@ -228,7 +228,7 @@ You need:
 You do not need to install any other tools. Every action uses parts of Windows itself.
 
 1. Get the installer. No version has been released yet, so there is nothing to download. [Build it yourself](#build-on-windows), which gives you `rimkey-0.1.0-setup.exe`.
-2. Run it. It does not need administrator rights and installs Rimkey only for you. It asks whether to start Rimkey at login.
+2. Run it. It does not need administrator rights and installs Rimkey only for you. On the first install it asks whether to start Rimkey at login. An update keeps your choice. You can change the choice later with **Start at login** in the tray icon menu.
 3. Leave **Start Rimkey** ticked on the last page. Rimkey then starts and its settings window opens.
 
 The installer is not signed. SmartScreen, the part of Windows that checks downloaded programs, may therefore show "Windows protected your PC". Nobody has seen this in testing so far. If it appears and you trust where your copy came from, click **More info**, then **Run anyway**.
