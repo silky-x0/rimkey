@@ -1828,8 +1828,8 @@ mod tests {
 
     /// A tick small enough to fit into the right Edge Zone (x >= 89 on PAD).
     #[test]
-    fn hunt_a_test_stroke_on_an_edge_matches_no_shape() {
-        let mut rig = Rig::new("hunt-edge");
+    fn a_test_stroke_on_an_edge_matches_no_shape() {
+        let mut rig = Rig::new("edge-stroke");
         let stroke: Vec<Point> = tick()
             .iter()
             .map(|p| [90.0 + p[0] * 0.4, 20.0 + p[1] * 0.4])
@@ -1842,49 +1842,30 @@ mod tests {
         let results = &rig.settings.recording.as_ref().unwrap().results;
         assert_eq!(results, &[], "the daemon adjusts the volume here");
     }
-}
-
-#[cfg(test)]
-mod hunt_state {
-    use super::*;
-
-    const PAD: Pad = Pad {
-        width_mm: 101.0,
-        height_mm: 52.0,
-    };
-
-    fn path(name: &str) -> PathBuf {
-        let p =
-            std::env::temp_dir().join(format!("rimkey-hunt-{}-{name}.toml", std::process::id()));
-        let _ = fs::remove_file(&p);
-        p
-    }
 
     #[test]
     fn a_size_that_loads_has_no_problem_in_the_window() {
-        let p = path("size");
-        fs::write(
-            &p,
-            "[edges.left]\nsize_mm = 78.46\n[edges.right]\nsize_mm = 12.5\n",
-        )
-        .unwrap();
-        Config::load(&p, PAD).unwrap();
-        let settings = Settings::new(p.clone(), Ok(PAD));
-        fs::remove_file(&p).unwrap();
-        let problems: Vec<_> = settings.problems().into_iter().map(|p| p.text).collect();
+        let rig = Rig::with_file(
+            "loads",
+            Some("[edges.left]\nsize_mm = 78.46\n[edges.right]\nsize_mm = 12.5\n"),
+        );
+        Config::load(&rig.settings.path, PAD).unwrap();
+        let problems: Vec<_> = rig
+            .settings
+            .problems()
+            .into_iter()
+            .map(|p| p.text)
+            .collect();
         assert!(problems.is_empty(), "{problems:?}");
     }
 
     #[test]
     fn save_asks_before_replacing_a_file_it_cannot_read() {
-        let p = path("unread");
-        let mut settings = Settings::new(p.clone(), Ok(PAD));
+        let mut rig = Rig::new("unread");
         let theirs = b"# caf\xe9\noverlay_delay_ms = 3\n";
-        fs::write(&p, theirs).unwrap();
-        settings.update(Message::Delay("300".into()));
-        settings.update(Message::Save);
-        let after = fs::read(&p).unwrap();
-        fs::remove_file(&p).unwrap();
+        fs::write(&rig.settings.path, theirs).unwrap();
+        rig.send([Message::Delay("300".into()), Message::Save]);
+        let after = fs::read(&rig.settings.path).unwrap();
         assert_eq!(after, theirs, "replaced without a question");
     }
 }

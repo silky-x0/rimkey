@@ -2199,15 +2199,15 @@ fn the_values_of_an_edge_end_where_the_keys_end() {
     }
 }
 
-fn hunt_recorder() -> Started {
+fn recorder() -> Started {
     let (_, events) = mpsc::unbounded();
     Ok((Box::new(()), events))
 }
 
 #[test]
-fn hunt_backspace_on_the_review_without_a_touchpad_keeps_the_good_samples() {
-    let mut rig = Rig::new("hunt-unplugged");
-    rig.app.record = hunt_recorder;
+fn backspace_on_the_review_without_a_touchpad_keeps_the_good_samples() {
+    let mut rig = Rig::new("unplugged");
+    rig.app.record = recorder;
     rig.send(Message::Record(Take::NewShape));
     for _ in 0..3 {
         for point in [[20.0, 10.0], [27.0, 30.0], [45.0, 8.0]] {
@@ -2240,9 +2240,9 @@ fn hunt_backspace_on_the_review_without_a_touchpad_keeps_the_good_samples() {
 }
 
 #[test]
-fn hunt_a_touchpad_lost_mid_stroke_keeps_the_strokes_before_it() {
-    let mut rig = Rig::new("hunt-lost-mid-stroke");
-    rig.app.record = hunt_recorder;
+fn a_touchpad_lost_mid_stroke_keeps_the_strokes_before_it() {
+    let mut rig = Rig::new("lost-mid-stroke");
+    rig.app.record = recorder;
     rig.send(Message::Record(Take::NewShape));
     for point in [[20.0, 10.0], [27.0, 30.0], [45.0, 8.0]] {
         rig.send(Message::Recorder(RecordEvent::Point(point)));
@@ -2269,9 +2269,9 @@ fn hunt_a_touchpad_lost_mid_stroke_keeps_the_strokes_before_it() {
 }
 
 #[test]
-fn hunt_checking_for_the_touchpad_again_keeps_the_samples_until_it_records_on() {
-    let mut rig = Rig::new("hunt-check-again");
-    rig.app.record = hunt_recorder;
+fn checking_for_the_touchpad_again_keeps_the_samples_until_it_records_on() {
+    let mut rig = Rig::new("check-again");
+    rig.app.record = recorder;
     rig.send(Message::Record(Take::NewShape));
     for point in [[20.0, 10.0], [27.0, 30.0], [45.0, 8.0]] {
         rig.send(Message::Recorder(RecordEvent::Point(point)));
@@ -2286,7 +2286,7 @@ fn hunt_checking_for_the_touchpad_again_keeps_the_samples_until_it_records_on() 
     assert_eq!(kept(&rig), Some(1));
     assert!(rig.app.recorder.is_none());
 
-    rig.app.record = hunt_recorder;
+    rig.app.record = recorder;
     let other = Pad {
         width_mm: 90.0,
         ..PAD
