@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -478,6 +479,7 @@ fn reserve(folder: &Path, name: &str) -> io::Result<(PathBuf, File)> {
             .read(true)
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&path)
         {
             Ok(file) => return Ok((path, file)),
@@ -1343,6 +1345,16 @@ mod tests {
         assert_eq!(rig.rest(), [Status::Ran("Shot".into())]);
         let shot = folder.join("pics/Screenshots/now.png");
         assert_eq!(std::fs::read_to_string(shot).unwrap(), "shot\n");
+    }
+
+    #[test]
+    fn a_screenshot_file_is_readable_by_its_owner_only() {
+        let folder = std::env::temp_dir().join(format!("rimkey-reserve-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (path, _) = reserve(&folder, "now").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        std::fs::remove_dir_all(folder).unwrap();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]
