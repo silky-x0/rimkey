@@ -1834,11 +1834,7 @@ mod tests {
         rig.send([Message::Record(Take::Try)]);
         rig.draw(&stroke);
         let results = &rig.settings.recording.as_ref().unwrap().results;
-        assert_ne!(
-            results,
-            &[Status::Ran("Tick".into())],
-            "the daemon adjusts the volume here"
-        );
+        assert_eq!(results, &[], "the daemon adjusts the volume here");
     }
 }
 
