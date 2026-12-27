@@ -554,6 +554,9 @@ fn wait_until(
         OwnedFd::from_raw_fd(fd as libc::c_int)
     };
     loop {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Ok(false);
+        }
         let open = pipes.iter().flatten().map(AsRawFd::as_raw_fd);
         let fds: Vec<_> = [ended.as_raw_fd()].into_iter().chain(open).collect();
         let ready = poll(&fds, deadline)?;
@@ -1353,6 +1356,18 @@ mod tests {
         assert!(
             state.is_err() || state.unwrap().contains(") Z "),
             "slurp runs"
+        );
+    }
+
+    #[test]
+    fn a_tool_that_never_stops_printing_is_stopped_at_its_limit() {
+        let start = Instant::now();
+        let result = finish(Command::new("yes"), Some(ANSWER_TIME), |_| String::new());
+        assert!(result.is_err());
+        assert!(
+            start.elapsed() < ANSWER_TIME + Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
         );
     }
 
