@@ -660,31 +660,109 @@ fn the_touchpad_is_free_after_every_kind_of_exit() {
     }
 }
 
-/// The kernel names a slot only when it changes, so another program must not lose track of it.
 #[test]
 fn a_signal_in_zone_mode_leaves_the_touchpad_as_it_was() {
-    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+    for (signal, finger_down) in [
+        (libc::SIGTERM, false),
+        (libc::SIGTERM, true),
+        (libc::SIGINT, true),
+        (libc::SIGHUP, true),
+    ] {
         let Some(mut rig) = Rig::start() else { return };
-        let mut other = retry(|| RawDevice::open(rig.folder.join("pad"))).unwrap();
+        let mut compositor = Reader::open(&rig);
         rig.enter();
         rig.frame(&[(Abs::ABS_MT_SLOT, 1)]);
         rig.down(CANVAS);
         rig.up();
+        if finger_down {
+            rig.frame(&[(Abs::ABS_MT_SLOT, 2)]);
+            rig.down(PLAY_PAUSE);
+        }
         rig.signal(signal);
         assert!(rig.daemon.wait().unwrap().success());
-        rig.frame(&[(Abs::ABS_MT_SLOT, 1)]);
-        rig.down(PLAY_PAUSE);
-        let events: Vec<_> = other.fetch_events().unwrap().collect();
-        let of = |axis: Abs| {
-            let events = events.iter().enumerate();
-            events.filter(move |(_, event)| {
-                event.event_type() == EventType::ABSOLUTE && event.code() == axis.0
-            })
-        };
-        let (landed, _) = of(Abs::ABS_MT_TRACKING_ID).next().unwrap();
-        let slot = of(Abs::ABS_MT_SLOT).take_while(|(at, _)| *at < landed);
-        assert_eq!(slot.last().map(|(_, event)| event.value()), Some(1));
+        compositor.expect_the_truth();
+        rig.up();
+        rig.down(CANVAS);
+        compositor.expect_the_truth();
     }
+}
+
+#[test]
+fn a_finger_in_the_slot_of_an_earlier_palm_is_a_finger_after_zone_mode() {
+    let Some(mut rig) = Rig::start() else { return };
+    let mut compositor = Reader::open(&rig);
+    rig.frame(&[(Abs::ABS_MT_TOOL_TYPE, 2)]);
+    rig.down(LEFT);
+    rig.up();
+    rig.key(ALT, true);
+    rig.expect(&["Grab"]);
+    rig.frame(&[(Abs::ABS_MT_TOOL_TYPE, 0)]);
+    rig.down(CANVAS);
+    rig.expect(&["ShowOverlay", "MaskKey"]);
+    rig.up();
+    rig.leave();
+    compositor.expect_the_truth();
+    rig.frame(&[(Abs::ABS_MT_TOOL_TYPE, 0)]);
+    rig.down(CANVAS);
+    compositor.expect_the_truth();
+}
+
+#[test]
+fn a_resting_palm_does_not_keep_rimkey_from_the_touchpad() {
+    for lifts_inside in [true, false] {
+        let Some(mut rig) = Rig::start() else { return };
+        let mut compositor = Reader::open(&rig);
+        rig.frame(&[(Abs::ABS_MT_SLOT, 1), (Abs::ABS_MT_TOOL_TYPE, 2)]);
+        rig.down(LEFT);
+        compositor.expect_the_truth();
+        rig.key(ALT, true);
+        // The palm is lifted first.
+        rig.expect(&["Grab", "Grab", "Grab"]);
+        compositor.expect_the_truth();
+        // The driver reports the palm that Rimkey lifted as a new one.
+        rig.down(LEFT);
+        if lifts_inside {
+            rig.up();
+        }
+        rig.frame(&[(Abs::ABS_MT_SLOT, 0)]);
+        rig.down(CANVAS);
+        rig.expect(&["ShowOverlay", "MaskKey"]);
+        rig.up();
+        rig.leave();
+        if !lifts_inside {
+            rig.frame(&[(Abs::ABS_MT_SLOT, 1)]);
+            rig.up();
+        }
+        compositor.expect_the_truth();
+        rig.frame(&[(Abs::ABS_MT_SLOT, 0)]);
+        rig.down(CANVAS);
+        compositor.expect_the_truth();
+    }
+}
+
+#[test]
+fn zone_mode_restores_the_slot_and_axes_after_release() {
+    let Some(mut rig) = Rig::start() else { return };
+    let mut compositor = Reader::open(&rig);
+    rig.frame(&[(Abs::ABS_MT_SLOT, 1)]);
+    rig.down(RIGHT);
+    rig.up();
+    compositor.expect_the_truth();
+
+    rig.key(ALT, true);
+    rig.expect(&["Grab"]);
+    rig.frame(&[(Abs::ABS_MT_SLOT, 0)]);
+    rig.down(LEFT);
+    rig.expect(&["ShowOverlay", "MaskKey"]);
+    rig.up();
+    rig.leave();
+    compositor.expect_the_truth();
+
+    // Without repeating the slot or coordinates, the next touch lands in slot 1 at RIGHT.
+    rig.next_finger += 1;
+    let id = rig.next_finger;
+    rig.frame(&[(Abs::ABS_MT_TRACKING_ID, id)]);
+    compositor.expect_the_truth();
 }
 
 #[test]

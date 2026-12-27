@@ -614,4 +614,42 @@ mod tests {
         assert_eq!(feed(&mut contacts, &[(SLOT, 9), (ID, 1), (X, 5)]), []);
         assert_eq!(feed(&mut contacts, &[(SLOT, -1), (ID, 1), (X, 5)]), []);
     }
+
+    #[test]
+    fn seen_changes_to_restores_slots_and_keys() {
+        let mut before = Seen {
+            slot: 1,
+            values: vec![[0; SLOT_AXES]; 2],
+            keys: BTreeSet::new(),
+        };
+        before.values[0][TRACKING_ID] = -1;
+        before.values[1][TRACKING_ID] = -1;
+        before.values[1][super::X] = 320;
+
+        let mut during = before.clone();
+        during.slot = 0;
+        during.values[0][TRACKING_ID] = 4;
+        during.values[0][super::X] = 640;
+        during.values[1][TOOL_TYPE] = TOOL_PALM;
+        during.keys.insert(KeyCode::BTN_TOUCH.0);
+
+        let events = during.changes_to(&before);
+        let pairs: Vec<_> = events
+            .iter()
+            .map(|event| (event.event_type(), event.code(), event.value()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                (EventType::ABSOLUTE, Abs::ABS_MT_SLOT.0, 0),
+                (EventType::ABSOLUTE, Abs::ABS_MT_POSITION_X.0, 0),
+                (EventType::ABSOLUTE, Abs::ABS_MT_TRACKING_ID.0, -1),
+                (EventType::ABSOLUTE, Abs::ABS_MT_SLOT.0, 1),
+                (EventType::ABSOLUTE, Abs::ABS_MT_TOOL_TYPE.0, 0),
+                (EventType::KEY, KeyCode::BTN_TOUCH.0, 0),
+            ]
+        );
+        assert_eq!(Axis::new(0, 1000, 10, 69.0).far_from(320), 820);
+        assert_eq!(Axis::new(0, 1000, 10, 69.0).far_from(700), 200);
+    }
 }

@@ -978,6 +978,199 @@ mod tests {
         assert_eq!(compositor.now(), touchpad(&path).now());
     }
 
+    #[test]
+    fn repeat_tool_types_restores_every_slot_tool_type_on_release() {
+        let Some((mut pad, path)) = plug_pad() else {
+            return;
+        };
+        let mut compositor = touchpad(&path);
+        let mut emit = |changes: &[(Abs, i32)]| {
+            let events: Vec<_> = changes
+                .iter()
+                .map(|&(axis, value)| InputEvent::new(EventType::ABSOLUTE.0, axis.0, value))
+                .collect();
+            pad.emit(&events).unwrap();
+        };
+
+        for use_drop in [false, true] {
+            let mut rimkey = touchpad(&path);
+            emit(&[
+                (Abs::ABS_MT_SLOT, 0),
+                (Abs::ABS_MT_TRACKING_ID, 1),
+                (Abs::ABS_MT_TOOL_TYPE, 2),
+            ]);
+            emit(&[(Abs::ABS_MT_TRACKING_ID, -1)]);
+            emit(&[
+                (Abs::ABS_MT_SLOT, 1),
+                (Abs::ABS_MT_TRACKING_ID, 2),
+                (Abs::ABS_MT_TOOL_TYPE, 0),
+            ]);
+            emit(&[(Abs::ABS_MT_TRACKING_ID, -1)]);
+            rimkey.read().unwrap();
+            compositor.read().unwrap();
+
+            assert!(rimkey.set_grab(true).unwrap());
+            emit(&[
+                (Abs::ABS_MT_SLOT, 0),
+                (Abs::ABS_MT_TRACKING_ID, 3),
+                (Abs::ABS_MT_TOOL_TYPE, 0),
+            ]);
+            emit(&[(Abs::ABS_MT_TRACKING_ID, -1)]);
+            emit(&[
+                (Abs::ABS_MT_SLOT, 1),
+                (Abs::ABS_MT_TRACKING_ID, 4),
+                (Abs::ABS_MT_TOOL_TYPE, 2),
+            ]);
+            emit(&[(Abs::ABS_MT_TRACKING_ID, -1)]);
+            rimkey.read().unwrap();
+            if use_drop {
+                drop(rimkey);
+            } else {
+                assert!(rimkey.set_grab(false).unwrap());
+            }
+
+            compositor.read().unwrap();
+            assert_eq!(compositor.now(), touchpad(&path).now(), "{use_drop}");
+
+            emit(&[
+                (Abs::ABS_MT_SLOT, 0),
+                (Abs::ABS_MT_TRACKING_ID, 5),
+                (Abs::ABS_MT_TOOL_TYPE, 0),
+            ]);
+            emit(&[(Abs::ABS_MT_TRACKING_ID, -1)]);
+            let inputs = compositor.read().unwrap();
+            assert!(
+                inputs.iter().any(|(_, input)| matches!(
+                    input,
+                    Input::Touch {
+                        id: 5,
+                        phase: Phase::Down,
+                        ..
+                    }
+                )),
+                "{use_drop}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_resting_palm_is_lifted_before_grab_and_restored_on_release() {
+        let Some((mut pad, path)) = plug_pad() else {
+            return;
+        };
+        let mut compositor = touchpad(&path);
+        let mut rimkey = touchpad(&path);
+        let mut emit = |abs: &[(Abs, i32)], keys: &[(KeyCode, i32)]| {
+            let events: Vec<_> = abs
+                .iter()
+                .map(|&(axis, value)| InputEvent::new(EventType::ABSOLUTE.0, axis.0, value))
+                .chain(
+                    keys.iter()
+                        .map(|&(key, value)| InputEvent::new(EventType::KEY.0, key.0, value)),
+                )
+                .collect();
+            pad.emit(&events).unwrap();
+        };
+
+        emit(
+            &[
+                (Abs::ABS_MT_SLOT, 1),
+                (Abs::ABS_MT_TRACKING_ID, 1),
+                (Abs::ABS_MT_TOOL_TYPE, 2),
+                (Abs::ABS_MT_POSITION_X, 200),
+                (Abs::ABS_MT_POSITION_Y, 100),
+            ],
+            &[(KeyCode::BTN_TOUCH, 1), (KeyCode::BTN_TOOL_FINGER, 1)],
+        );
+        rimkey.read().unwrap();
+        compositor.read().unwrap();
+
+        // First attempt lifts the palm for the compositor; second takes the pad.
+        assert!(!rimkey.set_grab(true).unwrap());
+        compositor.read().unwrap();
+        assert_eq!(compositor.now(), touchpad(&path).now());
+        rimkey.read().unwrap();
+        assert!(rimkey.set_grab(true).unwrap());
+
+        // Driver re-reports the palm while grabbed, and a finger taps slot 0.
+        emit(
+            &[
+                (Abs::ABS_MT_SLOT, 1),
+                (Abs::ABS_MT_TRACKING_ID, 2),
+                (Abs::ABS_MT_TOOL_TYPE, 2),
+                (Abs::ABS_MT_SLOT, 0),
+                (Abs::ABS_MT_TRACKING_ID, 3),
+                (Abs::ABS_MT_TOOL_TYPE, 0),
+                (Abs::ABS_MT_POSITION_X, 600),
+                (Abs::ABS_MT_POSITION_Y, 300),
+            ],
+            &[],
+        );
+        emit(&[(Abs::ABS_MT_SLOT, 0), (Abs::ABS_MT_TRACKING_ID, -1)], &[]);
+        rimkey.read().unwrap();
+        assert!(rimkey.set_grab(false).unwrap());
+
+        compositor.read().unwrap();
+        assert_eq!(compositor.now(), touchpad(&path).now());
+    }
+
+    #[test]
+    fn back_to_restores_slot_and_axes_after_release() {
+        let Some((mut pad, path)) = plug_pad() else {
+            return;
+        };
+        let mut compositor = touchpad(&path);
+        let mut rimkey = touchpad(&path);
+        let mut emit = |changes: &[(Abs, i32)]| {
+            let events: Vec<_> = changes
+                .iter()
+                .map(|&(axis, value)| InputEvent::new(EventType::ABSOLUTE.0, axis.0, value))
+                .collect();
+            pad.emit(&events).unwrap();
+        };
+
+        emit(&[
+            (Abs::ABS_MT_SLOT, 1),
+            (Abs::ABS_MT_TRACKING_ID, 1),
+            (Abs::ABS_MT_POSITION_X, 750),
+            (Abs::ABS_MT_POSITION_Y, 250),
+            (Abs::ABS_MT_PRESSURE, 90),
+        ]);
+        emit(&[(Abs::ABS_MT_TRACKING_ID, -1)]);
+        rimkey.read().unwrap();
+        compositor.read().unwrap();
+
+        assert!(rimkey.set_grab(true).unwrap());
+        emit(&[
+            (Abs::ABS_MT_SLOT, 0),
+            (Abs::ABS_MT_TRACKING_ID, 2),
+            (Abs::ABS_MT_POSITION_X, 100),
+            (Abs::ABS_MT_POSITION_Y, 50),
+            (Abs::ABS_MT_PRESSURE, 20),
+        ]);
+        emit(&[(Abs::ABS_MT_TRACKING_ID, -1)]);
+        rimkey.read().unwrap();
+        assert!(rimkey.set_grab(false).unwrap());
+
+        compositor.read().unwrap();
+        assert_eq!(compositor.now(), touchpad(&path).now());
+
+        // Touch again without repeating slot or coordinates: compositor sees slot 1 at (750, 250).
+        emit(&[(Abs::ABS_MT_TRACKING_ID, 3)]);
+        let inputs = compositor.read().unwrap();
+        assert_eq!(
+            inputs,
+            [(
+                inputs[0].0,
+                Input::Touch {
+                    id: 3,
+                    phase: Phase::Down,
+                    at: [75.0, 25.0],
+                }
+            )]
+        );
+    }
+
     /// Two ids in a row without a lift between them would be one too many for the compositor.
     #[test]
     fn a_palm_that_takes_the_place_of_another_during_a_grab_is_a_lift_and_a_landing() {
