@@ -1610,6 +1610,19 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_others_may_change_is_shown_as_broken() {
+        use std::os::unix::fs::PermissionsExt;
+        let rig = Rig::with_file("others", Some("overlay_delay_ms = 7"));
+        let path = rig.settings.path.clone();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        let rig = Rig::with_file("others", None);
+        let problem = rig.settings.broken.as_deref().unwrap_or_default();
+        let fix = format!("chmod go-w {}", path.display());
+        assert!(problem.contains(&fix), "{problem}");
+    }
+
     #[test]
     fn a_broken_file_stays_until_the_user_replaces_it() {
         let text = "trigger_key = 7";

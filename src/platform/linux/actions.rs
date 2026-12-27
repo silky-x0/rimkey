@@ -1,9 +1,12 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,15 +27,26 @@ const LAUNCHERS: [&[&str]; 3] = [
 ];
 /// A command that fails later than this did start, so its exit status says little.
 const START_TIME: Duration = Duration::from_secs(5);
+/// What a tool may print before it counts as broken. Well above what a pipe holds, which a long
+/// list of programs from ps can pass.
+const MAX_OUTPUT: usize = 256 * 1024;
 /// How long the screen may take to lock.
 const LOCK_TIME: Duration = Duration::from_secs(3);
+/// How long grim may take to save a screenshot. It encodes a PNG, which for a large region on a
+/// slow laptop takes longer than a tool that only answers.
+const SAVE_TIME: Duration = Duration::from_secs(15);
 /// Lockers that do not tell logind that the screen is locked.
 const LOCKERS: [&str; 5] = ["hyprlock", "swaylock", "waylock", "gtklock", "i3lock"];
+/// Wayland desktops that set LockedHint whenever they lock. Their own locker is the only one,
+/// because neither Mutter nor KWin lets other programs lock the session.
+const HINTING_DESKTOPS: [&str; 2] = ["gnome-shell", "kwin_wayland"];
 
 /// What one thread keeps between its jobs.
 #[derive(Default)]
 pub struct Worker {
     brightness_carry: i64,
+    selecting_region: Arc<AtomicBool>,
+    launcher_open: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -62,13 +76,27 @@ impl Worker {
                 media(&["position", &step(seconds, "")])?;
                 Status::Seek { seconds }
             }
-            Job::Run { name, action } => return act(name, action, events),
+            Job::Run { name, action } => {
+                return act(
+                    name,
+                    action,
+                    events,
+                    &self.selecting_region,
+                    &self.launcher_open,
+                );
+            }
         };
         Ok(Some(status))
     }
 }
 
-fn act(name: String, action: Action, events: &Events) -> Done {
+fn act(
+    name: String,
+    action: Action,
+    events: &Events,
+    selecting: &Arc<AtomicBool>,
+    launcher_open: &Arc<AtomicBool>,
+) -> Done {
     check_session(&action, why_not_usable)?;
     match action {
         Action::PlayPause => media(&["play-pause"])?,
@@ -98,24 +126,32 @@ fn act(name: String, action: Action, events: &Events) -> Done {
             });
             return Ok(None);
         }
-        Action::Launcher => open_launcher()?,
+        Action::Launcher => {
+            // A launcher that is open already refuses a second copy at once.
+            if launcher_open.swap(true, Ordering::SeqCst) {
+                return Ok(None);
+            }
+            open_launcher(&name, events, launcher_open)?
+        }
         Action::Command { command } => {
             let mut shell = Command::new("sh");
             shell.args(["-c", &command]);
-            let events = events.clone();
-            let name = name.clone();
-            launch(shell, move |status, ran_for| {
-                if !status.success() && ran_for < START_TIME {
-                    report(&events, Err(command_problem(&name, status)));
-                }
-            })
+            launch(
+                shell,
+                report_early_failure(name.clone(), events.clone(), None),
+            )
             .map_err(|error| cannot_start("sh", &error))?;
         }
         Action::Screenshot => {
+            // The selector that is open already takes this tap.
+            if selecting.swap(true, Ordering::SeqCst) {
+                return Ok(None);
+            }
             let events = events.clone();
+            let selecting = selecting.clone();
             thread::spawn(move || {
                 let _close = CloseOnPanic(events.clone());
-                let taken = screenshot().map(|taken| taken.then_some(Status::Ran(name)));
+                let taken = screenshot(&selecting).map(|taken| taken.then_some(Status::Ran(name)));
                 report(&events, taken);
             });
             return Ok(None);
@@ -142,8 +178,22 @@ fn why_not_usable() -> Result<Option<&'static str>, String> {
     }
     // Any hint is enough here.
     let locked = !session.contains(&"LockedHint=no".to_owned())
-        || hyprland_locked()? == Some(true)
-        || is_running(&LOCKERS)?;
+        || match hyprland_locked()? {
+            Some(locked) => locked || is_running(&LOCKERS)?,
+            None => {
+                let running = running_programs()?;
+                let runs = |programs: &[&str]| {
+                    running.iter().any(|name| programs.contains(&name.as_str()))
+                };
+                let tells = session.contains(&"Type=wayland".to_owned()) && runs(&HINTING_DESKTOPS);
+                if !tells && !runs(&LOCKERS) {
+                    return Ok(Some(
+                        "This desktop does not tell whether the screen is locked",
+                    ));
+                }
+                runs(&LOCKERS)
+            }
+        };
     Ok(locked.then_some("The screen is locked"))
 }
 
@@ -152,7 +202,16 @@ fn lock_state_unknown(_: &str) -> String {
 }
 
 fn session() -> Result<Vec<String>, String> {
-    let properties = ["show-session", "auto", "-p", "Active", "-p", "LockedHint"];
+    let properties = [
+        "show-session",
+        "auto",
+        "-p",
+        "Active",
+        "-p",
+        "LockedHint",
+        "-p",
+        "Type",
+    ];
     let session = run("loginctl", &properties, lock_state_unknown)?;
     Ok(session.lines().map(Into::into).collect())
 }
@@ -170,7 +229,8 @@ fn hyprland_locked() -> Result<Option<bool>, String> {
     }
 }
 
-/// The running Hyprland, even if Rimkey was not started by it.
+/// The running Hyprland, even if Rimkey was not started by it. The one that started it, if any,
+/// because another one may be on another seat.
 fn hyprland() -> Result<Option<String>, String> {
     let listed = match run("hyprctl", &["instances"], |_| "Cannot ask Hyprland".into()) {
         Err(problem) if problem == not_installed("hyprctl") => return Ok(None),
@@ -180,21 +240,34 @@ fn hyprland() -> Result<Option<String>, String> {
         .lines()
         .filter_map(|line| line.strip_prefix("instance ")?.strip_suffix(':'));
     let own = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap_or_default();
-    Ok(instances
-        .clone()
+    let Some(first) = instances.next() else {
+        return Ok(None);
+    };
+    if own.is_empty() {
+        return Ok(Some(first.into()));
+    }
+    [first]
+        .into_iter()
+        .chain(instances)
         .find(|instance| *instance == own)
-        .or_else(|| instances.next())
-        .map(Into::into))
+        .map(|instance| Some(instance.into()))
+        .ok_or_else(|| "The Hyprland that started Rimkey has ended, restart Rimkey".into())
 }
 
 /// Whether this user runs one of `programs`.
 fn is_running(programs: &[&str]) -> Result<bool, String> {
+    Ok(running_programs()?
+        .iter()
+        .any(|name| programs.contains(&name.as_str())))
+}
+
+fn running_programs() -> Result<Vec<String>, String> {
     // SAFETY: the call has no requirements.
     let user = unsafe { libc::getuid() }.to_string();
     let running = run("ps", &["-U", &user, "-o", "comm="], |_| {
         "Cannot list the running programs".into()
     })?;
-    Ok(running.lines().any(|name| programs.contains(&name.trim())))
+    Ok(running.lines().map(|name| name.trim().into()).collect())
 }
 
 /// The dispatchers are called in one way with a Lua config and in another with the classic one.
@@ -315,23 +388,28 @@ fn lock_screen() -> Result<(), String> {
     let trust_hint = hyprland == Ok(None) && hinted() == Ok(false);
     let is_locked = || match hyprland_locked()? {
         Some(locked) => Ok(locked),
-        None => Ok(is_running(&LOCKERS)? || trust_hint && hinted()?),
+        None => Ok(trust_hint && hinted()?),
     };
+    let lingers = || hyprland == Ok(None) && is_running(&["hyprlock"]) == Ok(true);
 
     let problem = |_: &str| "Cannot lock the screen".to_owned();
     if is_running(&["hypridle", "swayidle"]) == Ok(true)
         && run("loginctl", &["lock-session"], problem).is_ok()
-        && wait_for_lock(is_locked).is_ok()
+        && wait_for_lock(is_locked, lingers).is_ok()
     {
         return Ok(());
     }
     launch(Command::new("hyprlock"), |_, _| {})
         .map_err(|error| cannot_start("hyprlock", &error))?;
-    wait_for_lock(is_locked)
+    wait_for_lock(is_locked, lingers)
 }
 
-/// It must be seen locked twice, because a locker that gives up also runs for a moment.
-fn wait_for_lock(is_locked: impl Fn() -> Result<bool, String>) -> Result<(), String> {
+/// It must be seen locked twice, because a locker that gives up also runs for a moment. Without
+/// Hyprland, a locker that still runs at the end of the time counts too, as it cannot say so itself.
+fn wait_for_lock(
+    is_locked: impl Fn() -> Result<bool, String>,
+    lingers: impl Fn() -> bool,
+) -> Result<(), String> {
     let deadline = Instant::now() + LOCK_TIME;
     let mut was_locked = false;
     loop {
@@ -341,30 +419,62 @@ fn wait_for_lock(is_locked: impl Fn() -> Result<bool, String>) -> Result<(), Str
         }
         was_locked = locked == Ok(true);
         if Instant::now() >= deadline {
+            if lingers() {
+                return Ok(());
+            }
             return Err(locked.err().unwrap_or("The screen did not lock".into()));
         }
         thread::sleep(LOCK_TIME / 6);
     }
 }
 
-fn open_launcher() -> Result<(), String> {
+fn report_early_failure(
+    name: String,
+    events: Events,
+    ignore_code: Option<i32>,
+) -> impl FnOnce(ExitStatus, Duration) + Send + 'static {
+    move |status, ran_for| {
+        let ignored = ignore_code.is_some() && status.code() == ignore_code;
+        if !status.success() && !ignored && ran_for < START_TIME {
+            report(&events, Err(command_problem(&name, status)));
+        }
+    }
+}
+
+fn open_launcher(name: &str, events: &Events, open: &Arc<AtomicBool>) -> Result<(), String> {
+    let closed = || open.store(false, Ordering::SeqCst);
     for launcher in LAUNCHERS {
         let mut command = Command::new(launcher[0]);
         command.args(&launcher[1..]);
-        match launch(command, |_, _| {}) {
+        // wofi exits with 1 on Esc as well as on errors; rofi -show drun and fuzzel (since 1.7.0)
+        // exit with 0.
+        let ignore = (launcher[0] == "wofi").then_some(1);
+        let ended = report_early_failure(name.to_owned(), events.clone(), ignore);
+        let flag = open.clone();
+        let ended = move |status: ExitStatus, ran_for: Duration| {
+            flag.store(false, Ordering::SeqCst);
+            ended(status, ran_for)
+        };
+        match launch(command, ended) {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(cannot_start(launcher[0], &error)),
+            Err(error) => {
+                closed();
+                return Err(cannot_start(launcher[0], &error));
+            }
         }
     }
+    closed();
     Err("rofi, fuzzel or wofi is not installed".into())
 }
 
 /// `false` if the user cancelled the selection.
-fn screenshot() -> Result<bool, String> {
+fn screenshot(selecting: &AtomicBool) -> Result<bool, String> {
     let failed = |_: &str| "Cannot take the screenshot".to_owned();
     // The user takes as long as they like.
-    let region = match finish(Command::new("slurp"), None, |printed| printed.into()) {
+    let selected = finish(Command::new("slurp"), None, |printed| printed.into());
+    selecting.store(false, Ordering::SeqCst);
+    let region = match selected {
         Ok(region) => region,
         Err(problem) if problem.contains("cancelled") => return Ok(false),
         Err(problem) if problem == not_installed("slurp") => return Err(problem),
@@ -376,7 +486,9 @@ fn screenshot() -> Result<bool, String> {
     let time = run("date", &["+%Y-%m-%d_%H-%M-%S"], failed)?;
     let (path, image) =
         reserve(&folder, &time).map_err(|_| format!("Cannot save to {}", folder.display()))?;
-    if let Err(problem) = run("grim", &["-g", &region, &path.to_string_lossy()], failed) {
+    let mut grim = Command::new("grim");
+    grim.args(["-g", &region]).arg(&path).stdin(Stdio::null());
+    if let Err(problem) = finish(grim, Some(SAVE_TIME), failed) {
         let _ = std::fs::remove_file(&path);
         return Err(problem);
     }
@@ -398,6 +510,7 @@ fn reserve(folder: &Path, name: &str) -> io::Result<(PathBuf, File)> {
             .read(true)
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&path)
         {
             Ok(file) => return Ok((path, file)),
@@ -432,17 +545,31 @@ fn finish(
         .process_group(0)
         .spawn()
         .map_err(|error| cannot_start(&program, &error))?;
-    let ended = wait_until(&child, deadline);
+    let mut pipes = [
+        child.stdout.take().map(OwnedFd::from),
+        child.stderr.take().map(OwnedFd::from),
+    ]
+    .map(|pipe| pipe.map(File::from));
+    let mut output = [Vec::new(), Vec::new()];
+    let ended = wait_until(&child, deadline, &mut pipes, &mut output);
     if !matches!(ended, Ok(true)) {
         // SAFETY: no memory is involved, and the child was not waited for, so its id is still its own.
         unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
     }
     let status = child.wait();
-    let printed = child.stdout.take().map(read_ready).unwrap_or_default();
+    for (pipe, text) in pipes.iter_mut().zip(&mut output) {
+        if let Some(pipe) = pipe {
+            read_ready(pipe, text);
+        }
+    }
+    if output.iter().map(Vec::len).sum::<usize>() > MAX_OUTPUT {
+        eprintln!("{program} failed: it printed more than {MAX_OUTPUT} bytes");
+        return Err(format!("{program} printed too much"));
+    }
+    let [printed, problems] = output.map(|text| String::from_utf8_lossy(&text).into_owned());
     if matches!(ended, Ok(true)) && status.is_ok_and(|status| status.success()) {
         return Ok(printed.trim().to_owned());
     }
-    let problems = child.stderr.take().map(read_ready).unwrap_or_default();
     eprintln!("{program} failed: {}", (problems.clone() + &printed).trim());
     Err(match ended {
         Ok(false) => format!("{program} {NO_ANSWER}"),
@@ -450,8 +577,15 @@ fn finish(
     })
 }
 
-/// `false` if `child` still runs at the deadline.
-fn wait_until(child: &Child, deadline: Option<Instant>) -> io::Result<bool> {
+/// `false` if `child` still runs at the deadline, or has printed more than `MAX_OUTPUT`. Meanwhile
+/// it reads `pipes` into `output`, so that a child that prints more than a pipe holds can go on. A
+/// pipe that has ended becomes `None`.
+fn wait_until(
+    child: &Child,
+    deadline: Option<Instant>,
+    pipes: &mut [Option<File>; 2],
+    output: &mut [Vec<u8>; 2],
+) -> io::Result<bool> {
     // SAFETY: no pointers are passed, and the new descriptor has no other owner.
     let ended = unsafe {
         let fd = libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0);
@@ -460,21 +594,53 @@ fn wait_until(child: &Child, deadline: Option<Instant>) -> io::Result<bool> {
         }
         OwnedFd::from_raw_fd(fd as libc::c_int)
     };
-    Ok(!poll(&[ended.as_raw_fd()], deadline)?.is_empty())
+    loop {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Ok(false);
+        }
+        let open = pipes.iter().flatten().map(AsRawFd::as_raw_fd);
+        let fds: Vec<_> = [ended.as_raw_fd()].into_iter().chain(open).collect();
+        let ready = poll(&fds, deadline)?;
+        if ready.contains(&ended.as_raw_fd()) {
+            return Ok(true);
+        }
+        if ready.is_empty() {
+            return Ok(false);
+        }
+        for (pipe, text) in pipes.iter_mut().zip(output.iter_mut()) {
+            if let Some(file) = pipe
+                && ready.contains(&file.as_raw_fd())
+                && !read_some(file, text)
+            {
+                *pipe = None;
+            }
+        }
+        if output.iter().map(Vec::len).sum::<usize>() > MAX_OUTPUT {
+            return Ok(false);
+        }
+    }
 }
 
 /// What an ended program left in its pipe. A child it left behind, like that of wl-copy, may keep
 /// the pipe open.
-fn read_ready(mut pipe: impl Read + AsRawFd) -> String {
-    let mut text = Vec::new();
+fn read_ready(pipe: &mut File, text: &mut Vec<u8>) {
+    while text.len() <= MAX_OUTPUT
+        && poll(&[pipe.as_raw_fd()], Some(Instant::now())).is_ok_and(|ready| !ready.is_empty())
+        && read_some(pipe, text)
+    {}
+}
+
+/// `false` once the pipe has ended.
+fn read_some(pipe: &mut File, text: &mut Vec<u8>) -> bool {
     let mut buffer = [0; 4096];
-    while poll(&[pipe.as_raw_fd()], Some(Instant::now())).is_ok_and(|ready| !ready.is_empty()) {
-        match pipe.read(&mut buffer) {
-            Ok(read @ 1..) => text.extend(&buffer[..read]),
-            _ => break,
+    match pipe.read(&mut buffer) {
+        Ok(0) => false,
+        Ok(read) => {
+            text.extend(&buffer[..read]);
+            true
         }
+        Err(error) => error.kind() == io::ErrorKind::Interrupted,
     }
-    String::from_utf8_lossy(&text).into_owned()
 }
 
 /// Starts a program that outlives Rimkey. `ended` gets its exit status and how long it ran.
@@ -823,8 +989,8 @@ mod tests {
     #[test]
     fn an_empty_workspace_needs_hyprland_with_either_config() {
         let programs = [
-            UNLOCKED[0],
-            UNLOCKED[2],
+            ("loginctl", "echo Active=yes; echo LockedHint=no; echo Type=wayland"),
+            ("ps", "echo gnome-shell"),
             (
                 "hyprctl",
                 "[ $1 = instances ] && { echo \"$instances\"; exit; }
@@ -903,8 +1069,11 @@ mod tests {
         let write = |name: &str, text: &str| {
             std::fs::write(folder.join(name), format!("{text}\n")).unwrap();
         };
-        // Not the one in the environment, which may be missing or out of date.
-        write("instances", "instance other:\n\tpid: 1");
+        // The one in the environment, not the first one.
+        write(
+            "instances",
+            "instance other:\n\tpid: 1\ninstance test:\n\tpid: 2",
+        );
         for (session, hyprland, programs, problem) in [
             ("Active=yes,LockedHint=yes", "false", "", locked),
             (unlocked, "true", "", locked),
@@ -942,14 +1111,14 @@ mod tests {
         }
         let calls = std::fs::read_to_string(folder.join("calls")).unwrap();
         assert!(
-            calls.lines().all(|call| call == "-i other locked"),
+            calls.lines().all(|call| call == "-i test locked"),
             "{calls}"
         );
 
         write("calls", "");
-        write("session", unlocked);
+        write("session", "Active=yes,LockedHint=no,Type=wayland");
         write("instances", "");
-        write("programs", "swaylockish");
+        write("programs", "gnome-shell\nswaylockish");
         let mut rig = Rig::new();
         rig.run("Tap", command("true"));
         assert_eq!(rig.status(), Status::Ran("Tap".into()));
@@ -959,6 +1128,72 @@ mod tests {
             assert_eq!(rig.status(), failed("loginctl is not installed"));
         }
         assert_eq!(rig.rest(), []);
+    }
+
+    #[test]
+    fn a_desktop_that_does_not_tell_the_lock_state_allows_only_sound_and_media() {
+        let programs = [
+            (
+                "loginctl",
+                "read answer < session; echo \"$answer\" | /usr/bin/tr , '\\n'",
+            ),
+            (
+                "hyprctl",
+                "[ $1 = instances ] && { /bin/cat instances; exit; }; echo false",
+            ),
+            ("ps", "/bin/cat programs"),
+            ("sh", ""),
+            ("wpctl", "echo Volume: 0.40"),
+            ("playerctl", ""),
+        ];
+        let test = "a_desktop_that_does_not_tell_the_lock_state_allows_only_sound_and_media";
+        let Some(folder) = with_programs(test, &programs) else {
+            return;
+        };
+        let write = |name: &str, text: &str| {
+            std::fs::write(folder.join(name), format!("{text}\n")).unwrap();
+        };
+        let wayland = "Active=yes,LockedHint=no,Type=wayland";
+        let unknown = failed("This desktop does not tell whether the screen is locked");
+        let ended = failed("The Hyprland that started Rimkey has ended, restart Rimkey");
+        let ran = Status::Ran("Tap".into());
+        for (session, instances, programs, status) in [
+            (wayland, "", "gnome-shell", &ran),
+            (wayland, "", "kwin_wayland", &ran),
+            (wayland, "", "sway\nswayidle", &unknown),
+            (wayland, "", "niri", &unknown),
+            (wayland, "", "gnome-shellish", &unknown),
+            (
+                "Active=yes,LockedHint=no,Type=x11",
+                "",
+                "gnome-shell",
+                &unknown,
+            ),
+            ("Active=yes,LockedHint=no", "", "kwin_wayland", &unknown),
+            (
+                wayland,
+                "",
+                "sway\nswaylock",
+                &failed("The screen is locked"),
+            ),
+            (wayland, "instance other:", "gnome-shell", &ended),
+        ] {
+            write("session", session);
+            write("instances", instances);
+            write("programs", programs);
+            let mut rig = Rig::new();
+            rig.run("Tap", command("true"));
+            assert_eq!(
+                rig.status(),
+                *status,
+                "{session} {programs:?} {instances:?}"
+            );
+            rig.run("Tap", Action::PlayPause);
+            assert_eq!(rig.status(), ran);
+            rig.run("Tap", Action::Mute);
+            assert!(matches!(rig.status(), Status::Level { .. }));
+            assert_eq!(rig.rest(), []);
+        }
     }
 
     #[test]
@@ -975,11 +1210,15 @@ mod tests {
                  [ -e too_old ] && { echo unknown request; exit; }
                  [ -e locked ] && echo true || echo false",
             ),
-            ("ps", "[ -e idle_daemon ] && echo hypridle; [ -e runs ] && echo hyprlock; exit 0"),
+            (
+                "ps",
+                "[ -e idle_daemon ] && echo hypridle; [ -e runs ] && echo hyprlock; [ -e swaylocked ] && echo swaylock; exit 0",
+            ),
             (
                 "hyprlock",
                 "echo hyprlock >> calls; : > runs
-                 [ -e gives_up ] && { /bin/sleep 0.2; /bin/rm runs; exit 1; }; : > locked",
+                 [ -e gives_up ] && { /bin/sleep 0.2; /bin/rm runs; exit 1; }
+                 [ -e quits_later ] && { /bin/sleep 1; /bin/rm runs; exit 1; }; : > locked",
             ),
             ("sh", ""),
         ];
@@ -988,18 +1227,21 @@ mod tests {
             return;
         };
         let unknown = "Cannot tell whether the screen is locked";
+        let gave_up = "The screen did not lock";
         for (files, problem, called) in [
             ("hyprland too_old", unknown, "hyprlock\n"),
             ("hyprland idle_daemon has_command", "", "asked\n"),
             ("hyprland idle_daemon", "", "asked\nhyprlock\n"),
             ("hyprland idle_daemon refuses", "", "asked\nhyprlock\n"),
             ("hyprland hint", "", "hyprlock\n"),
-            ("hyprland gives_up", "The screen did not lock", "hyprlock\n"),
+            ("hyprland gives_up", gave_up, "hyprlock\n"),
             ("hyprland locked", "", ""),
             ("", "", "hyprlock\n"),
             ("idle_daemon hints", "", "asked\n"),
-            ("gives_up hint", "The screen did not lock", "hyprlock\n"),
+            ("gives_up hint", gave_up, "hyprlock\n"),
+            ("quits_later", gave_up, "hyprlock\n"),
             ("runs", "", ""),
+            ("swaylocked", "", ""),
         ] {
             for file in files.split_whitespace().chain(["calls"]) {
                 std::fs::write(folder.join(file), "").unwrap();
@@ -1094,10 +1336,13 @@ mod tests {
         };
         let pictures = format!("XDG_PICTURES_DIR=\"{}\"\n", folder.join("pics").display());
         std::fs::write(folder.join("user-dirs.dirs"), pictures).unwrap();
-        let rig = Rig::new();
-        (0..3).for_each(|_| rig.run("Shot", Action::Screenshot));
+        let mut rig = Rig::new();
         let start = Instant::now();
-        assert_eq!(rig.rest(), vec![Status::Ran("Shot".into()); 3]);
+        for _ in 0..3 {
+            rig.run("Shot", Action::Screenshot);
+            assert_eq!(rig.status(), Status::Ran("Shot".into()));
+        }
+        assert_eq!(rig.rest(), []);
         assert!(
             start.elapsed() < Duration::from_secs(30),
             "waited for wl-copy"
@@ -1119,6 +1364,101 @@ mod tests {
             // SAFETY: no memory is involved.
             unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
         }
+    }
+
+    #[test]
+    fn a_screenshot_that_takes_long_to_save_is_kept() {
+        let programs = [
+            ("slurp", "echo 0,0 10x10"),
+            ("date", "echo now"),
+            ("grim", "/bin/sleep 3; echo shot > \"$3\""),
+            ("wl-copy", "/bin/cat > copied"),
+        ];
+        let programs = [&programs[..], &UNLOCKED].concat();
+        let test = "a_screenshot_that_takes_long_to_save_is_kept";
+        let Some(folder) = with_programs(test, &programs) else {
+            return;
+        };
+        let pictures = format!("XDG_PICTURES_DIR=\"{}\"\n", folder.join("pics").display());
+        std::fs::write(folder.join("user-dirs.dirs"), pictures).unwrap();
+        let rig = Rig::new();
+        rig.run("Shot", Action::Screenshot);
+        assert_eq!(rig.rest(), [Status::Ran("Shot".into())]);
+        let shot = folder.join("pics/Screenshots/now.png");
+        assert_eq!(std::fs::read_to_string(shot).unwrap(), "shot\n");
+    }
+
+    #[test]
+    fn a_screenshot_file_is_readable_by_its_owner_only() {
+        let folder = std::env::temp_dir().join(format!("rimkey-reserve-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (path, _) = reserve(&folder, "now").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        std::fs::remove_dir_all(folder).unwrap();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_second_launcher_tap_while_one_is_open_is_ignored() {
+        let programs = [(
+            "rofi",
+            "[ -e open ] && { echo already open >&2; exit 1; }; : > open
+             while [ ! -e release ]; do /bin/sleep 0.05; done",
+        )];
+        let programs = [&programs[..], &UNLOCKED].concat();
+        let test = "a_second_launcher_tap_while_one_is_open_is_ignored";
+        let Some(folder) = with_programs(test, &programs) else {
+            return;
+        };
+        let mut rig = Rig::new();
+        rig.run("Open", Action::Launcher);
+        assert_eq!(rig.status(), Status::Ran("Open".into()));
+        for _ in 0..200 {
+            if folder.join("open").exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        rig.run("Again", Action::Launcher);
+        thread::sleep(Duration::from_millis(300));
+        std::fs::write(folder.join("release"), "").unwrap();
+        assert_eq!(rig.rest(), []);
+    }
+
+    #[test]
+    fn a_tool_that_prints_without_end_is_stopped() {
+        let slurp = "echo $$ > pid; line=$(printf '%01024d' 0)
+            i=0; while [ $i -lt 2048 ]; do echo $line; i=$((i+1)); done
+            exec /bin/sleep 30";
+        let programs = [("slurp", slurp)];
+        let programs = [&programs[..], &UNLOCKED].concat();
+        let test = "a_tool_that_prints_without_end_is_stopped";
+        let Some(folder) = with_programs(test, &programs) else {
+            return;
+        };
+        let start = Instant::now();
+        let rig = Rig::new();
+        rig.run("Shot", Action::Screenshot);
+        assert_eq!(rig.rest(), [failed("Cannot take the screenshot")]);
+        assert!(start.elapsed() < Duration::from_secs(10));
+        let pid = std::fs::read_to_string(folder.join("pid")).unwrap();
+        let state = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()));
+        assert!(
+            state.is_err() || state.unwrap().contains(") Z "),
+            "slurp runs"
+        );
+    }
+
+    #[test]
+    fn a_tool_that_never_stops_printing_is_stopped_at_its_limit() {
+        let start = Instant::now();
+        let result = finish(Command::new("yes"), Some(ANSWER_TIME), |_| String::new());
+        assert!(result.is_err());
+        assert!(
+            start.elapsed() < ANSWER_TIME + Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
@@ -1218,5 +1558,98 @@ mod tests {
         );
         std::fs::remove_file(folder.join("slurp")).unwrap();
         expect(&mut rig, &tap(Action::Screenshot), "slurp is not installed");
+    }
+
+    #[test]
+    fn a_launcher_that_fails_at_once_is_reported() {
+        let programs = [("rofi", "echo 'config error' >&2; exit 1")];
+        let programs = [&programs[..], &UNLOCKED].concat();
+        let test = "a_launcher_that_fails_at_once_is_reported";
+        let Some(_) = with_programs(test, &programs) else {
+            return;
+        };
+        let rig = Rig::new();
+        rig.run("Apps", Action::Launcher);
+        let statuses = rig.rest();
+        assert!(
+            statuses.iter().any(|s| matches!(s, Status::Failed(_))),
+            "{statuses:?}"
+        );
+    }
+
+    #[test]
+    fn launcher_escape_exits_without_error() {
+        let programs = [("fuzzel", "exit 0"), ("wofi", "exit 1")];
+        let programs = [&programs[..], &UNLOCKED].concat();
+        let test = "launcher_escape_exits_without_error";
+        let Some(folder) = with_programs(test, &programs) else {
+            return;
+        };
+        let rig = Rig::new();
+        rig.run("Apps", Action::Launcher);
+        assert_eq!(rig.rest(), [Status::Ran("Apps".into())]);
+        std::fs::remove_file(folder.join("fuzzel")).unwrap();
+        let rig = Rig::new();
+        rig.run("Apps", Action::Launcher);
+        assert_eq!(rig.rest(), [Status::Ran("Apps".into())]);
+    }
+
+    #[test]
+    fn a_second_screenshot_tap_opens_no_second_selector() {
+        let programs = [("slurp", "echo open >> opened; /bin/sleep 1; exit 1")];
+        let programs = [&programs[..], &UNLOCKED].concat();
+        let test = "a_second_screenshot_tap_opens_no_second_selector";
+        let Some(folder) = with_programs(test, &programs) else {
+            return;
+        };
+        let rig = Rig::new();
+        rig.run("Shot", Action::Screenshot);
+        rig.run("Shot", Action::Screenshot);
+        rig.rest();
+        let opened = std::fs::read_to_string(folder.join("opened")).unwrap();
+        assert_eq!(opened, "open\n");
+    }
+
+    #[test]
+    fn merged_volume_steps_respect_the_limit_in_order() {
+        // Volume in percent; `-l 1.0` caps at 100 as the real tool does.
+        let wpctl = "read now < now
+            if [ $1 = set-volume ]; then
+              /bin/sleep 0.5
+              for last; do :; done
+              n=${last%\\%*}
+              case $last in *+) now=$((now + n));; *) now=$((now - n));; esac
+              [ $2 = -l ] && [ $now -gt 100 ] && now=100
+              echo $now > now
+            fi
+            echo Volume: $((now / 100)).$((now / 10 % 10))$((now % 10))";
+        let programs = [("wpctl", wpctl)];
+        let test = "merged_volume_steps_respect_the_limit_in_order";
+        let Some(folder) = with_programs(test, &programs) else {
+            return;
+        };
+        std::fs::write(folder.join("now"), "99\n").unwrap();
+        let rig = Rig::new();
+        rig.send(volume(1));
+        thread::sleep(Duration::from_millis(200));
+        rig.send(volume(20));
+        rig.send(volume(-10));
+        rig.rest();
+        // 99 +1 = 100, +20 stays 100, -10 = 90.
+        assert_eq!(std::fs::read_to_string(folder.join("now")).unwrap(), "90\n");
+    }
+
+    #[test]
+    fn a_tool_that_prints_more_than_a_pipe_holds_still_answers() {
+        // About 9000 processes of this user.
+        let ps = "i=0; while [ $i -lt 9000 ]; do echo kworker; i=$((i+1)); done";
+        let programs = [UNLOCKED[0], UNLOCKED[1], ("ps", ps), ("sh", "")];
+        let test = "a_tool_that_prints_more_than_a_pipe_holds_still_answers";
+        let Some(_) = with_programs(test, &programs) else {
+            return;
+        };
+        let mut rig = Rig::new();
+        rig.run("Mine", command("true"));
+        assert_eq!(rig.status(), Status::Ran("Mine".into()));
     }
 }

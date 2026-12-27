@@ -8,7 +8,7 @@ edition = "2024"
 iced = { version = "0.14", default-features = false, features = ["advanced", "canvas", "tiny-skia", "wayland", "thread-pool"] }
 dirs = "7.0.0"
 serde = { version = "1.0.230", features = ["derive"] }
-toml = "1.2.3"
+toml = { version = "1.2.3", features = ["preserve_order"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev = "0.13"

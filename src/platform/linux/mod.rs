@@ -31,6 +31,12 @@ use keys::Keys;
 use touchpad::Touchpad;
 
 const INPUT_FOLDER: &str = "/dev/input";
+const CONFIG_WATCH_EVENTS: u32 = libc::IN_CREATE
+    | libc::IN_CLOSE_WRITE
+    | libc::IN_MOVED_TO
+    | libc::IN_MOVED_FROM
+    | libc::IN_DELETE
+    | libc::IN_ATTRIB;
 /// Readable once a signal asks Rimkey to end.
 static STOP: OnceLock<(PipeReader, PipeWriter)> = OnceLock::new();
 /// Codes below this are keys, not buttons.
@@ -118,13 +124,7 @@ impl Devices {
             keys: Keys::default(),
             mask: mask.then(mask_device).transpose()?,
             input_folders: watch(libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_ATTRIB)?,
-            config: watch(
-                libc::IN_CREATE
-                    | libc::IN_CLOSE_WRITE
-                    | libc::IN_MOVED_TO
-                    | libc::IN_MOVED_FROM
-                    | libc::IN_DELETE,
-            )?,
+            config: watch(CONFIG_WATCH_EVENTS)?,
             config_path,
             stop_rx,
             stop_tx: Some(stop_tx),
@@ -669,7 +669,8 @@ fn key_code(trigger_key: TriggerKey) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
 
     use evdev::{AbsInfo, AbsoluteAxisCode as Abs, PropType, UinputAbsSetup};
     use iced::futures::{StreamExt, executor::block_on};
@@ -1429,5 +1430,23 @@ mod tests {
                 .collect();
             assert_eq!(phases, [Phase::Down, Phase::Up], "{signal}");
         }
+    }
+
+    #[test]
+    fn a_permission_fix_is_noticed() {
+        let dir = std::env::temp_dir().join(format!("rimkey-test-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        std::fs::write(&file, "").unwrap();
+        let watch = Watch::new(CONFIG_WATCH_EVENTS).unwrap();
+        watch.add(&dir);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let read = (&watch.inotify).read(&mut [0u8; 4096]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            read.is_ok_and(|n| n > 0),
+            "no event, the daemon never reads again"
+        );
     }
 }
