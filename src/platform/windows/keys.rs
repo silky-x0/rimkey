@@ -1,5 +1,3 @@
-use std::sync::atomic::{AtomicU8, Ordering};
-
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::RAWKEYBOARD;
 use windows::Win32::UI::WindowsAndMessaging::{RI_KEY_BREAK, RI_KEY_E0};
@@ -10,6 +8,7 @@ use crate::engine::Input;
 /// Keyboards send this around some keys. It is not a key.
 const FAKE_KEY: u16 = 0xff;
 const ALT_SCAN_CODE: u16 = 0x38;
+const RIGHT_SHIFT_SCAN_CODE: u16 = 0x36;
 pub const MODIFIERS: [VIRTUAL_KEY; 8] = [
     VK_LMENU,
     VK_RMENU,
@@ -20,14 +19,14 @@ pub const MODIFIERS: [VIRTUAL_KEY; 8] = [
     VK_LWIN,
     VK_RWIN,
 ];
-/// What `Keys::publish` last told, as bits in the order of `MODIFIERS`.
-static HELD: AtomicU8 = AtomicU8::new(0);
 
 /// Which keys are held on which keyboard.
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct Keys {
     trigger: u16,
     held: Vec<(isize, u16)>,
+    /// Modifiers released while `Keys` watched, so `let_go` tells a release from an unseen hold.
+    released: Vec<u16>,
 }
 
 impl Keys {
@@ -48,23 +47,37 @@ impl Keys {
         down: bool,
         is_down: impl Fn(u16) -> bool,
     ) -> Option<Input> {
-        if self.held.contains(&(keyboard, key)) == down {
+        if !down {
+            let trigger_held = self.trigger_held();
+            self.held.retain(|&held| held != (keyboard, key));
+            self.record_released(key);
+            return (trigger_held && !self.trigger_held()).then_some(Input::TriggerUp);
+        }
+        if self.held.contains(&(keyboard, key)) {
             return None;
         }
         let trigger_held = self.trigger_held();
-        if down {
-            if key == self.trigger {
-                self.held.retain(|&(_, held)| held == key || is_down(held));
-            }
-            let other_key_held = self.held.iter().any(|&(_, held)| held != self.trigger);
-            self.held.push((keyboard, key));
-            if key != self.trigger {
-                return Some(Input::OtherKeyDown);
-            }
-            return (!trigger_held).then_some(Input::TriggerDown { other_key_held });
+        if key == self.trigger {
+            self.held.retain(|&(_, held)| held == key || is_down(held));
+            self.released.retain(|&modifier| is_down(modifier));
         }
-        self.held.retain(|&held| held != (keyboard, key));
-        (trigger_held && !self.trigger_held()).then_some(Input::TriggerUp)
+        for with in up_with(VIRTUAL_KEY(key)) {
+            self.released.retain(|&modifier| modifier != with.0);
+        }
+        let other_key_held = self.held.iter().any(|&(_, held)| held != self.trigger);
+        self.held.push((keyboard, key));
+        if key != self.trigger {
+            return Some(Input::OtherKeyDown);
+        }
+        // Raw Input does not show a modifier pressed while a window with more rights was in
+        // front.
+        let unseen = MODIFIERS
+            .into_iter()
+            .filter(|&modifier| !up_with(VIRTUAL_KEY(key)).any(|with| with == modifier))
+            .any(|modifier| is_down(modifier.0));
+        (!trigger_held).then_some(Input::TriggerDown {
+            other_key_held: other_key_held || unseen,
+        })
     }
 
     /// The Menu key's release is kept from Windows on purpose.
@@ -72,16 +85,32 @@ impl Keys {
         self.trigger == VK_APPS.0 && self.trigger_held()
     }
 
-    /// Whether Windows takes a modifier for held that no keyboard holds.
-    pub fn is_stuck(&self, key: u16, is_down: impl Fn(u16) -> bool) -> bool {
-        MODIFIERS.contains(&VIRTUAL_KEY(key)) && !self.is_held(key) && is_down(key)
+    /// Whether a modifier is held by any keyboard, directly or as the Ctrl of AltGr.
+    pub fn holds(&self, modifier: u16) -> bool {
+        MODIFIERS.contains(&VIRTUAL_KEY(modifier)) && self.is_held_by_any(modifier)
     }
 
-    /// Tells `held_modifiers`.
-    pub fn publish(&self) {
-        let bits = (0..).zip(MODIFIERS).filter(|(_, key)| self.is_held(key.0));
-        let bits = bits.fold(0, |bits, (index, _)| bits | 1 << index);
-        HELD.store(bits, Ordering::SeqCst);
+    /// Whether a modifier that an Action put down again was released since and has no holder left.
+    pub fn let_go(&self, modifier: u16) -> bool {
+        !self.is_held_by_any(modifier) && self.released.contains(&modifier)
+    }
+
+    pub fn record_released(&mut self, key: u16) {
+        for with in up_with(VIRTUAL_KEY(key)) {
+            if MODIFIERS.contains(&with)
+                && !self.is_held_by_any(with.0)
+                && !self.released.contains(&with.0)
+            {
+                self.released.push(with.0);
+            }
+        }
+    }
+
+    fn is_held_by_any(&self, modifier: u16) -> bool {
+        self.held
+            .iter()
+            .flat_map(|&(_, held)| up_with(VIRTUAL_KEY(held)))
+            .any(|with| with.0 == modifier)
     }
 
     fn is_held(&self, key: u16) -> bool {
@@ -94,17 +123,9 @@ impl Keys {
             return None;
         }
         self.held.retain(|&(_, held)| held != self.trigger);
+        self.record_released(self.trigger);
         Some(Input::TriggerUp)
     }
-}
-
-/// The modifiers that keyboards hold, whatever programs pressed or released.
-pub fn held_modifiers() -> Vec<VIRTUAL_KEY> {
-    let bits = HELD.load(Ordering::SeqCst);
-    let held = (0..)
-        .zip(MODIFIERS)
-        .filter(|(index, _)| bits & 1 << index != 0);
-    held.map(|(_, key)| key).collect()
 }
 
 /// What must be up once a modifier is up. The Ctrl of AltGr stays down if a window with another
@@ -128,6 +149,8 @@ pub fn decode(keyboard: &RAWKEYBOARD) -> Option<(u16, bool)> {
         (VK_MENU, true) => VK_RMENU,
         (VK_CONTROL, false) => VK_LCONTROL,
         (VK_CONTROL, true) => VK_RCONTROL,
+        (VK_SHIFT, _) if keyboard.MakeCode == RIGHT_SHIFT_SCAN_CODE => VK_RSHIFT,
+        (VK_SHIFT, _) => VK_LSHIFT,
         (key, _) => key,
     };
     Some((key.0, flags & RI_KEY_BREAK == 0))
@@ -168,65 +191,95 @@ mod tests {
         }
     }
 
+    /// Windows holds only what these tests press.
+    fn pressed(key: u16) -> bool {
+        key == ALT || key == A
+    }
+
     #[test]
     fn trigger_on_two_keyboards_is_one_trigger() {
         let mut keys = keys();
-        assert_eq!(keys.change(1, ALT, true, |_| true), DOWN);
-        assert_eq!(keys.change(1, ALT, true, |_| true), None, "a repeat");
-        assert_eq!(keys.change(2, ALT, true, |_| true), None);
-        assert_eq!(keys.change(1, ALT, false, |_| true), None);
-        assert_eq!(keys.change(2, ALT, false, |_| true), Some(Input::TriggerUp));
+        assert_eq!(keys.change(1, ALT, true, pressed), DOWN);
+        assert_eq!(keys.change(1, ALT, true, pressed), None, "a repeat");
+        assert_eq!(keys.change(2, ALT, true, pressed), None);
+        assert_eq!(keys.change(1, ALT, false, pressed), None);
+        assert_eq!(keys.change(2, ALT, false, pressed), Some(Input::TriggerUp));
     }
 
     #[test]
     fn a_held_key_counts_only_while_windows_says_so() {
         let mut keys = keys();
-        assert_eq!(keys.change(1, A, true, |_| true), Some(Input::OtherKeyDown));
+        assert_eq!(keys.change(1, A, true, pressed), Some(Input::OtherKeyDown));
         assert_eq!(
-            keys.change(2, ALT, true, |_| true),
+            keys.change(2, ALT, true, pressed),
             Some(Input::TriggerDown {
                 other_key_held: true
             })
         );
-        keys.change(2, ALT, false, |_| true);
-        assert_eq!(keys.change(2, ALT, true, |key| key != A), DOWN);
+        keys.change(2, ALT, false, pressed);
+        assert_eq!(keys.change(2, ALT, true, |key| key == ALT), DOWN);
+    }
+
+    #[test]
+    fn a_modifier_held_unseen_is_another_key() {
+        let mut keys = keys();
+        let windows_holds = |key| key == ALT || key == VK_LWIN.0;
+        let other_key_held = Some(Input::TriggerDown {
+            other_key_held: true,
+        });
+        assert_eq!(keys.change(1, ALT, true, windows_holds), other_key_held);
+        let mut alt_gr = Keys {
+            trigger: VK_RMENU.0,
+            ..Keys::default()
+        };
+        let windows_holds = |key| key == VK_RMENU.0 || key == VK_LCONTROL.0;
+        assert_eq!(
+            alt_gr.change(1, VK_RMENU.0, true, windows_holds),
+            DOWN,
+            "the Ctrl of AltGr"
+        );
     }
 
     #[test]
     fn a_trigger_released_unseen_is_noticed_once() {
         let mut keys = keys();
-        keys.change(1, ALT, true, |_| true);
+        keys.change(1, ALT, true, pressed);
         assert_eq!(keys.check_trigger(|_| true), None);
         assert_eq!(keys.check_trigger(|_| false), Some(Input::TriggerUp));
         assert_eq!(keys.check_trigger(|_| false), None);
-        assert_eq!(keys.change(1, ALT, true, |_| true), DOWN);
+        assert_eq!(keys.change(1, ALT, true, pressed), DOWN);
     }
 
     #[test]
-    fn a_modifier_is_stuck_if_only_windows_holds_it() {
-        const MENU: u16 = VK_APPS.0;
+    fn a_modifier_put_down_again_is_let_go_once_nobody_holds_it() {
         let mut keys = keys();
-        assert!(keys.is_stuck(ALT, |_| true));
-        assert!(!keys.is_stuck(ALT, |_| false));
-        assert!(!keys.is_stuck(A, |_| true), "may be another program's");
-        assert!(!keys.is_stuck(MENU, |_| true), "kept back on purpose");
-        keys.change(1, ALT, true, |_| true);
-        keys.change(2, ALT, true, |_| true);
-        keys.change(1, ALT, false, |_| true);
-        assert!(!keys.is_stuck(ALT, |_| true), "the other keyboard holds it");
+        assert!(
+            !keys.let_go(ALT),
+            "may have been held while another window had focus"
+        );
+        keys.change(1, ALT, true, pressed);
+        assert!(keys.holds(ALT));
+        keys.change(2, ALT, true, pressed);
+        keys.change(1, ALT, false, pressed);
+        assert!(!keys.let_go(ALT), "the other keyboard holds it");
+        keys.change(2, ALT, false, pressed);
+        assert!(keys.let_go(ALT));
+        keys.change(1, A, true, pressed);
+        assert!(!keys.holds(A), "only modifiers are tracked");
+        keys.change(0, VK_RMENU.0, true, pressed);
+        assert!(!keys.let_go(VK_LCONTROL.0), "the Ctrl of AltGr");
+        assert!(keys.holds(VK_LCONTROL.0));
+        keys.change(0, VK_RMENU.0, false, pressed);
+        assert!(keys.let_go(VK_RMENU.0) && keys.let_go(VK_LCONTROL.0));
     }
 
     #[test]
-    fn held_modifiers_are_told_to_other_threads() {
+    fn an_unseen_modifier_release_is_still_noticed() {
         let mut keys = keys();
-        keys.change(1, VK_RWIN.0, true, |_| true);
-        keys.change(1, A, true, |_| true);
-        keys.change(1, ALT, true, |_| true);
-        keys.publish();
-        assert_eq!(held_modifiers(), [VK_LMENU, VK_RWIN]);
-        keys.change(1, ALT, false, |_| true);
-        keys.publish();
-        assert_eq!(held_modifiers(), [VK_RWIN]);
+        assert_eq!(keys.change(1, VK_LWIN.0, false, |_| false), None);
+        assert!(keys.let_go(VK_LWIN.0));
+        keys.change(1, ALT, true, |key| key == ALT);
+        assert!(!keys.let_go(VK_LWIN.0), "cleared once no longer down");
     }
 
     #[test]
@@ -244,6 +297,13 @@ mod tests {
             Some((VK_RMENU.0, false))
         );
         assert_eq!(raw(VK_CONTROL, RI_KEY_E0), Some((VK_RCONTROL.0, true)));
+        assert_eq!(raw(VK_SHIFT, 0), Some((VK_LSHIFT.0, true)));
+        let right_shift = RAWKEYBOARD {
+            VKey: VK_SHIFT.0,
+            MakeCode: RIGHT_SHIFT_SCAN_CODE,
+            ..Default::default()
+        };
+        assert_eq!(decode(&right_shift), Some((VK_RSHIFT.0, true)));
         assert_eq!(raw(VIRTUAL_KEY(FAKE_KEY), RI_KEY_E0), None);
     }
 

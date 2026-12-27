@@ -21,6 +21,10 @@ use crate::geometry::Pad;
 
 /// Marks input that Rimkey made itself.
 pub const OWN_INPUT: usize = 0x52_69_6d_6b;
+/// Marks a modifier that Rimkey lifted for one chord and already queued to put down again.
+pub const LIFTED: usize = OWN_INPUT + 1;
+/// Marks a modifier that Rimkey put down again for whoever held it.
+pub const RESTORED: usize = OWN_INPUT + 2;
 /// No keyboard has this key and Windows gives it no meaning.
 pub const MASK_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xe8);
 
@@ -470,28 +474,39 @@ impl State {
     }
 
     fn key_event(&mut self, device: HANDLE, keyboard: &RAWKEYBOARD) {
-        if keyboard.ExtraInformation as usize == OWN_INPUT {
-            return;
-        }
         let Some(keys) = &mut self.keys else {
             return;
         };
         let Some((changed, down)) = keys::decode(keyboard) else {
             return;
         };
+        match keyboard.ExtraInformation as usize {
+            // Windows took every key event before this one, so its holders are known by now.
+            RESTORED if down && keys.let_go(changed) => {
+                send_input(&[
+                    key(VIRTUAL_KEY(changed), false),
+                    key(MASK_KEY, true),
+                    key(MASK_KEY, false),
+                ]);
+                return;
+            }
+            OWN_INPUT if !down => {
+                if keys.holds(changed) {
+                    send_input(&[
+                        marked(VIRTUAL_KEY(changed), true, RESTORED),
+                        key(MASK_KEY, true),
+                        key(MASK_KEY, false),
+                    ]);
+                } else {
+                    keys.record_released(changed);
+                }
+                return;
+            }
+            LIFTED | RESTORED | OWN_INPUT => return,
+            _ => {}
+        }
         let was_held = keys.trigger_held();
         let input = keys.change(device.0 as isize, changed, down, keys::is_down);
-        keys.publish();
-        if !down {
-            // An Action may have pressed it again just after its real release.
-            let stuck: Vec<_> = keys::up_with(VIRTUAL_KEY(changed))
-                .filter(|modifier| keys.is_stuck(modifier.0, keys::is_down))
-                .map(|modifier| key(modifier, false))
-                .collect();
-            if !stuck.is_empty() {
-                send_input(&stuck);
-            }
-        }
         let held = keys.trigger_held();
         if held && !was_held {
             self.menu_hook = None;
@@ -593,7 +608,6 @@ impl State {
             .and_then(|keys| keys.check_trigger(is_down));
         if let Some(released) = released {
             self.menu_hook = None;
-            self.keys.iter().for_each(Keys::publish);
             self.kill_timer(CHECK_TRIGGER);
             (self.sink)(Message::Input(released));
         }
@@ -631,6 +645,10 @@ impl State {
 }
 
 pub fn key(key: VIRTUAL_KEY, down: bool) -> INPUT {
+    marked(key, down, OWN_INPUT)
+}
+
+pub fn marked(key: VIRTUAL_KEY, down: bool, mark: usize) -> INPUT {
     let mut flags = KEYBD_EVENT_FLAGS::default();
     if !down {
         flags |= KEYEVENTF_KEYUP;
@@ -643,8 +661,11 @@ pub fn key(key: VIRTUAL_KEY, down: bool) -> INPUT {
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: key,
+                // Raw Input tells left Shift from right only by this.
+                // SAFETY: takes no pointers.
+                wScan: unsafe { MapVirtualKeyW(key.0.into(), MAPVK_VK_TO_VSC) } as u16,
                 dwFlags: flags,
-                dwExtraInfo: OWN_INPUT,
+                dwExtraInfo: mark,
                 ..Default::default()
             },
         },
