@@ -2076,6 +2076,7 @@ dependencies = [
  "libc",
  "serde",
  "toml",
+ "unicode-segmentation",
  "wayland-client",
  "windows",
  "windows-future",

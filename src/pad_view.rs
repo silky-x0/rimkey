@@ -6,6 +6,7 @@ use iced::alignment::Vertical;
 use iced::border::Radius;
 use iced::widget::canvas::{self, Frame, Geometry, LineCap, LineJoin, Path, Stroke, Text};
 use iced::{Color, Font, Point, Rectangle, Renderer, Size, Theme, Vector, mouse};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::config::{self, Action, Behavior, Config};
 use crate::engine::{Level, View};
@@ -1073,7 +1074,7 @@ fn fit(content: &str, room: Size, sizes: &[f32]) -> Option<(String, f32, bool)> 
     let mut was_cut = false;
     for line in &mut lines {
         let cut = shorten(line, size, SANS, room.width);
-        let cut = match line.chars().next() {
+        let cut = match line.graphemes(true).next() {
             Some(first) if cut.is_empty() => format!("{first}…"),
             _ => cut,
         };
@@ -1113,12 +1114,9 @@ fn cut_to_fit(content: &str, fits: impl Fn(&str) -> bool) -> String {
     if fits(content) {
         return content.into();
     }
-    let chars: Vec<char> = content.chars().collect();
-    let cut = |count: usize| {
-        let start: String = chars[..count].iter().collect();
-        format!("{}…", start.trim_end())
-    };
-    let (mut fitting, mut too_long) = (0, chars.len());
+    let letters: Vec<&str> = content.graphemes(true).collect();
+    let cut = |count: usize| format!("{}…", letters[..count].concat().trim_end());
+    let (mut fitting, mut too_long) = (0, letters.len());
     while too_long - fitting > 1 {
         let middle = (fitting + too_long) / 2;
         if fits(&cut(middle)) {
@@ -1550,6 +1548,50 @@ mod tests {
             assert_eq!(cut, format!("{first}…"));
         }
         assert_eq!(fits(" ", 60.0, 40.0), Some((String::new(), 13.0, false)));
+    }
+
+    #[test]
+    fn a_cut_keeps_whole_letters() {
+        load_fonts();
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let words = [
+            "e\u{301}".repeat(30),
+            family.repeat(10),
+            "क्षत्रिय".repeat(10),
+            "🇩🇪".repeat(10),
+        ];
+        let joins =
+            |c: char| matches!(c, '\u{200d}' | '\u{300}'..='\u{36f}' | '\u{93e}'..='\u{94d}');
+        let mut bad = Vec::new();
+        for content in &words {
+            for width in (5..200).step_by(3) {
+                let cuts = [
+                    shorten(content, 13.0, SANS, width as f32),
+                    fit(content, Size::new(width as f32, 20.0), &[13.0])
+                        .unwrap()
+                        .0,
+                ];
+                for cut in cuts {
+                    let Some(kept) = cut.strip_suffix('…') else {
+                        continue;
+                    };
+                    let next = content[kept.len()..].chars().next();
+                    let flags = kept
+                        .chars()
+                        .filter(|c| ('\u{1f1e6}'..='\u{1f1ff}').contains(c));
+                    if next.is_some_and(joins)
+                        || kept.ends_with('\u{200d}')
+                        || flags.count() % 2 == 1
+                    {
+                        bad.push(format!("{width}px: {kept:?}"));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+        let at_most = |count| move |text: &str| text.chars().count() <= count;
+        assert_eq!(cut_to_fit("e\u{301}x", at_most(2)), "");
+        assert_eq!(cut_to_fit("e\u{301}xy", at_most(3)), "e\u{301}…");
     }
 
     #[test]
