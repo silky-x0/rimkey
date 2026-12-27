@@ -452,8 +452,8 @@ pub fn pad() -> Result<Pad, String> {
     find_touchpad(None).map(|(_, touchpad)| touchpad.pad())
 }
 
-/// Lets `Devices::wait` end the process on SIGTERM and SIGINT, after it has released the touchpad.
-/// A second signal ends it at once.
+/// Lets `Devices::wait` end the process on SIGTERM, SIGINT and SIGHUP, after it has released the
+/// touchpad. A second signal ends it at once.
 pub fn exit_on_signals() {
     extern "C" fn stop(_: libc::c_int) {
         if let Some((_, stop)) = STOP.get() {
@@ -469,7 +469,7 @@ pub fn exit_on_signals() {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = stop as extern "C" fn(libc::c_int) as libc::sighandler_t;
         action.sa_flags = libc::SA_RESTART | libc::SA_RESETHAND;
-        for signal in [libc::SIGTERM, libc::SIGINT] {
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
             libc::sigaction(signal, &action, std::ptr::null_mut());
         }
     }

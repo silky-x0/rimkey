@@ -8,6 +8,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -99,6 +100,14 @@ impl Rig {
             .env("XDG_RUNTIME_DIR", &self.folder)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // A non-interactive runner may mask SIGHUP with SIG_IGN.
+        // SAFETY: `signal` is async-signal-safe and takes no pointers.
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                Ok(())
+            });
+        }
         command
     }
 
@@ -638,7 +647,7 @@ fn a_palm_runs_nothing() {
 
 #[test]
 fn the_touchpad_is_free_after_every_kind_of_exit() {
-    for signal in [libc::SIGKILL, libc::SIGTERM, libc::SIGINT] {
+    for signal in [libc::SIGKILL, libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         let Some(mut rig) = Rig::start() else { return };
         assert!(rig.is_free());
         rig.enter();
@@ -654,7 +663,7 @@ fn the_touchpad_is_free_after_every_kind_of_exit() {
 /// The kernel names a slot only when it changes, so another program must not lose track of it.
 #[test]
 fn a_signal_in_zone_mode_leaves_the_touchpad_as_it_was() {
-    for signal in [libc::SIGTERM, libc::SIGINT] {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         let Some(mut rig) = Rig::start() else { return };
         let mut other = retry(|| RawDevice::open(rig.folder.join("pad"))).unwrap();
         rig.enter();
