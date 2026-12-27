@@ -2240,6 +2240,23 @@ fn backspace_on_the_review_without_a_touchpad_keeps_the_good_samples() {
 }
 
 #[test]
+fn losing_the_touchpad_while_testing_asks_for_it_in_test_words() {
+    let mut rig = Rig::new("test-unplugged");
+    rig.app.record = recorder;
+    rig.send(Message::Record(Take::Try));
+    for point in [[20.0, 20.0], [40.0, 35.0], [60.0, 20.0]] {
+        rig.send(Message::Recorder(RecordEvent::Point(point)));
+    }
+    rig.send(Message::Recorder(RecordEvent::Lift));
+    rig.send(Message::Recorder(RecordEvent::Failed(
+        "The touchpad was disconnected".into(),
+    )));
+    let look = rig.look();
+    assert!(look.has("The touchpad is needed to test another drawing"));
+    assert!(!look.has("record another"));
+}
+
+#[test]
 fn a_touchpad_lost_mid_stroke_keeps_the_strokes_before_it() {
     let mut rig = Rig::new("lost-mid-stroke");
     rig.app.record = recorder;

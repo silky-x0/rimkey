@@ -814,10 +814,12 @@ fn capture(recording: &Recording) -> (Element<'_, Message>, Element<'_, Message>
         )
     };
     let status = if recording.needs_touchpad {
-        (
-            "The touchpad is needed to record another.",
-            keys.to_string(),
-        )
+        let needed = if is_try {
+            "The touchpad is needed to test another drawing."
+        } else {
+            "The touchpad is needed to record another."
+        };
+        (needed, keys.to_string())
     } else {
         (
             "The touchpad does not move the pointer now.",
