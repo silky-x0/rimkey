@@ -58,33 +58,78 @@ pub fn run(options: Options) -> Result<(), String> {
     platform::exit_on_signals();
     let _lock = platform::lock_instance()?;
     let dry_run = options.dry_run;
+    #[cfg(target_os = "linux")]
+    let overlay = {
+        let connection = (!dry_run).then(platform::connect_overlay).transpose()?;
+        move |events| connection.map_or(Ok(()), |shared| overlay::run(events, shared))
+    };
+    #[cfg(windows)]
+    let overlay = overlay::run;
     let (events, receiver) = unbounded();
-    let (daemon, touches) = Daemon::new(options, events.clone())?;
+    let (mut daemon, touches) = Daemon::new(options, events.clone())?;
     eprintln!("ready");
     if dry_run {
         return daemon.run(touches);
     }
-    run_beside_overlay(events, receiver, move || daemon.run(touches), overlay::run)
+    let stop = daemon.devices.stopper();
+    run_beside_overlay(
+        events,
+        receiver,
+        move || {
+            if let Some(stop) = stop {
+                stop.stop();
+            }
+        },
+        move || daemon.run(touches),
+        overlay,
+    )
 }
 
-/// `overlay` needs the main thread. This returns as soon as either part ends, and the caller must
-/// then end the process, because the other part may still hold the touchpad.
+/// `overlay` needs the main thread. Stops and joins the input thread before returning or unwinding
+/// so the touchpad is always restored.
 fn run_beside_overlay(
     events: UnboundedSender<Event>,
     receiver: UnboundedReceiver<Event>,
+    stop: impl FnOnce(),
     input: impl FnOnce() -> Result<(), String> + Send + 'static,
     overlay: impl FnOnce(UnboundedReceiver<Event>) -> Result<(), String>,
 ) -> Result<(), String> {
+    struct JoinOnDrop<F: FnOnce()> {
+        stop: Option<F>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+    impl<F: FnOnce()> Drop for JoinOnDrop<F> {
+        fn drop(&mut self) {
+            if let Some(stop) = self.stop.take() {
+                stop();
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
     let (ended, input_result) = channel();
-    thread::spawn(move || {
+    let thread = thread::spawn(move || {
         let _close = CloseOnPanic(events.clone());
         let _ = ended.send(input());
         events.close_channel();
     });
-    overlay(receiver)?;
-    input_result
-        .try_recv()
-        .unwrap_or_else(|_| Err("Rimkey stopped after an internal error.".into()))
+    let guard = JoinOnDrop {
+        stop: Some(stop),
+        thread: Some(thread),
+    };
+    let overlay_result = overlay(receiver);
+    let early = input_result.try_recv();
+    drop(guard);
+    overlay_result?;
+    match early {
+        Ok(result) => result,
+        Err(_) => match input_result.try_recv() {
+            Ok(Err(error)) => Err(error),
+            _ => Err("Rimkey stopped after an internal error.".into()),
+        },
+    }
 }
 
 impl Daemon {
@@ -121,6 +166,9 @@ impl Daemon {
                 .devices
                 .wait(deadline.min())
                 .map_err(|error| format!("Waiting for input failed: {error}"))?;
+            if wake.stop {
+                return Ok(());
+            }
             self.follow_pad()?;
             self.just_grabbed = false;
             for input in wake.inputs {
@@ -206,17 +254,18 @@ impl Daemon {
     }
 
     fn set_grab(&mut self, wanted: bool) {
-        match self.devices.set_grab(wanted) {
+        let result = self.devices.set_grab(wanted);
+        self.engine.set_grabbed(self.devices.is_grabbed());
+        match result {
             Ok(true) => {
                 self.just_grabbed = wanted;
                 if !wanted && let Some(job) = self.screenshot.take() {
                     self.send_job(job);
                 }
             }
-            Ok(false) => self.engine.grab_refused(),
+            Ok(false) => {}
             Err(error) => {
                 eprintln!("cannot take or release the touchpad: {error}");
-                self.engine.grab_refused();
                 if wanted {
                     self.fail("Another program is using the touchpad".into());
                     // Trying again for as long as the Trigger Key is held would repeat the message.
@@ -320,6 +369,7 @@ fn short_config_problem(problem: &str) -> String {
             "u8" | "u16" | "u32" | "u64" | "usize" => "a whole number of 0 or more",
             "a boolean" => "true or false",
             "a string" => "text in quotes",
+            "a sequence" => "a list in [ ]",
             other => other,
         };
         format!("expected {expected}")
@@ -404,6 +454,46 @@ mod tests {
                 "Config line 2: color \"red\" is not #rrggbb",
             ),
             (
+                "[edges.top]\nbehavior = 'buttons'",
+                r#"Config line 2: write { buttons = [{ label = "Mute", action = "mute" }] }"#,
+            ),
+            (
+                "[edges.top.behavior]\nbuttons = 5",
+                "Config line 2: expected a list in [ ]",
+            ),
+            (
+                "[edges.top.behavior]\nseek = 5",
+                "Config line 2: expected a table such as { seconds = 5 }",
+            ),
+            (
+                "[edges.top.behavior]\nvolume = 5",
+                "Config line 2: expected only the name in quotes",
+            ),
+            (
+                "[edges.top]\nbehavior = 5",
+                "Config line 2: expected a name in quotes or a table",
+            ),
+            (
+                "[edges.top.behavior]\nseek = {}\nvolume = {}",
+                "Config line 3: an edge has only one behavior, remove this one",
+            ),
+            (
+                "[edges.top.behavior]\nbuttons = [\n{ label = 'a', action = 'command' }]",
+                "Config line 3: write { command = \"kitty\" }, with your command",
+            ),
+            (
+                "[edges.top.behavior]\nbuttons = [\n{ label = 'a', action = { command = { command = 'b' } } }]",
+                "Config line 3: expected text in quotes, as in { command = \"kitty\" }",
+            ),
+            (
+                "[[shapes]]\n[shapes.action]\ncommand = 'b'\nmute = 1",
+                "Config line 4: only one action is possible, remove this one",
+            ),
+            (
+                "[edges.top]\nbehavior = {}",
+                "Config line 2: expected a name in quotes or in { }",
+            ),
+            (
                 "edges.left.size_mm = 200",
                 "Config: edges.left.size_mm is 200, must be from 1 to 100",
             ),
@@ -434,12 +524,12 @@ mod tests {
     #[test]
     fn an_overlay_that_ends_early_ends_rimkey() {
         let (events, receiver) = unbounded();
-        let (_running, never) = channel::<()>();
+        let (stop, stopped) = channel::<()>();
         let input = move || {
-            let _ = never.recv();
+            let _ = stopped.recv();
             Ok(())
         };
-        let result = run_beside_overlay(events, receiver, input, |_| Ok(()));
+        let result = run_beside_overlay(events, receiver, move || drop(stop), input, |_| Ok(()));
         assert!(result.is_err());
     }
 
@@ -449,7 +539,7 @@ mod tests {
             let (events, receiver) = unbounded();
             let result = expected.clone();
             assert_eq!(
-                run_beside_overlay(events, receiver, move || result, until_closed),
+                run_beside_overlay(events, receiver, || {}, move || result, until_closed),
                 expected
             );
         }
@@ -459,20 +549,69 @@ mod tests {
     fn a_panic_in_any_guarded_thread_ends_rimkey() {
         let (events, receiver) = unbounded();
         let input = || panic!("on purpose");
-        assert!(run_beside_overlay(events, receiver, input, until_closed).is_err());
+        assert!(run_beside_overlay(events, receiver, || {}, input, until_closed).is_err());
 
         let (events, receiver) = unbounded();
         let worker_events = events.clone();
-        let (_running, never) = channel::<()>();
+        let (stop, stopped) = channel::<()>();
         let input = move || {
             let worker = thread::spawn(move || {
                 let _close = CloseOnPanic(worker_events);
                 panic!("on purpose");
             });
             let _ = worker.join();
-            let _ = never.recv();
+            let _ = stopped.recv();
             Ok(())
         };
-        assert!(run_beside_overlay(events, receiver, input, until_closed).is_err());
+        assert!(
+            run_beside_overlay(events, receiver, move || drop(stop), input, until_closed).is_err()
+        );
+    }
+
+    #[test]
+    fn overlay_exit_and_panic_join_and_restore_the_input_thread() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Restore(Arc<AtomicBool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                thread::sleep(Duration::from_millis(20));
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        for exit in ["early", "error", "panic"] {
+            let (events, receiver) = unbounded();
+            let (stop, stopped) = channel::<()>();
+            let restored = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&restored);
+            let input = move || {
+                let _restore = Restore(flag);
+                let _ = stopped.recv();
+                Ok(())
+            };
+            let run = || {
+                run_beside_overlay(
+                    events,
+                    receiver,
+                    move || drop(stop),
+                    input,
+                    move |_| match exit {
+                        "early" => Ok(()),
+                        "error" => Err("overlay failed".into()),
+                        "panic" => panic!("overlay panicked"),
+                        _ => unreachable!(),
+                    },
+                )
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+            if exit == "panic" {
+                assert!(result.is_err());
+            } else {
+                assert!(result.unwrap().is_err());
+            }
+            assert!(restored.load(Ordering::SeqCst), "{exit}");
+        }
     }
 }

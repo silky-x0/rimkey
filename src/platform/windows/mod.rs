@@ -54,22 +54,35 @@ const WATCH_AGAIN: Duration = Duration::from_secs(1);
 enum Event {
     Read(Message),
     ConfigTouched,
+    Stop,
 }
 
 /// The touchpad and keyboards, followed as they come and go.
 pub struct Devices {
     reader: Reader,
     events: Receiver<Event>,
+    sender: Sender<Event>,
     /// An event that must not come with the inputs before it.
     next: Option<Event>,
     pad: Option<Pad>,
     trigger_key: Option<TriggerKey>,
+    grabbed: bool,
     mask: bool,
+}
+
+/// Wakes [`Devices::wait`] so the input loop ends cleanly.
+pub struct Stop(Sender<Event>);
+
+impl Stop {
+    pub fn stop(self) {
+        let _ = self.0.send(Event::Stop);
+    }
 }
 
 pub struct Wake {
     pub inputs: Vec<Input>,
     pub config_touched: bool,
+    pub stop: bool,
 }
 
 /// Takes the touchpad from the pointer until dropped.
@@ -102,15 +115,18 @@ impl Devices {
         }
         let (sender, events) = channel();
         watch_config(config_path, sender.clone())?;
+        let reader_sender = sender.clone();
         let reader = Reader::start(true, move |message| {
-            let _ = sender.send(Event::Read(message));
+            let _ = reader_sender.send(Event::Read(message));
         })?;
         let mut devices = Self {
             reader,
             events,
+            sender,
             next: None,
             pad: None,
             trigger_key: None,
+            grabbed: false,
             mask,
         };
         let inputs = devices
@@ -121,6 +137,11 @@ impl Devices {
             return Err(NO_TOUCHPAD.into());
         }
         Ok((devices, inputs))
+    }
+
+    /// Returns a handle that wakes [`Devices::wait`].
+    pub fn stopper(&mut self) -> Option<Stop> {
+        Some(Stop(self.sender.clone()))
     }
 
     /// Size of the touchpad, unless it is unplugged.
@@ -136,13 +157,21 @@ impl Devices {
 
     /// `false` if the touchpad is in use, so nothing changed.
     pub fn set_grab(&mut self, wanted: bool) -> io::Result<bool> {
-        if self.pad.is_none() {
-            return Ok(!wanted);
+        if wanted && self.pad.is_none() {
+            return Ok(false);
         }
         if wanted && exists(RECORDING) {
             return Err(io::Error::from_raw_os_error(ERROR_BUSY.0 as i32));
         }
-        self.reader.set_grab(wanted)
+        let changed = self.reader.set_grab(wanted)?;
+        if changed {
+            self.grabbed = wanted;
+        }
+        Ok(changed)
+    }
+
+    pub fn is_grabbed(&self) -> bool {
+        self.grabbed
     }
 
     pub fn press_mask_key(&mut self) -> io::Result<()> {
@@ -157,6 +186,7 @@ impl Devices {
         let mut wake = Wake {
             inputs: Vec::new(),
             config_touched: false,
+            stop: false,
         };
         let first = match (self.next.take(), deadline) {
             (Some(next), _) => next,
@@ -180,6 +210,10 @@ impl Devices {
                 }
                 Event::Read(Message::Pad(pad)) => self.pad = pad,
                 Event::ConfigTouched => wake.config_touched = true,
+                Event::Stop => {
+                    wake.stop = true;
+                    break;
+                }
             }
         }
         Ok(wake)
@@ -306,6 +340,10 @@ pub fn pad() -> Result<Pad, String> {
 
 /// Windows ends the process on Ctrl+C by itself and then removes its hooks.
 pub fn exit_on_signals() {}
+
+pub fn stopped() -> impl iced::futures::Stream<Item = ()> {
+    iced::futures::stream::pending()
+}
 
 /// A window program has no console, so what it prints goes to the one it was started from.
 pub fn attach_console() {

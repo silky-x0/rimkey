@@ -8,13 +8,16 @@ pub use jobs::Actions;
 #[cfg(target_os = "linux")]
 use linux::Worker;
 #[cfg(target_os = "linux")]
-pub use linux::{Devices, Only, Recorder, daemon_running, exit_on_signals, lock_instance, pad};
+pub use linux::{
+    Devices, Only, Recorder, Stop, check_wayland, connect_overlay, daemon_running, exit_on_signals,
+    lock_instance, pad, stopped,
+};
 #[cfg(windows)]
 use windows::Worker;
 #[cfg(windows)]
 pub use windows::{
-    Devices, Only, Recorder, Tray, app_icon, attach_console, daemon_running, exit_on_signals,
-    lock_instance, open_from_shell, pad, show_problem,
+    Devices, Only, Recorder, Stop, Tray, app_icon, attach_console, daemon_running, exit_on_signals,
+    lock_instance, open_from_shell, pad, show_problem, stopped,
 };
 
 use crate::config::Action;

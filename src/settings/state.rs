@@ -212,6 +212,7 @@ pub enum Message {
     Reload,
     ShowProblem,
     CloseRequested,
+    Signal,
     FocusNext,
     FocusPrevious,
     ScrollToFocus(Option<(iced::widget::Id, f32)>),
@@ -518,7 +519,8 @@ impl Settings {
             | Message::ScrollToFocus(_)
             | Message::Focused
             | Message::From(..)
-            | Message::CheckTouchpad => return,
+            | Message::CheckTouchpad
+            | Message::Signal => return,
             _ => {}
         }
         // The only question during a recording is whether to close the window.

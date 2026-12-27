@@ -1,9 +1,14 @@
 //! Drives the real binary in a dry run with a virtual touchpad and keyboard.
 #![cfg(target_os = "linux")]
 
+mod compositor;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::symlink;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{OpenOptionsExt, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -19,6 +24,7 @@ use evdev::{
 };
 
 const UNITS_PER_MM: f32 = 32.0;
+const SLOTS: usize = 5;
 const TIMEOUT: Duration = Duration::from_secs(20);
 const ALT: KeyCode = KeyCode::KEY_LEFTALT;
 const OTHER: KeyCode = KeyCode::KEY_B;
@@ -94,6 +100,14 @@ impl Rig {
             .env("XDG_RUNTIME_DIR", &self.folder)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // A non-interactive runner may mask SIGHUP with SIG_IGN.
+        // SAFETY: `signal` is async-signal-safe and takes no pointers.
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                Ok(())
+            });
+        }
         command
     }
 
@@ -223,6 +237,16 @@ impl Rig {
         );
     }
 
+    /// Returns only once the daemon has stopped. Until then it could still see a part of what
+    /// happens next.
+    fn stall(&self) {
+        self.signal(libc::SIGSTOP);
+        let mut status = 0;
+        // SAFETY: `status` is valid, and `Child` has not waited for the process.
+        unsafe { libc::waitpid(self.daemon.id() as i32, &mut status, libc::WUNTRACED) };
+        assert!(libc::WIFSTOPPED(status), "{status}");
+    }
+
     fn write_config(&self, text: &str) {
         let folder = self.folder.join("config/rimkey");
         fs::create_dir_all(&folder).unwrap();
@@ -235,6 +259,102 @@ impl Drop for Rig {
         let _ = self.daemon.kill();
         let _ = self.daemon.wait();
         let _ = fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// Knows of the touchpad what a compositor knows: the state when it was opened and every change since.
+struct Reader {
+    pad: RawDevice,
+    state: PadState,
+}
+
+/// The current slot, the values of every slot for each axis, and the keys that are down.
+type PadState = (i32, BTreeMap<u16, [i32; SLOTS]>, BTreeSet<u16>);
+
+impl Reader {
+    fn open(rig: &Rig) -> Self {
+        let file = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(rig.folder.join("pad"))
+            .unwrap();
+        let pad = retry(|| RawDevice::from_fd(file.try_clone()?.into())).unwrap();
+        let state = Self::truth(&pad);
+        Self { pad, state }
+    }
+
+    /// What the kernel knows.
+    fn truth(pad: &RawDevice) -> PadState {
+        let slots = |axis: Abs| {
+            let mut buffer = [0i32; SLOTS + 1];
+            buffer[0] = axis.0.into();
+            let eviocgmtslots = 0x8000_450a | (size_of_val(&buffer) as u64) << 16;
+            // SAFETY: the kernel writes at most the size in the request, which is the buffer's.
+            retry(|| {
+                match unsafe {
+                    libc::ioctl(pad.as_raw_fd(), eviocgmtslots as _, buffer.as_mut_ptr())
+                } {
+                    0.. => Ok(()),
+                    _ => Err(io::Error::last_os_error()),
+                }
+            })
+            .unwrap();
+            (axis.0, buffer[1..].try_into().unwrap())
+        };
+        let axes = [
+            Abs::ABS_MT_TRACKING_ID,
+            Abs::ABS_MT_TOOL_TYPE,
+            Abs::ABS_MT_POSITION_X,
+            Abs::ABS_MT_POSITION_Y,
+        ];
+        let slot = retry(|| pad.get_abs_state()).unwrap()[usize::from(Abs::ABS_MT_SLOT.0)].value;
+        let keys = retry(|| pad.get_key_state()).unwrap();
+        (
+            slot,
+            axes.map(slots).into(),
+            keys.iter().map(|key| key.0).collect(),
+        )
+    }
+
+    fn read(&mut self) {
+        let (slot, axes, keys) = &mut self.state;
+        while let Ok(events) = retry(|| Ok(self.pad.fetch_events()?.collect::<Vec<_>>())) {
+            for event in events {
+                match (event.event_type(), event.code()) {
+                    (EventType::ABSOLUTE, code) if code == Abs::ABS_MT_SLOT.0 => {
+                        *slot = event.value();
+                    }
+                    (EventType::ABSOLUTE, code) => {
+                        if let Some(values) = axes.get_mut(&code) {
+                            values[*slot as usize] = event.value();
+                        }
+                    }
+                    (EventType::KEY, code) if event.value() == 0 => {
+                        keys.remove(&code);
+                    }
+                    (EventType::KEY, code) => {
+                        keys.insert(code);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[track_caller]
+    fn expect_the_truth(&mut self) {
+        let start = Instant::now();
+        loop {
+            self.read();
+            let truth = Self::truth(&self.pad);
+            if self.state == truth {
+                return;
+            }
+            if start.elapsed() > Duration::from_secs(2) {
+                assert_eq!(self.state, truth);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -298,7 +418,7 @@ fn virtual_pad(width: i32) -> io::Result<VirtualDevice> {
         ]))?;
     for axis in [
         axis(Abs::ABS_X, 3234, 32),
-        axis(Abs::ABS_MT_SLOT, 4, 0),
+        axis(Abs::ABS_MT_SLOT, SLOTS as i32 - 1, 0),
         axis(Abs::ABS_MT_TRACKING_ID, 65535, 0),
         axis(Abs::ABS_MT_TOOL_TYPE, 2, 0),
         axis(Abs::ABS_MT_POSITION_X, width, 32),
@@ -430,7 +550,7 @@ fn a_finger_that_lands_right_after_a_lift_delays_the_grab() {
     };
     rig.key(ALT, true);
     rig.expect_silence();
-    rig.signal(libc::SIGSTOP);
+    rig.stall();
     rig.up();
     rig.down(CANVAS);
     rig.signal(libc::SIGCONT);
@@ -446,7 +566,7 @@ fn a_finger_that_lands_right_after_a_lift_delays_the_grab() {
 #[test]
 fn a_tap_that_the_pointer_got_runs_nothing() {
     let Some(mut rig) = Rig::start() else { return };
-    rig.signal(libc::SIGSTOP);
+    rig.stall();
     rig.key(ALT, true);
     rig.down(PLAY_PAUSE);
     rig.up();
@@ -527,7 +647,7 @@ fn a_palm_runs_nothing() {
 
 #[test]
 fn the_touchpad_is_free_after_every_kind_of_exit() {
-    for signal in [libc::SIGKILL, libc::SIGTERM, libc::SIGINT] {
+    for signal in [libc::SIGKILL, libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         let Some(mut rig) = Rig::start() else { return };
         assert!(rig.is_free());
         rig.enter();
@@ -538,6 +658,170 @@ fn the_touchpad_is_free_after_every_kind_of_exit() {
         assert_eq!(status.success(), signal != libc::SIGKILL, "{status}");
         assert!(rig.is_free());
     }
+}
+
+#[test]
+fn a_signal_in_zone_mode_leaves_the_touchpad_as_it_was() {
+    for (signal, finger_down) in [
+        (libc::SIGTERM, false),
+        (libc::SIGTERM, true),
+        (libc::SIGINT, true),
+        (libc::SIGHUP, true),
+    ] {
+        let Some(mut rig) = Rig::start() else { return };
+        let mut compositor = Reader::open(&rig);
+        rig.enter();
+        rig.frame(&[(Abs::ABS_MT_SLOT, 1)]);
+        rig.down(CANVAS);
+        rig.up();
+        if finger_down {
+            rig.frame(&[(Abs::ABS_MT_SLOT, 2)]);
+            rig.down(PLAY_PAUSE);
+        }
+        rig.signal(signal);
+        assert!(rig.daemon.wait().unwrap().success());
+        compositor.expect_the_truth();
+        rig.up();
+        rig.down(CANVAS);
+        compositor.expect_the_truth();
+    }
+}
+
+#[test]
+fn a_finger_in_the_slot_of_an_earlier_palm_is_a_finger_after_zone_mode() {
+    let Some(mut rig) = Rig::start() else { return };
+    let mut compositor = Reader::open(&rig);
+    rig.frame(&[(Abs::ABS_MT_TOOL_TYPE, 2)]);
+    rig.down(LEFT);
+    rig.up();
+    rig.key(ALT, true);
+    rig.expect(&["Grab"]);
+    rig.frame(&[(Abs::ABS_MT_TOOL_TYPE, 0)]);
+    rig.down(CANVAS);
+    rig.expect(&["ShowOverlay", "MaskKey"]);
+    rig.up();
+    rig.leave();
+    compositor.expect_the_truth();
+    rig.frame(&[(Abs::ABS_MT_TOOL_TYPE, 0)]);
+    rig.down(CANVAS);
+    compositor.expect_the_truth();
+}
+
+#[test]
+fn a_resting_palm_does_not_keep_rimkey_from_the_touchpad() {
+    for lifts_inside in [true, false] {
+        let Some(mut rig) = Rig::start() else { return };
+        let mut compositor = Reader::open(&rig);
+        rig.frame(&[(Abs::ABS_MT_SLOT, 1), (Abs::ABS_MT_TOOL_TYPE, 2)]);
+        rig.down(LEFT);
+        compositor.expect_the_truth();
+        rig.key(ALT, true);
+        // The palm is lifted first.
+        rig.expect(&["Grab", "Grab", "Grab"]);
+        compositor.expect_the_truth();
+        // The driver reports the palm that Rimkey lifted as a new one.
+        rig.down(LEFT);
+        if lifts_inside {
+            rig.up();
+        }
+        rig.frame(&[(Abs::ABS_MT_SLOT, 0)]);
+        rig.down(CANVAS);
+        rig.expect(&["ShowOverlay", "MaskKey"]);
+        rig.up();
+        rig.leave();
+        if !lifts_inside {
+            rig.frame(&[(Abs::ABS_MT_SLOT, 1)]);
+            rig.up();
+        }
+        compositor.expect_the_truth();
+        rig.frame(&[(Abs::ABS_MT_SLOT, 0)]);
+        rig.down(CANVAS);
+        compositor.expect_the_truth();
+    }
+}
+
+#[test]
+fn zone_mode_restores_the_slot_and_axes_after_release() {
+    let Some(mut rig) = Rig::start() else { return };
+    let mut compositor = Reader::open(&rig);
+    rig.frame(&[(Abs::ABS_MT_SLOT, 1)]);
+    rig.down(RIGHT);
+    rig.up();
+    compositor.expect_the_truth();
+
+    rig.key(ALT, true);
+    rig.expect(&["Grab"]);
+    rig.frame(&[(Abs::ABS_MT_SLOT, 0)]);
+    rig.down(LEFT);
+    rig.expect(&["ShowOverlay", "MaskKey"]);
+    rig.up();
+    rig.leave();
+    compositor.expect_the_truth();
+
+    // Without repeating the slot or coordinates, the next touch lands in slot 1 at RIGHT.
+    rig.next_finger += 1;
+    let id = rig.next_finger;
+    rig.frame(&[(Abs::ABS_MT_TRACKING_ID, id)]);
+    compositor.expect_the_truth();
+}
+
+#[test]
+fn a_btn_touch_down_during_zone_mode_is_released_safely_on_signal() {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        let Some(mut rig) = Rig::start() else { return };
+        let mut compositor = Reader::open(&rig);
+        rig.enter();
+        rig.frame(&[(Abs::ABS_MT_SLOT, 2)]);
+        rig.stall();
+        let finger = [
+            InputEvent::new(EventType::ABSOLUTE.0, Abs::ABS_MT_TRACKING_ID.0, 9),
+            InputEvent::new(
+                EventType::ABSOLUTE.0,
+                Abs::ABS_MT_POSITION_X.0,
+                (PLAY_PAUSE[0] * UNITS_PER_MM) as i32,
+            ),
+            InputEvent::new(
+                EventType::ABSOLUTE.0,
+                Abs::ABS_MT_POSITION_Y.0,
+                (PLAY_PAUSE[1] * UNITS_PER_MM) as i32,
+            ),
+            InputEvent::new(EventType::KEY.0, KeyCode::BTN_TOUCH.0, 1),
+            InputEvent::new(EventType::KEY.0, KeyCode::BTN_TOOL_FINGER.0, 1),
+        ];
+        rig.pad.as_mut().unwrap().emit(&finger).unwrap();
+        rig.signal(signal);
+        rig.signal(libc::SIGCONT);
+        assert!(rig.daemon.wait().unwrap().success());
+        assert!(rig.is_free());
+        compositor.expect_the_truth();
+        rig.up();
+        rig.button(KeyCode::BTN_TOUCH, false);
+        rig.button(KeyCode::BTN_TOOL_FINGER, false);
+        rig.down(CANVAS);
+        rig.button(KeyCode::BTN_TOUCH, true);
+        rig.button(KeyCode::BTN_TOOL_FINGER, true);
+        compositor.expect_the_truth();
+    }
+}
+
+#[test]
+fn only_the_touchpad_is_opened_for_writing() {
+    let Some(rig) = Rig::start() else { return };
+    let process = PathBuf::from(format!("/proc/{}", rig.daemon.id()));
+    let writable = |link: &str| {
+        let node = fs::canonicalize(rig.folder.join(link)).unwrap();
+        let open: Vec<_> = fs::read_dir(process.join("fd"))
+            .unwrap()
+            .map(|fd| fd.unwrap())
+            .filter(|fd| fs::read_link(fd.path()).is_ok_and(|to| to == node))
+            .map(|fd| fs::read_to_string(process.join("fdinfo").join(fd.file_name())).unwrap())
+            .collect();
+        assert_eq!(open.len(), 1, "{link}");
+        let flags = open[0].lines().find_map(|line| line.strip_prefix("flags:"));
+        !flags.unwrap().trim().ends_with('0')
+    };
+    assert!(writable("pad"));
+    assert!(!writable("keyboard"));
 }
 
 #[test]
@@ -594,7 +878,7 @@ fn survives_dropped_events() {
     let Some(mut rig) = Rig::start() else { return };
     rig.enter();
     rig.down(RIGHT);
-    rig.signal(libc::SIGSTOP);
+    rig.stall();
     for i in 0..5000 {
         rig.slide([96.0, 20.0 + (i % 10) as f32]);
     }
@@ -606,7 +890,7 @@ fn survives_dropped_events() {
     rig.expect(&["Adjust { level: Volume, percent: 2 }"]);
     rig.up();
 
-    rig.signal(libc::SIGSTOP);
+    rig.stall();
     for _ in 0..5000 {
         rig.key(OTHER, true);
         rig.key(OTHER, false);
@@ -776,7 +1060,11 @@ fn says_why_it_cannot_start() {
     for (flag, path, problem) in [
         ("--touchpad", &keyboard, "is not a touchpad."),
         ("--keyboard", &pad, "is not a keyboard."),
-        ("--touchpad", &elsewhere.join("none"), "entity not found"),
+        (
+            "--touchpad",
+            &elsewhere.join("none"),
+            "elsewhere/none does not exist.",
+        ),
     ] {
         let mut command = rig.command();
         command
@@ -819,4 +1107,107 @@ fn latency() {
     println!("median {:?}, worst {:?}", delays[100], delays[199]);
     // Only the fastest tenth says something about Rimkey when the computer is busy.
     assert!(delays[20] < Duration::from_millis(5));
+}
+
+/// Outside a dry run, with a compositor that goes away.
+#[test]
+fn a_lost_wayland_connection_ends_rimkey_with_a_message() {
+    const GLOBALS: [(&str, u32); 6] = [
+        compositor::LAYER_SHELL,
+        ("wl_compositor", 5),
+        ("wl_shm", 1),
+        ("wl_seat", 1),
+        ("xdg_wm_base", 2),
+        ("zxdg_output_manager_v1", 3),
+    ];
+    let Some(rig) = Rig::start() else { return };
+    // While the Overlay connects, and once it runs.
+    for asks in [1, 2] {
+        let session = rig.folder.join(asks.to_string());
+        fs::create_dir(&session).unwrap();
+        compositor::start(&session.join("wayland"), &GLOBALS, asks);
+        let output = Command::new(env!("CARGO_BIN_EXE_rimkey"))
+            .arg("daemon")
+            .arg("--touchpad")
+            .arg(rig.folder.join("pad"))
+            .arg("--keyboard")
+            .arg(rig.folder.join("keyboard"))
+            .env("XDG_CONFIG_HOME", rig.folder.join("config"))
+            .env("XDG_RUNTIME_DIR", &session)
+            .env("WAYLAND_DISPLAY", "wayland")
+            .env_remove("WAYLAND_SOCKET")
+            .output()
+            .unwrap();
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{log}");
+        assert!(!log.contains("panicked"), "{log}");
+        let lost = "The connection to the Wayland session was lost.\n";
+        assert!(log.ends_with(lost), "{log}");
+    }
+}
+
+#[test]
+fn a_lost_wayland_connection_restores_the_touchpad_after_grab() {
+    const GLOBALS: [(&str, u32); 6] = [
+        compositor::LAYER_SHELL,
+        ("wl_compositor", 5),
+        ("wl_shm", 1),
+        ("wl_seat", 1),
+        ("xdg_wm_base", 2),
+        ("zxdg_output_manager_v1", 3),
+    ];
+    let Some(mut rig) = Rig::start() else { return };
+    rig.daemon.kill().unwrap();
+    rig.daemon.wait().unwrap();
+
+    let session = rig.folder.join("session");
+    fs::create_dir(&session).unwrap();
+    let close = compositor::start_closable(&session.join("wayland"), &GLOBALS);
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_rimkey"))
+        .arg("daemon")
+        .arg("--touchpad")
+        .arg(rig.folder.join("pad"))
+        .arg("--keyboard")
+        .arg(rig.folder.join("keyboard"))
+        .env("XDG_CONFIG_HOME", rig.folder.join("config"))
+        .env("XDG_RUNTIME_DIR", &session)
+        .env("WAYLAND_DISPLAY", "wayland")
+        .env_remove("WAYLAND_SOCKET")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let log = lines(daemon.stderr.take().unwrap());
+    let mut seen = Vec::new();
+    while let Ok((line, _)) = log.recv_timeout(TIMEOUT) {
+        if line == "ready" {
+            break;
+        }
+        seen.push(line);
+    }
+
+    let mut reader = Reader::open(&rig);
+    rig.key(ALT, true);
+    let start = Instant::now();
+    while rig.is_free() {
+        assert!(start.elapsed() < TIMEOUT);
+        thread::sleep(Duration::from_millis(5));
+    }
+    rig.frame(&[(Abs::ABS_MT_SLOT, 1)]);
+    rig.down(CANVAS);
+    rig.up();
+    thread::sleep(Duration::from_millis(50));
+
+    drop(close);
+    let status = daemon.wait().unwrap();
+    let rest: Vec<_> = log.iter().map(|(line, _)| line).collect();
+    seen.extend(rest);
+    let text = seen.join("\n");
+    assert_eq!(status.code(), Some(1), "{text}");
+    assert!(!text.contains("panicked"), "{text}");
+    assert!(
+        text.ends_with("The connection to the Wayland session was lost."),
+        "{text}"
+    );
+    assert!(rig.is_free());
+    reader.expect_the_truth();
 }

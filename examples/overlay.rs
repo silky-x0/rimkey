@@ -61,6 +61,9 @@ fn main() -> Result<(), String> {
             thread::sleep(Duration::from_secs(4));
         }
     });
+    #[cfg(target_os = "linux")]
+    return overlay::run(rx, rimkey::platform::connect_overlay()?);
+    #[cfg(windows)]
     overlay::run(rx)
 }
 

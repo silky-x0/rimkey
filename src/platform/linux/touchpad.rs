@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::time::{Instant, SystemTime};
@@ -12,6 +13,13 @@ use crate::engine::{Input, Phase};
 use crate::geometry::{Pad, Point};
 
 const TOOL_PALM: i32 = 2;
+/// ABS_MT_TOUCH_MAJOR to ABS_MT_TOOL_Y, which each slot has its own values for.
+const FIRST_SLOT_AXIS: u16 = 0x30;
+const SLOT_AXES: usize = 14;
+const X: usize = slot_axis(Abs::ABS_MT_POSITION_X);
+const Y: usize = slot_axis(Abs::ABS_MT_POSITION_Y);
+const TOOL_TYPE: usize = slot_axis(Abs::ABS_MT_TOOL_TYPE);
+const TRACKING_ID: usize = slot_axis(Abs::ABS_MT_TRACKING_ID);
 /// BTN_LEFT to BTN_TASK.
 const PAD_BUTTONS: std::ops::RangeInclusive<u16> = 0x110..=0x117;
 /// What libinput assumes when a touchpad does not report its resolution.
@@ -20,12 +28,21 @@ const FALLBACK_SIZE_MM: [f32; 2] = [69.0, 50.0];
 pub struct Touchpad {
     pub device: RawDevice,
     contacts: Contacts,
-    held_buttons: Vec<u16>,
+    held_keys: BTreeSet<u16>,
     reported_held: bool,
-    /// The kernel names a slot only when it changes, so the compositor must find its last one again
-    /// after a grab.
-    slot_at_grab: Option<usize>,
+    at_grab: Option<Seen>,
 }
+
+/// What the compositor knows of the touchpad. The kernel reports only changes, so after a grab it
+/// must start from here again.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Seen {
+    slot: usize,
+    values: Vec<Values>,
+    keys: BTreeSet<u16>,
+}
+
+type Values = [i32; SLOT_AXES];
 
 #[derive(Debug, Clone, Copy)]
 struct Axis {
@@ -44,9 +61,7 @@ struct Contacts {
 /// The kernel reports only what differs from the slot's last contact, so values outlive a lift.
 #[derive(Debug, Clone, Default)]
 struct Slot {
-    tracking_id: i32,
-    raw: [i32; 2],
-    tool: i32,
+    values: Values,
     contact: Option<Contact>,
 }
 
@@ -93,9 +108,9 @@ impl Touchpad {
         Ok(Some(Self {
             device,
             contacts,
-            held_buttons: Vec::new(),
+            held_keys: BTreeSet::new(),
             reported_held: false,
-            slot_at_grab: None,
+            at_grab: None,
         }))
     }
 
@@ -120,10 +135,11 @@ impl Touchpad {
                     let frame = self.frame(Phase::Up).into_iter();
                     inputs.extend(frame.map(|input| (event.timestamp(), input)));
                 }
-                EventType::KEY if PAD_BUTTONS.contains(&event.code()) => {
-                    self.held_buttons.retain(|&button| button != event.code());
+                EventType::KEY => {
                     if event.value() != 0 {
-                        self.held_buttons.push(event.code());
+                        self.held_keys.insert(event.code());
+                    } else {
+                        self.held_keys.remove(&event.code());
                     }
                 }
                 _ => {}
@@ -134,7 +150,7 @@ impl Touchpad {
 
     fn frame(&mut self, gone: Phase) -> Vec<Input> {
         let mut inputs = self.contacts.frame(gone);
-        let held = !self.held_buttons.is_empty();
+        let held = self.any_button();
         if self.reported_held != held {
             self.reported_held = held;
             inputs.push(Input::PadButtons { held });
@@ -144,23 +160,25 @@ impl Touchpad {
 
     /// Reads the fingers and buttons that are down now. A finger that lifted unseen is cancelled.
     pub fn resync(&mut self) -> io::Result<Vec<Input>> {
-        let slot = self.kernel_slot()?;
-        for axis in [
-            Abs::ABS_MT_TRACKING_ID,
-            Abs::ABS_MT_POSITION_X,
-            Abs::ABS_MT_POSITION_Y,
-            Abs::ABS_MT_TOOL_TYPE,
-        ] {
+        let slot = retry(|| self.device.get_abs_state())?[usize::from(Abs::ABS_MT_SLOT.0)].value;
+        let supported: Vec<_> = self
+            .device
+            .supported_absolute_axes()
+            .map_or(Vec::new(), |axes| {
+                axes.iter()
+                    .filter(|&axis| slot_axis(axis) < SLOT_AXES)
+                    .collect()
+            });
+        for axis in supported {
             for (slot, value) in self.read_slots(axis)?.into_iter().enumerate() {
                 self.contacts.change(Abs::ABS_MT_SLOT, slot as i32);
                 self.contacts.change(axis, value);
             }
         }
         self.contacts.change(Abs::ABS_MT_SLOT, slot);
-        self.held_buttons = retry(|| self.device.get_key_state())?
+        self.held_keys = retry(|| self.device.get_key_state())?
             .iter()
             .map(|key| key.0)
-            .filter(|key| PAD_BUTTONS.contains(key))
             .collect();
         Ok(self.frame(Phase::Cancel))
     }
@@ -170,25 +188,24 @@ impl Touchpad {
     }
 
     /// `false` if the touchpad is in use. The compositor must see every finger and button both go
-    /// down and up, so the grab only changes while none is down.
+    /// down and up, so the grab only changes while none is down. A palm may rest, but it gets
+    /// lifted for the compositor first. Its next report gives it a new id.
     pub fn set_grab(&mut self, wanted: bool) -> io::Result<bool> {
         if self.is_grabbed() == wanted {
             return Ok(true);
         }
-        if self.contacts.any_finger() || !self.held_buttons.is_empty() {
+        // Whatever happened since the last read also went to the compositor, but what happens
+        // between a grab and its undoing does not.
+        if self.contacts.any_finger() || self.any_button() || self.has_unread()? {
             return Ok(false);
         }
         if !wanted {
-            if !self.restore_slot()? {
-                return Ok(false);
-            }
-            retry(|| self.device.ungrab())?;
-            self.slot_at_grab = None;
+            self.release()?;
             return Ok(true);
         }
-        // Whatever happened since the last read also went to the compositor, but what happens
-        // between a grab and its undoing does not.
-        if self.has_unread()? {
+        let lifted = self.now().lifted();
+        if self.now() != lifted && self.write(self.now().changes_to(&lifted)).is_ok() {
+            // Asked again once this has been read.
             return Ok(false);
         }
         retry(|| self.device.grab())?;
@@ -196,47 +213,82 @@ impl Touchpad {
         // This request waits until it can be read here too.
         retry(|| self.device.get_led_state())?;
         if self.has_unread()? {
-            retry(|| self.device.ungrab())?;
+            self.release()?;
             return Ok(false);
         }
-        self.slot_at_grab = Some(self.contacts.slot);
+        self.at_grab = Some(self.now());
         Ok(true)
+    }
+
+    /// The kernel goes back to what the compositor knows, while only Rimkey hears of it. Without
+    /// write access this fails, but the touchpad must be released in any case.
+    fn release(&mut self) -> io::Result<()> {
+        if let Some(seen) = self.at_grab.take() {
+            // Read any unread touches or stuck keys (such as BTN_TOUCH) before restoring `seen`.
+            let _ = self.resync();
+            let _ = self.write(self.back_to(&seen));
+        }
+        retry(|| self.device.ungrab())?;
+        let _ = self.repeat_tool_types();
+        Ok(())
+    }
+
+    /// A finger that lands just before the ungrab stays hidden. If it also turned a slot from palm to
+    /// finger, the compositor would take every later finger there for a palm.
+    fn repeat_tool_types(&mut self) -> io::Result<()> {
+        let axis = Abs::ABS_MT_TOOL_TYPE;
+        let axes = self.device.supported_absolute_axes();
+        if !axes.is_some_and(|axes| axes.contains(axis)) {
+            return Ok(());
+        }
+        let slots = self.read_slots(axis)?.into_iter().enumerate();
+        let events = slots.flat_map(|(slot, tool)| {
+            [
+                absolute(Abs::ABS_MT_SLOT, slot as i32),
+                absolute(axis, if tool == 0 { TOOL_PALM } else { 0 }),
+                absolute(axis, tool),
+            ]
+        });
+        self.write(events.collect())
+    }
+
+    pub(super) fn now(&self) -> Seen {
+        Seen {
+            slot: self.contacts.slot,
+            values: self.contacts.slots.iter().map(|slot| slot.values).collect(),
+            keys: self.held_keys.clone(),
+        }
+    }
+
+    fn back_to(&self, seen: &Seen) -> Vec<InputEvent> {
+        let mut events = self.now().changes_to(seen);
+        // The kernel passes a slot on only together with a value that changes in it.
+        if let Some(values) = seen.values.get(seen.slot) {
+            let x = values[X];
+            events.extend([
+                absolute(Abs::ABS_MT_SLOT, seen.slot as i32),
+                absolute(Abs::ABS_MT_POSITION_X, self.contacts.axes[0].far_from(x)),
+                absolute(Abs::ABS_MT_POSITION_X, x),
+            ]);
+        }
+        events
+    }
+
+    fn write(&mut self, mut events: Vec<InputEvent>) -> io::Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let report = SynchronizationCode::SYN_REPORT.0;
+        events.push(InputEvent::new(EventType::SYNCHRONIZATION.0, report, 0));
+        retry(|| self.device.send_events(&events))
+    }
+
+    fn any_button(&self) -> bool {
+        self.held_keys.iter().any(|key| PAD_BUTTONS.contains(key))
     }
 
     fn has_unread(&self) -> io::Result<bool> {
         Ok(!poll(&[self.device.as_raw_fd()], Some(Instant::now()))?.is_empty())
-    }
-
-    /// `false` if a finger landed meanwhile. Without write access the slot stays as it is.
-    fn restore_slot(&mut self) -> io::Result<bool> {
-        let Some(wanted) = self.slot_at_grab else {
-            return Ok(true);
-        };
-        if self.kernel_slot()? as usize == wanted {
-            return Ok(true);
-        }
-        // The kernel passes the slot on only together with a value that changes in it.
-        let x = self.read_slots(Abs::ABS_MT_POSITION_X)?[wanted];
-        let other_x = self.contacts.axes[0].far_from(x);
-        let absolute = |axis: Abs, value| InputEvent::new(EventType::ABSOLUTE.0, axis.0, value);
-        let events = [
-            absolute(Abs::ABS_MT_SLOT, wanted as i32),
-            absolute(Abs::ABS_MT_POSITION_X, other_x),
-            InputEvent::new(
-                EventType::SYNCHRONIZATION.0,
-                SynchronizationCode::SYN_REPORT.0,
-                0,
-            ),
-        ];
-        match retry(|| self.device.send_events(&events)) {
-            Ok(()) => Ok(self.kernel_slot()? as usize == wanted),
-            Err(error) if error.raw_os_error() == Some(libc::EBADF) => Ok(true),
-            Err(error) => Err(error),
-        }
-    }
-
-    fn kernel_slot(&self) -> io::Result<i32> {
-        Ok(retry(|| self.device.get_abs_state())?[usize::from(Abs::ABS_MT_SLOT.0)].value)
     }
 
     fn read_slots(&self, axis: Abs) -> io::Result<Vec<i32>> {
@@ -264,8 +316,45 @@ impl Touchpad {
 
 impl Drop for Touchpad {
     fn drop(&mut self) {
-        let _ = self.restore_slot();
+        if self.is_grabbed() {
+            let _ = self.release();
+        }
     }
+}
+
+impl Seen {
+    fn lifted(mut self) -> Self {
+        for values in &mut self.values {
+            values[TRACKING_ID] = -1;
+        }
+        self.keys.clear();
+        self
+    }
+
+    fn changes_to(&self, other: &Self) -> Vec<InputEvent> {
+        let mut events = Vec::new();
+        for (slot, (from, to)) in self.values.iter().zip(&other.values).enumerate() {
+            if from != to {
+                events.push(absolute(Abs::ABS_MT_SLOT, slot as i32));
+            }
+            let axes = (FIRST_SLOT_AXIS..).zip(from.iter().zip(to));
+            let changed = axes.filter(|(_, (from, to))| from != to);
+            events.extend(changed.map(|(axis, (_, &to))| absolute(Abs(axis), to)));
+        }
+        let key = |value| move |&key| InputEvent::new(EventType::KEY.0, key, value);
+        events.extend(self.keys.difference(&other.keys).map(key(0)));
+        events.extend(other.keys.difference(&self.keys).map(key(1)));
+        events
+    }
+}
+
+fn absolute(axis: Abs, value: i32) -> InputEvent {
+    InputEvent::new(EventType::ABSOLUTE.0, axis.0, value)
+}
+
+/// Where a slot keeps this axis. Out of range for one that is not kept per slot.
+const fn slot_axis(axis: Abs) -> usize {
+    axis.0.wrapping_sub(FIRST_SLOT_AXIS) as usize
 }
 
 impl Axis {
@@ -306,12 +395,8 @@ impl Contacts {
         let Some(slot) = self.slots.get_mut(self.slot) else {
             return;
         };
-        match axis {
-            Abs::ABS_MT_TRACKING_ID => slot.tracking_id = value,
-            Abs::ABS_MT_POSITION_X => slot.raw[0] = value,
-            Abs::ABS_MT_POSITION_Y => slot.raw[1] = value,
-            Abs::ABS_MT_TOOL_TYPE => slot.tool = value,
-            _ => {}
+        if let Some(old) = slot.values.get_mut(slot_axis(axis)) {
+            *old = value;
         }
     }
 
@@ -326,20 +411,20 @@ impl Contacts {
                     at: contact.at,
                 });
             };
-            if let Some(contact) = slot.contact.take_if(|c| c.id != slot.tracking_id)
+            if let Some(contact) = slot.contact.take_if(|c| c.id != slot.values[TRACKING_ID])
                 && !contact.palm
             {
                 report(contact, gone);
             }
-            if slot.tracking_id < 0 {
+            if slot.values[TRACKING_ID] < 0 {
                 continue;
             }
-            let palm = slot.tool == TOOL_PALM;
-            let at = [0, 1].map(|i| self.axes[i].mm(slot.raw[i] as f32));
+            let palm = slot.values[TOOL_TYPE] == TOOL_PALM;
+            let at = [X, Y].map(|axis| self.axes[axis - X].mm(slot.values[axis] as f32));
             match &mut slot.contact {
                 None => {
                     let contact = Contact {
-                        id: slot.tracking_id,
+                        id: slot.values[TRACKING_ID],
                         at,
                         palm,
                     };
@@ -360,6 +445,16 @@ impl Contacts {
                 Some(_) => {}
             }
         }
+        // The engine follows a landing finger only if no other is down.
+        touches.sort_by_key(|input| {
+            matches!(
+                input,
+                Input::Touch {
+                    phase: Phase::Down,
+                    ..
+                }
+            )
+        });
         touches
     }
 
@@ -381,10 +476,8 @@ mod tests {
     const TOOL: Abs = Abs::ABS_MT_TOOL_TYPE;
 
     fn contacts() -> Contacts {
-        let slot = Slot {
-            tracking_id: -1,
-            ..Slot::default()
-        };
+        let mut slot = Slot::default();
+        slot.values[TRACKING_ID] = -1;
         Contacts {
             axes: [Axis::new(0, 3234, 32, 69.0), Axis::new(100, 1700, 32, 50.0)],
             slot: 0,
@@ -401,6 +494,24 @@ mod tests {
 
     fn touch(id: i32, phase: Phase, at: Point) -> Input {
         Input::Touch { id, phase, at }
+    }
+
+    #[test]
+    fn a_lift_and_a_landing_in_one_frame_report_the_lift_first() {
+        for (leaves, phase) in [((ID, -1), Phase::Up), ((TOOL, 2), Phase::Cancel)] {
+            let mut contacts = contacts();
+            feed(&mut contacts, &[(SLOT, 1), (ID, 1), (X, 320), (Y, 420)]);
+            assert_eq!(
+                feed(
+                    &mut contacts,
+                    &[leaves, (SLOT, 0), (ID, 2), (X, 640), (Y, 420)]
+                ),
+                [
+                    touch(1, phase, [10.0, 10.0]),
+                    touch(2, Phase::Down, [20.0, 10.0])
+                ]
+            );
+        }
     }
 
     #[test]
@@ -502,5 +613,43 @@ mod tests {
         let mut contacts = contacts();
         assert_eq!(feed(&mut contacts, &[(SLOT, 9), (ID, 1), (X, 5)]), []);
         assert_eq!(feed(&mut contacts, &[(SLOT, -1), (ID, 1), (X, 5)]), []);
+    }
+
+    #[test]
+    fn seen_changes_to_restores_slots_and_keys() {
+        let mut before = Seen {
+            slot: 1,
+            values: vec![[0; SLOT_AXES]; 2],
+            keys: BTreeSet::new(),
+        };
+        before.values[0][TRACKING_ID] = -1;
+        before.values[1][TRACKING_ID] = -1;
+        before.values[1][super::X] = 320;
+
+        let mut during = before.clone();
+        during.slot = 0;
+        during.values[0][TRACKING_ID] = 4;
+        during.values[0][super::X] = 640;
+        during.values[1][TOOL_TYPE] = TOOL_PALM;
+        during.keys.insert(KeyCode::BTN_TOUCH.0);
+
+        let events = during.changes_to(&before);
+        let pairs: Vec<_> = events
+            .iter()
+            .map(|event| (event.event_type(), event.code(), event.value()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                (EventType::ABSOLUTE, Abs::ABS_MT_SLOT.0, 0),
+                (EventType::ABSOLUTE, Abs::ABS_MT_POSITION_X.0, 0),
+                (EventType::ABSOLUTE, Abs::ABS_MT_TRACKING_ID.0, -1),
+                (EventType::ABSOLUTE, Abs::ABS_MT_SLOT.0, 1),
+                (EventType::ABSOLUTE, Abs::ABS_MT_TOOL_TYPE.0, 0),
+                (EventType::KEY, KeyCode::BTN_TOUCH.0, 0),
+            ]
+        );
+        assert_eq!(Axis::new(0, 1000, 10, 69.0).far_from(320), 820);
+        assert_eq!(Axis::new(0, 1000, 10, 69.0).far_from(700), 200);
     }
 }
