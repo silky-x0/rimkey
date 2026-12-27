@@ -30,14 +30,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - run: rustup toolchain install $RUSTUP_TOOLCHAIN --profile minimal --component clippy,rustfmt
         shell: bash
       - if: runner.os == 'Linux'
         run: |
           cargo fmt --check
           sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - if: runner.os == 'Linux'
@@ -58,7 +60,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - run: rustup toolchain install $RUSTUP_TOOLCHAIN --profile minimal
         shell: bash
       - name: Check that the tag is the version in Cargo.toml
@@ -79,7 +83,7 @@ jobs:
         run: |
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DVersion=$env:VERSION" packaging\windows\rimkey.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: rimkey-${{ runner.os }}
           path: |
@@ -94,11 +98,21 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          path: dist
+          name: rimkey-Linux
+          path: dist/rimkey-Linux
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: rimkey-Windows
+          path: dist/rimkey-Windows
       # A draft, so that a person looks at it before anybody can download it.
       - run: |
+          dups=$(find dist -type f -printf '%f\n' | sort | uniq -d)
+          if [ -n "$dups" ]; then
+            echo "::error::Duplicate release files: $dups"
+            exit 1
+          fi
           find dist -type f -exec mv -t . {} +
           sha256sum rimkey-* > SHA256SUMS
           commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$GITHUB_REF_NAME" -q .sha)
