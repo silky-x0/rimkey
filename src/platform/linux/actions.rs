@@ -377,7 +377,7 @@ fn step(amount: i32, unit: &str) -> String {
 fn lock_screen() -> Result<(), String> {
     let hinted = || session().map(|session| session.contains(&"LockedHint=yes".to_owned()));
     let hyprland = hyprland_locked();
-    if hyprland == Ok(Some(true)) {
+    if hyprland == Ok(Some(true)) || hyprland == Ok(None) && is_running(&LOCKERS) == Ok(true) {
         return Ok(());
     }
     // One that is there already is out of date.
@@ -1202,7 +1202,10 @@ mod tests {
                 "[ $1 = instances ] && { [ -e hyprland ] && echo instance test:; exit 0; }
                  [ -e locked ] && echo true || echo false",
             ),
-            ("ps", "[ -e idle_daemon ] && echo hypridle; [ -e runs ] && echo hyprlock; exit 0"),
+            (
+                "ps",
+                "[ -e idle_daemon ] && echo hypridle; [ -e runs ] && echo hyprlock; [ -e swaylocked ] && echo swaylock; exit 0",
+            ),
             (
                 "hyprlock",
                 "echo hyprlock >> calls; : > runs
@@ -1226,7 +1229,8 @@ mod tests {
             ("idle_daemon hints", true, "asked\n"),
             ("gives_up hint", false, "hyprlock\n"),
             ("quits_later", false, "hyprlock\n"),
-            ("runs", true, "hyprlock\n"),
+            ("runs", true, ""),
+            ("swaylocked", true, ""),
         ] {
             for file in files.split_whitespace().chain(["calls"]) {
                 std::fs::write(folder.join(file), "").unwrap();
