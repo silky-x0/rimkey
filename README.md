@@ -114,7 +114,7 @@ sudo gpasswd -d $USER input
 sudo rm /etc/udev/rules.d/60-rimkey.rules
 ```
 
-Then log out and back in, and restart the computer. The removed udev rule stays in effect until the restart. Rimkey does not work after this.
+Then restart the computer. Rimkey does not work after this.
 
 ### 2. Build and install
 
