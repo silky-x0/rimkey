@@ -66,32 +66,70 @@ pub fn run(options: Options) -> Result<(), String> {
     #[cfg(windows)]
     let overlay = overlay::run;
     let (events, receiver) = unbounded();
-    let (daemon, touches) = Daemon::new(options, events.clone())?;
+    let (mut daemon, touches) = Daemon::new(options, events.clone())?;
     eprintln!("ready");
     if dry_run {
         return daemon.run(touches);
     }
-    run_beside_overlay(events, receiver, move || daemon.run(touches), overlay)
+    let stop = daemon.devices.stopper();
+    run_beside_overlay(
+        events,
+        receiver,
+        move || {
+            if let Some(stop) = stop {
+                stop.stop();
+            }
+        },
+        move || daemon.run(touches),
+        overlay,
+    )
 }
 
-/// `overlay` needs the main thread. This returns as soon as either part ends, and the caller must
-/// then end the process, because the other part may still hold the touchpad.
+/// `overlay` needs the main thread. Stops and joins the input thread before returning or unwinding
+/// so the touchpad is always restored.
 fn run_beside_overlay(
     events: UnboundedSender<Event>,
     receiver: UnboundedReceiver<Event>,
+    stop: impl FnOnce(),
     input: impl FnOnce() -> Result<(), String> + Send + 'static,
     overlay: impl FnOnce(UnboundedReceiver<Event>) -> Result<(), String>,
 ) -> Result<(), String> {
+    struct JoinOnDrop<F: FnOnce()> {
+        stop: Option<F>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+    impl<F: FnOnce()> Drop for JoinOnDrop<F> {
+        fn drop(&mut self) {
+            if let Some(stop) = self.stop.take() {
+                stop();
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
     let (ended, input_result) = channel();
-    thread::spawn(move || {
+    let thread = thread::spawn(move || {
         let _close = CloseOnPanic(events.clone());
         let _ = ended.send(input());
         events.close_channel();
     });
-    overlay(receiver)?;
-    input_result
-        .try_recv()
-        .unwrap_or_else(|_| Err("Rimkey stopped after an internal error.".into()))
+    let guard = JoinOnDrop {
+        stop: Some(stop),
+        thread: Some(thread),
+    };
+    let overlay_result = overlay(receiver);
+    let early = input_result.try_recv();
+    drop(guard);
+    overlay_result?;
+    match early {
+        Ok(result) => result,
+        Err(_) => match input_result.try_recv() {
+            Ok(Err(error)) => Err(error),
+            _ => Err("Rimkey stopped after an internal error.".into()),
+        },
+    }
 }
 
 impl Daemon {
@@ -128,6 +166,9 @@ impl Daemon {
                 .devices
                 .wait(deadline.min())
                 .map_err(|error| format!("Waiting for input failed: {error}"))?;
+            if wake.stop {
+                return Ok(());
+            }
             self.follow_pad()?;
             self.just_grabbed = false;
             for input in wake.inputs {
@@ -483,12 +524,12 @@ mod tests {
     #[test]
     fn an_overlay_that_ends_early_ends_rimkey() {
         let (events, receiver) = unbounded();
-        let (_running, never) = channel::<()>();
+        let (stop, stopped) = channel::<()>();
         let input = move || {
-            let _ = never.recv();
+            let _ = stopped.recv();
             Ok(())
         };
-        let result = run_beside_overlay(events, receiver, input, |_| Ok(()));
+        let result = run_beside_overlay(events, receiver, move || drop(stop), input, |_| Ok(()));
         assert!(result.is_err());
     }
 
@@ -498,7 +539,7 @@ mod tests {
             let (events, receiver) = unbounded();
             let result = expected.clone();
             assert_eq!(
-                run_beside_overlay(events, receiver, move || result, until_closed),
+                run_beside_overlay(events, receiver, || {}, move || result, until_closed),
                 expected
             );
         }
@@ -508,20 +549,69 @@ mod tests {
     fn a_panic_in_any_guarded_thread_ends_rimkey() {
         let (events, receiver) = unbounded();
         let input = || panic!("on purpose");
-        assert!(run_beside_overlay(events, receiver, input, until_closed).is_err());
+        assert!(run_beside_overlay(events, receiver, || {}, input, until_closed).is_err());
 
         let (events, receiver) = unbounded();
         let worker_events = events.clone();
-        let (_running, never) = channel::<()>();
+        let (stop, stopped) = channel::<()>();
         let input = move || {
             let worker = thread::spawn(move || {
                 let _close = CloseOnPanic(worker_events);
                 panic!("on purpose");
             });
             let _ = worker.join();
-            let _ = never.recv();
+            let _ = stopped.recv();
             Ok(())
         };
-        assert!(run_beside_overlay(events, receiver, input, until_closed).is_err());
+        assert!(
+            run_beside_overlay(events, receiver, move || drop(stop), input, until_closed).is_err()
+        );
+    }
+
+    #[test]
+    fn overlay_exit_and_panic_join_and_restore_the_input_thread() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Restore(Arc<AtomicBool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                thread::sleep(Duration::from_millis(20));
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        for exit in ["early", "error", "panic"] {
+            let (events, receiver) = unbounded();
+            let (stop, stopped) = channel::<()>();
+            let restored = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&restored);
+            let input = move || {
+                let _restore = Restore(flag);
+                let _ = stopped.recv();
+                Ok(())
+            };
+            let run = || {
+                run_beside_overlay(
+                    events,
+                    receiver,
+                    move || drop(stop),
+                    input,
+                    move |_| match exit {
+                        "early" => Ok(()),
+                        "error" => Err("overlay failed".into()),
+                        "panic" => panic!("overlay panicked"),
+                        _ => unreachable!(),
+                    },
+                )
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+            if exit == "panic" {
+                assert!(result.is_err());
+            } else {
+                assert!(result.unwrap().is_err());
+            }
+            assert!(restored.load(Ordering::SeqCst), "{exit}");
+        }
     }
 }

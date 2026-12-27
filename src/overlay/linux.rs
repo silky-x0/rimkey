@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::time::Duration;
-use std::{panic, process, thread};
+use std::{panic, thread};
 
 use iced::futures::channel::mpsc::UnboundedReceiver;
 use iced::futures::channel::oneshot;
@@ -44,11 +44,9 @@ pub fn run(events: UnboundedReceiver<Event>, connection: Connection) -> Result<(
     // The toolkit panics in many places if the compositor ends.
     let (lost, report) = (is_lost.clone(), panic::take_hook());
     panic::set_hook(Box::new(move |info| {
-        if lost() {
-            eprintln!("{LOST}");
-            process::exit(1);
+        if !lost() {
+            report(info);
         }
-        report(info);
     }));
     let events = Cell::new(Some(events));
     let boot = move || {
@@ -62,35 +60,40 @@ pub fn run(events: UnboundedReceiver<Event>, connection: Connection) -> Result<(
         });
         (app, events)
     };
-    let app = iced_layershell::daemon(boot, || "rimkey".to_string(), App::update, App::view)
-        .settings(Settings {
-            with_connection: Some(connection.into()),
-            ..Default::default()
-        });
-    pad_view::FONTS
-        .into_iter()
-        .fold(app, |app, font| app.font(font))
-        .default_font(pad_view::SANS)
-        .style(|_, _| theme::Style {
-            background_color: Color::TRANSPARENT,
-            text_color: pad_view::INK,
-        })
-        .theme(|_: &App, _| Theme::Dark)
-        .antialiasing(true)
-        .layer_settings(LayerShellSettings {
-            start_mode: StartMode::Background,
-            events_transparent: true,
-            keyboard_interactivity: KeyboardInteractivity::None,
-            ..Default::default()
-        })
-        .run()
-        .map_err(|error| {
-            if is_lost() {
-                LOST.into()
-            } else {
-                error.to_string()
-            }
-        })
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        let app = iced_layershell::daemon(boot, || "rimkey".to_string(), App::update, App::view)
+            .settings(Settings {
+                with_connection: Some(connection.into()),
+                ..Default::default()
+            });
+        pad_view::FONTS
+            .into_iter()
+            .fold(app, |app, font| app.font(font))
+            .default_font(pad_view::SANS)
+            .style(|_, _| theme::Style {
+                background_color: Color::TRANSPARENT,
+                text_color: pad_view::INK,
+            })
+            .theme(|_: &App, _| Theme::Dark)
+            .antialiasing(true)
+            .layer_settings(LayerShellSettings {
+                start_mode: StartMode::Background,
+                events_transparent: true,
+                keyboard_interactivity: KeyboardInteractivity::None,
+                ..Default::default()
+            })
+            .run()
+    }));
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(if is_lost() {
+            LOST.into()
+        } else {
+            error.to_string()
+        }),
+        Err(_) if is_lost() => Err(LOST.into()),
+        Err(payload) => panic::resume_unwind(payload),
+    }
 }
 
 impl App {

@@ -1,6 +1,7 @@
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::Duration;
 
@@ -10,19 +11,60 @@ pub const LAYER_SHELL: (&str, u32) = ("zwlr_layer_shell_v1", 4);
 /// is asked once more, or when the client has been quiet for a while.
 pub fn start(socket: &Path, globals: &'static [(&str, u32)], asks: u32) {
     let listener = UnixListener::bind(socket).unwrap();
-    thread::spawn(move || serve(listener.accept().unwrap().0, globals, asks));
+    thread::spawn(move || {
+        serve(
+            listener.accept().unwrap().0,
+            globals,
+            Some(asks),
+            None,
+            Duration::from_millis(500),
+        );
+    });
 }
 
-fn serve(mut client: UnixStream, globals: &[(&str, u32)], mut asks: u32) -> Option<()> {
-    let quiet = Some(Duration::from_millis(500));
-    client.set_read_timeout(quiet).unwrap();
+/// A Wayland compositor for one client that stays open until the returned sender is used or
+/// dropped.
+#[allow(dead_code)]
+pub fn start_closable(socket: &Path, globals: &'static [(&str, u32)]) -> Sender<()> {
+    let listener = UnixListener::bind(socket).unwrap();
+    let (close, closed) = mpsc::channel();
+    thread::spawn(move || {
+        serve(
+            listener.accept().unwrap().0,
+            globals,
+            None,
+            Some(closed),
+            Duration::from_millis(20),
+        );
+    });
+    close
+}
+
+fn serve(
+    mut client: UnixStream,
+    globals: &[(&str, u32)],
+    mut asks: Option<u32>,
+    closed: Option<Receiver<()>>,
+    timeout: Duration,
+) -> Option<()> {
+    client.set_read_timeout(Some(timeout)).unwrap();
     let mut registry = 0;
     loop {
-        let [object, header] = read_words(&mut client, 2)?[..] else {
+        if let Some(closed) = &closed
+            && !matches!(closed.try_recv(), Err(TryRecvError::Empty))
+        {
+            return None;
+        }
+        let header_words = match read_words(&mut client, 2, closed.is_some()) {
+            Some(Some(words)) => words,
+            Some(None) => continue,
+            None => return None,
+        };
+        let [object, header] = header_words[..] else {
             return None;
         };
         let (words, opcode) = (header as usize >> 18, header & 0xffff);
-        let arguments = read_words(&mut client, words - 2)?;
+        let arguments = read_words(&mut client, words - 2, false)??;
         let new = arguments.last().copied().unwrap_or_default();
         match (object, opcode) {
             (1, 0) => {
@@ -30,7 +72,9 @@ fn serve(mut client: UnixStream, globals: &[(&str, u32)], mut asks: u32) -> Opti
                 send(&mut client, 1, 1, &[new])?;
             }
             (1, 1) => {
-                asks = asks.checked_sub(1)?;
+                if let Some(left) = &mut asks {
+                    *left = left.checked_sub(1)?;
+                }
                 registry = new;
                 for (number, (name, version)) in (0..).zip(globals) {
                     let mut text = [name.as_bytes(), &[0]].concat();
@@ -58,10 +102,25 @@ fn word(bytes: &[u8]) -> u32 {
     u32::from_ne_bytes(bytes.try_into().unwrap())
 }
 
-fn read_words(client: &mut UnixStream, count: usize) -> Option<Vec<u32>> {
+fn read_words(
+    client: &mut UnixStream,
+    count: usize,
+    retry_timeout: bool,
+) -> Option<Option<Vec<u32>>> {
     let mut bytes = vec![0; count * 4];
-    client.read_exact(&mut bytes).ok()?;
-    Some(bytes.chunks(4).map(word).collect())
+    match client.read_exact(&mut bytes) {
+        Ok(()) => Some(Some(bytes.chunks(4).map(word).collect())),
+        Err(error)
+            if retry_timeout
+                && matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+        {
+            Some(None)
+        }
+        Err(_) => None,
+    }
 }
 
 fn send(client: &mut UnixStream, object: u32, opcode: u32, arguments: &[u32]) -> Option<()> {

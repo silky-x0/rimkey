@@ -5,7 +5,7 @@ mod touchpad;
 mod wayland;
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, PipeReader, PipeWriter, Read};
+use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
@@ -66,6 +66,17 @@ pub struct Devices {
     input_folders: Watch,
     config: Watch,
     config_path: PathBuf,
+    stop_rx: PipeReader,
+    stop_tx: Option<PipeWriter>,
+}
+
+/// Wakes [`Devices::wait`] so the input loop ends cleanly.
+pub struct Stop(PipeWriter);
+
+impl Stop {
+    pub fn stop(mut self) {
+        let _ = self.0.write(&[0]);
+    }
 }
 
 /// When the kernel saw it.
@@ -79,6 +90,7 @@ struct Keyboard {
 pub struct Wake {
     pub inputs: Vec<Input>,
     pub config_touched: bool,
+    pub stop: bool,
 }
 
 /// Tells when something in a set of folders changes.
@@ -103,6 +115,7 @@ impl Devices {
         mask: bool,
     ) -> Result<(Self, Vec<Input>), String> {
         let watch = |events| Watch::new(events).map_err(|e| format!("inotify: {e}"));
+        let (stop_rx, stop_tx) = io::pipe().map_err(|e| format!("pipe: {e}"))?;
         let mut devices = Self {
             only,
             touchpad: None,
@@ -118,6 +131,8 @@ impl Devices {
                     | libc::IN_DELETE,
             )?,
             config_path,
+            stop_rx,
+            stop_tx: Some(stop_tx),
         };
         devices.watch_input_folders();
         devices.watch_config_folders();
@@ -129,6 +144,11 @@ impl Devices {
             return Err(why_missing("keyboard", devices.only.keyboard.as_deref()));
         }
         Ok((devices, inputs))
+    }
+
+    /// Returns a handle that wakes [`Devices::wait`].
+    pub fn stopper(&mut self) -> Option<Stop> {
+        self.stop_tx.take().map(Stop)
     }
 
     /// Size of the touchpad, unless it is unplugged.
@@ -197,14 +217,17 @@ impl Devices {
         ];
         fds.extend(self.keyboards.iter().map(|k| k.device.as_raw_fd()));
         fds.extend(self.touchpad.iter().map(|t| t.device.as_raw_fd()));
-        let stop = STOP.get().map(|(stop, _)| stop.as_raw_fd());
-        fds.extend(stop);
+        fds.push(self.stop_rx.as_raw_fd());
+        let signal = STOP.get().map(|(stop, _)| stop.as_raw_fd());
+        fds.extend(signal);
         let ready = poll(&fds, deadline)?;
         let is_ready = |fd: RawFd| ready.contains(&fd);
-        if stop.is_some_and(is_ready) {
-            self.touchpad = None;
-            // SAFETY: nothing else needs to be cleaned up, and other threads keep running until then.
-            unsafe { libc::_exit(0) };
+        if is_ready(self.stop_rx.as_raw_fd()) || signal.is_some_and(is_ready) {
+            return Ok(Wake {
+                inputs: Vec::new(),
+                config_touched: false,
+                stop: true,
+            });
         }
 
         let mut timed = Vec::new();
@@ -262,6 +285,7 @@ impl Devices {
         Ok(Wake {
             inputs,
             config_touched,
+            stop: false,
         })
     }
 

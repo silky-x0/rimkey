@@ -3,9 +3,11 @@
 
 mod compositor;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::symlink;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{OpenOptionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -21,6 +23,7 @@ use evdev::{
 };
 
 const UNITS_PER_MM: f32 = 32.0;
+const SLOTS: usize = 5;
 const TIMEOUT: Duration = Duration::from_secs(20);
 const ALT: KeyCode = KeyCode::KEY_LEFTALT;
 const OTHER: KeyCode = KeyCode::KEY_B;
@@ -250,6 +253,102 @@ impl Drop for Rig {
     }
 }
 
+/// Knows of the touchpad what a compositor knows: the state when it was opened and every change since.
+struct Reader {
+    pad: RawDevice,
+    state: PadState,
+}
+
+/// The current slot, the values of every slot for each axis, and the keys that are down.
+type PadState = (i32, BTreeMap<u16, [i32; SLOTS]>, BTreeSet<u16>);
+
+impl Reader {
+    fn open(rig: &Rig) -> Self {
+        let file = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(rig.folder.join("pad"))
+            .unwrap();
+        let pad = retry(|| RawDevice::from_fd(file.try_clone()?.into())).unwrap();
+        let state = Self::truth(&pad);
+        Self { pad, state }
+    }
+
+    /// What the kernel knows.
+    fn truth(pad: &RawDevice) -> PadState {
+        let slots = |axis: Abs| {
+            let mut buffer = [0i32; SLOTS + 1];
+            buffer[0] = axis.0.into();
+            let eviocgmtslots = 0x8000_450a | (size_of_val(&buffer) as u64) << 16;
+            // SAFETY: the kernel writes at most the size in the request, which is the buffer's.
+            retry(|| {
+                match unsafe {
+                    libc::ioctl(pad.as_raw_fd(), eviocgmtslots as _, buffer.as_mut_ptr())
+                } {
+                    0.. => Ok(()),
+                    _ => Err(io::Error::last_os_error()),
+                }
+            })
+            .unwrap();
+            (axis.0, buffer[1..].try_into().unwrap())
+        };
+        let axes = [
+            Abs::ABS_MT_TRACKING_ID,
+            Abs::ABS_MT_TOOL_TYPE,
+            Abs::ABS_MT_POSITION_X,
+            Abs::ABS_MT_POSITION_Y,
+        ];
+        let slot = retry(|| pad.get_abs_state()).unwrap()[usize::from(Abs::ABS_MT_SLOT.0)].value;
+        let keys = retry(|| pad.get_key_state()).unwrap();
+        (
+            slot,
+            axes.map(slots).into(),
+            keys.iter().map(|key| key.0).collect(),
+        )
+    }
+
+    fn read(&mut self) {
+        let (slot, axes, keys) = &mut self.state;
+        while let Ok(events) = retry(|| Ok(self.pad.fetch_events()?.collect::<Vec<_>>())) {
+            for event in events {
+                match (event.event_type(), event.code()) {
+                    (EventType::ABSOLUTE, code) if code == Abs::ABS_MT_SLOT.0 => {
+                        *slot = event.value();
+                    }
+                    (EventType::ABSOLUTE, code) => {
+                        if let Some(values) = axes.get_mut(&code) {
+                            values[*slot as usize] = event.value();
+                        }
+                    }
+                    (EventType::KEY, code) if event.value() == 0 => {
+                        keys.remove(&code);
+                    }
+                    (EventType::KEY, code) => {
+                        keys.insert(code);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[track_caller]
+    fn expect_the_truth(&mut self) {
+        let start = Instant::now();
+        loop {
+            self.read();
+            let truth = Self::truth(&self.pad);
+            if self.state == truth {
+                return;
+            }
+            if start.elapsed() > Duration::from_secs(2) {
+                assert_eq!(self.state, truth);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 fn lines(stream: impl Read + Send + 'static) -> Receiver<(String, Instant)> {
     let (sender, receiver) = channel();
     thread::spawn(move || {
@@ -310,7 +409,7 @@ fn virtual_pad(width: i32) -> io::Result<VirtualDevice> {
         ]))?;
     for axis in [
         axis(Abs::ABS_X, 3234, 32),
-        axis(Abs::ABS_MT_SLOT, 4, 0),
+        axis(Abs::ABS_MT_SLOT, SLOTS as i32 - 1, 0),
         axis(Abs::ABS_MT_TRACKING_ID, 65535, 0),
         axis(Abs::ABS_MT_TOOL_TYPE, 2, 0),
         axis(Abs::ABS_MT_POSITION_X, width, 32),
@@ -919,4 +1018,70 @@ fn a_lost_wayland_connection_ends_rimkey_with_a_message() {
         let lost = "The connection to the Wayland session was lost.\n";
         assert!(log.ends_with(lost), "{log}");
     }
+}
+
+#[test]
+fn a_lost_wayland_connection_restores_the_touchpad_after_grab() {
+    const GLOBALS: [(&str, u32); 6] = [
+        compositor::LAYER_SHELL,
+        ("wl_compositor", 5),
+        ("wl_shm", 1),
+        ("wl_seat", 1),
+        ("xdg_wm_base", 2),
+        ("zxdg_output_manager_v1", 3),
+    ];
+    let Some(mut rig) = Rig::start() else { return };
+    rig.daemon.kill().unwrap();
+    rig.daemon.wait().unwrap();
+
+    let session = rig.folder.join("session");
+    fs::create_dir(&session).unwrap();
+    let close = compositor::start_closable(&session.join("wayland"), &GLOBALS);
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_rimkey"))
+        .arg("daemon")
+        .arg("--touchpad")
+        .arg(rig.folder.join("pad"))
+        .arg("--keyboard")
+        .arg(rig.folder.join("keyboard"))
+        .env("XDG_CONFIG_HOME", rig.folder.join("config"))
+        .env("XDG_RUNTIME_DIR", &session)
+        .env("WAYLAND_DISPLAY", "wayland")
+        .env_remove("WAYLAND_SOCKET")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let log = lines(daemon.stderr.take().unwrap());
+    let mut seen = Vec::new();
+    while let Ok((line, _)) = log.recv_timeout(TIMEOUT) {
+        if line == "ready" {
+            break;
+        }
+        seen.push(line);
+    }
+
+    let mut reader = Reader::open(&rig);
+    rig.key(ALT, true);
+    let start = Instant::now();
+    while rig.is_free() {
+        assert!(start.elapsed() < TIMEOUT);
+        thread::sleep(Duration::from_millis(5));
+    }
+    rig.frame(&[(Abs::ABS_MT_SLOT, 1)]);
+    rig.down(CANVAS);
+    rig.up();
+    thread::sleep(Duration::from_millis(50));
+
+    drop(close);
+    let status = daemon.wait().unwrap();
+    let rest: Vec<_> = log.iter().map(|(line, _)| line).collect();
+    seen.extend(rest);
+    let text = seen.join("\n");
+    assert_eq!(status.code(), Some(1), "{text}");
+    assert!(!text.contains("panicked"), "{text}");
+    assert!(
+        text.ends_with("The connection to the Wayland session was lost."),
+        "{text}"
+    );
+    assert!(rig.is_free());
+    reader.expect_the_truth();
 }
