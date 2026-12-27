@@ -56,3 +56,15 @@ pub enum Job {
         action: Action,
     },
 }
+
+#[cfg(test)]
+mod tests {
+    use super::RecordEvent;
+    use crate::engine::Phase;
+
+    #[test]
+    fn a_cancelled_touch_ends_as_cancel_and_any_other_as_lift() {
+        assert_eq!(RecordEvent::end(Phase::Cancel), RecordEvent::Cancel);
+        assert_eq!(RecordEvent::end(Phase::Up), RecordEvent::Lift);
+    }
+}
