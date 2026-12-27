@@ -83,7 +83,7 @@ The settings window taking the touchpad to collect strokes: three Samples for a 
 _Avoid_: Capture
 
 **Test shapes**:
-A Recording that shows which Shape each stroke matches and runs nothing.
+A Recording that shows which Shape each stroke matches and runs nothing. A stroke that starts on an Edge that is not Off is ignored.
 _Avoid_: Try, practice
 
 ### Overlay
