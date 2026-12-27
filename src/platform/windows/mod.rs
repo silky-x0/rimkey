@@ -341,6 +341,10 @@ pub fn pad() -> Result<Pad, String> {
 /// Windows ends the process on Ctrl+C by itself and then removes its hooks.
 pub fn exit_on_signals() {}
 
+pub fn stopped() -> impl iced::futures::Stream<Item = ()> {
+    iced::futures::stream::pending()
+}
+
 /// A window program has no console, so what it prints goes to the one it was started from.
 pub fn attach_console() {
     if !can_print() {

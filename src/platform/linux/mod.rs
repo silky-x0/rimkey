@@ -412,9 +412,12 @@ fn record(
     events: &UnboundedSender<RecordEvent>,
 ) -> io::Result<()> {
     let mut finger = None;
+    let stop = STOP.get().map(|(stop, _)| stop.as_raw_fd());
     loop {
-        let ready = poll(&[touchpad.device.as_raw_fd(), stopped], None)?;
-        if ready.contains(&stopped) {
+        let mut fds = vec![touchpad.device.as_raw_fd(), stopped];
+        fds.extend(stop);
+        let ready = poll(&fds, None)?;
+        if ready.contains(&stopped) || stop.is_some_and(|fd| ready.contains(&fd)) {
             return Ok(());
         }
         for (_, touch) in touchpad.read()? {
@@ -450,6 +453,20 @@ fn recorder_error(error: &io::Error) -> String {
 /// Size of the touchpad Rimkey uses.
 pub fn pad() -> Result<Pad, String> {
     find_touchpad(None).map(|(_, touchpad)| touchpad.pad())
+}
+
+/// Completes once a signal handled by [`exit_on_signals`] arrives.
+pub fn stopped() -> impl iced::futures::Stream<Item = ()> {
+    let (tx, rx) = unbounded();
+    if let Some((stop, _)) = STOP.get() {
+        let stop = stop.as_raw_fd();
+        thread::spawn(move || {
+            if poll(&[stop], None).is_ok() {
+                let _ = tx.unbounded_send(());
+            }
+        });
+    }
+    rx
 }
 
 /// Lets `Devices::wait` end the process on SIGTERM, SIGINT and SIGHUP, after it has released the
@@ -1036,5 +1053,140 @@ mod tests {
             block_on(events.next()),
             Some(RecordEvent::Failed(_))
         ));
+    }
+
+    #[test]
+    fn recorder_restores_the_touchpad_on_a_signal() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        if let Some(path) = std::env::var_os("RIMKEY_RECORDER_TEST_PAD") {
+            exit_on_signals();
+            let (_, touchpad) = find_touchpad(Some(Path::new(&path))).unwrap();
+            let (recorder, mut events) = Recorder::start_on(touchpad).unwrap();
+            println!("grabbed");
+            let _ = io::stdout().flush();
+            while let Some(event) = block_on(events.next()) {
+                if matches!(event, RecordEvent::Lift) {
+                    println!("lifted");
+                    let _ = io::stdout().flush();
+                }
+            }
+            drop(recorder);
+            return;
+        }
+
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            let Some((mut pad, path)) = plug_pad() else {
+                return;
+            };
+            let mut compositor = touchpad(&path);
+            let mut emit = |changes: &[(Abs, i32)]| {
+                let events: Vec<_> = changes
+                    .iter()
+                    .map(|&(axis, value)| InputEvent::new(EventType::ABSOLUTE.0, axis.0, value))
+                    .collect();
+                pad.emit(&events).unwrap();
+            };
+
+            emit(&[
+                (Abs::ABS_MT_SLOT, 1),
+                (Abs::ABS_MT_TRACKING_ID, 1),
+                (Abs::ABS_MT_TOOL_TYPE, 2),
+                (Abs::ABS_MT_POSITION_X, 100),
+                (Abs::ABS_MT_POSITION_Y, 100),
+            ]);
+            emit(&[(Abs::ABS_MT_TRACKING_ID, -1)]);
+            compositor.read().unwrap();
+
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "platform::linux::tests::recorder_restores_the_touchpad_on_a_signal",
+                    "--nocapture",
+                ])
+                .env("RIMKEY_RECORDER_TEST_PAD", &path)
+                .stdout(Stdio::piped());
+            // SAFETY: `signal` is async-signal-safe and takes no pointers.
+            unsafe {
+                command.pre_exec(|| {
+                    libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                    Ok(())
+                });
+            }
+            let mut child = command.spawn().unwrap();
+            let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+            let mut expect_line = |wanted: &str| {
+                for line in &mut stdout {
+                    if line.unwrap() == wanted {
+                        return;
+                    }
+                }
+                panic!("never saw {wanted:?}");
+            };
+            expect_line("grabbed");
+            assert!(!is_free(&path));
+
+            emit(&[
+                (Abs::ABS_MT_SLOT, 1),
+                (Abs::ABS_MT_TRACKING_ID, 2),
+                (Abs::ABS_MT_TOOL_TYPE, 0),
+                (Abs::ABS_MT_POSITION_X, 120),
+                (Abs::ABS_MT_POSITION_Y, 120),
+            ]);
+            emit(&[(Abs::ABS_MT_TRACKING_ID, -1)]);
+            expect_line("lifted");
+
+            emit(&[
+                (Abs::ABS_MT_SLOT, 0),
+                (Abs::ABS_MT_TRACKING_ID, 3),
+                (Abs::ABS_MT_TOOL_TYPE, 0),
+                (Abs::ABS_MT_POSITION_X, 200),
+                (Abs::ABS_MT_POSITION_Y, 200),
+            ]);
+            emit(&[(Abs::ABS_MT_TRACKING_ID, -1)]);
+            expect_line("lifted");
+
+            // SAFETY: child is still alive and has not been waited for.
+            assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+            let start = Instant::now();
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if start.elapsed() > Duration::from_secs(2) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("recorder did not exit on signal {signal}");
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            assert!(status.success(), "{signal}: {status}");
+            assert!(is_free(&path));
+
+            compositor.read().unwrap();
+            assert_eq!(compositor.now(), touchpad(&path).now(), "{signal}");
+
+            // Slot 1 must still be known as a finger slot and current in the compositor.
+            emit(&[
+                (Abs::ABS_MT_TRACKING_ID, 4),
+                (Abs::ABS_MT_TOOL_TYPE, 0),
+                (Abs::ABS_MT_POSITION_X, 150),
+                (Abs::ABS_MT_POSITION_Y, 150),
+            ]);
+            emit(&[(Abs::ABS_MT_TRACKING_ID, -1)]);
+            let phases: Vec<_> = compositor
+                .read()
+                .unwrap()
+                .into_iter()
+                .filter_map(|(_, input)| match input {
+                    Input::Touch { id: 4, phase, .. } => Some(phase),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(phases, [Phase::Down, Phase::Up], "{signal}");
+        }
     }
 }

@@ -37,6 +37,7 @@ struct App {
 pub fn run() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     platform::check_wayland()?;
+    platform::exit_on_signals();
     let path = Config::default_path().ok_or("there is no config folder")?;
     let boot = move || {
         let mut settings = Settings::new(path.clone(), platform::pad());
@@ -116,6 +117,10 @@ impl App {
                 self.asked_from = id;
             }
             Message::CheckTouchpad => self.settings.update(Message::Pad(platform::pad())),
+            Message::Signal => {
+                self.recorder = None;
+                return iced::exit();
+            }
             Message::Focused => {
                 let running = platform::daemon_running();
                 self.settings.update(Message::Running(running));
@@ -209,6 +214,7 @@ impl App {
         Subscription::batch([
             event::listen_with(|event, status, _| shortcut(&event, status)),
             window::close_requests().map(|_| Message::CloseRequested),
+            Subscription::run(platform::stopped).map(|()| Message::Signal),
             if self.settings.is_capturing() {
                 Subscription::run(seconds)
             } else {
