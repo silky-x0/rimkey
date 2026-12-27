@@ -35,6 +35,6 @@ pub fn input_group_warning(problem: &str) -> Option<&'static str> {
     Some(if commands.contains("60-rimkey.rules") {
         "In this group, every program you run can read all your keys.\nTo undo it, run sudo gpasswd -d $USER input, delete /etc/udev/rules.d/60-rimkey.rules and restart the computer."
     } else {
-        "In this group, every program you run can read all your keys.\nTo undo it, run sudo gpasswd -d $USER input and log out."
+        "In this group, every program you run can read all your keys.\nTo undo it, run sudo gpasswd -d $USER input and restart the computer."
     })
 }

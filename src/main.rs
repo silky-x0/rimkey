@@ -91,7 +91,10 @@ mod tests {
             formatted.contains("sudo gpasswd -d $USER input"),
             "{formatted}"
         );
-        assert!(formatted.contains("and log out."), "{formatted}");
+        assert!(
+            formatted.contains("and restart the computer."),
+            "{formatted}"
+        );
         assert!(!formatted.contains("60-rimkey.rules"), "{formatted}");
 
         let uinput = NO_UINPUT_PERMISSION;

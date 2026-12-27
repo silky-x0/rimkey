@@ -1802,11 +1802,14 @@ fn the_input_group_comes_with_a_warning_and_the_way_back() {
     rig.resize(SMALLEST);
     rig.select(Selection::Touchpad);
     let look = rig.look();
-    for text in ["sudo gpasswd -d $USER input", "log out", warning] {
+    for text in [
+        "sudo gpasswd -d $USER input",
+        "restart the computer",
+        warning,
+    ] {
         assert!(look.has(text), "{text}");
     }
     assert!(!look.has("60-rimkey.rules"));
-    assert!(!look.has("restart the computer"));
 
     let mut rig = Rig::with_file("no-warning", None, Err("No touchpad found".into()));
     rig.select(Selection::Touchpad);
