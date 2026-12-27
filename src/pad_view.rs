@@ -391,13 +391,13 @@ impl<Message> canvas::Program<Message> for Compact<'_> {
             }
         };
         match self.status {
-            _ if self.failure.is_some() => {
-                draw_failure(&mut frame, area, Vertical::Center, self.failure);
-            }
             Some(status) if let Some(readout) = Readout::of(status) => {
                 name(&readout.label);
                 let from = Point::new(area.x + area.width, area.center_y() + 28.0 * 0.65);
                 readout.draw_figure(&mut frame, from, 1.0, 28.0);
+            }
+            _ if self.failure.is_some() => {
+                draw_failure(&mut frame, area, Vertical::Center, self.failure);
             }
             Some(Status::Ran(done)) => {
                 name(done);

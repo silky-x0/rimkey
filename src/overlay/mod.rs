@@ -138,6 +138,7 @@ impl State {
                 self.touched = View::default();
                 self.changes += 1;
                 self.status = None;
+                self.failure = None;
                 self.missed = false;
             }
             Event::Hide => {
@@ -337,6 +338,59 @@ mod tests {
 
     fn failed() -> Event {
         Event::Status(Status::Failed("no player".into()))
+    }
+
+    fn is_error([r, g, _]: [u8; 3]) -> bool {
+        r > 0xb0 && g < 0xa0
+    }
+
+    #[test]
+    fn a_new_hold_clears_the_last_failure() {
+        let state = state([show(), failed(), Event::Hide, show_compact()]);
+        assert_eq!(state.failure, None);
+    }
+
+    #[test]
+    fn a_late_failure_during_a_hold_is_still_shown() {
+        let mut state = state([show_compact(), failed()]);
+        let picture = Screen::new(COMPACT_SIZE).draw(state.view::<()>());
+        assert!(
+            picture
+                .find(iced::Rectangle::with_size(COMPACT_SIZE), is_error)
+                .is_some()
+        );
+        state.handle(Event::Hide);
+        assert_eq!(state.surface(), Some(Surface::Note));
+    }
+
+    #[test]
+    fn a_failure_never_replaces_the_touched_readout() {
+        let touch = View {
+            zone: Some(Zone::Edge(Side::Right)),
+            touch: Some([99.0, 20.0]),
+            ..View::default()
+        };
+        let level = Status::Level {
+            level: crate::engine::Level::Brightness,
+            percent: 50,
+            muted: false,
+        };
+        let state = state([
+            show_compact(),
+            Event::View(touch),
+            Event::Status(level),
+            failed(),
+        ]);
+        let picture = Screen::new(COMPACT_SIZE).draw(state.view::<()>());
+        let all = iced::Rectangle::with_size(COMPACT_SIZE);
+        assert!(
+            picture.find(all, crate::headless::is_ink).is_some(),
+            "no readout drawn"
+        );
+        assert!(
+            picture.find(all, is_error).is_none(),
+            "failure over the readout"
+        );
     }
 
     #[test]
