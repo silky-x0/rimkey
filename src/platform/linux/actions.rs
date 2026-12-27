@@ -46,6 +46,7 @@ const HINTING_DESKTOPS: [&str; 2] = ["gnome-shell", "kwin_wayland"];
 pub struct Worker {
     brightness_carry: i64,
     selecting_region: Arc<AtomicBool>,
+    launcher_open: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -76,14 +77,26 @@ impl Worker {
                 Status::Seek { seconds }
             }
             Job::Run { name, action } => {
-                return act(name, action, events, &self.selecting_region);
+                return act(
+                    name,
+                    action,
+                    events,
+                    &self.selecting_region,
+                    &self.launcher_open,
+                );
             }
         };
         Ok(Some(status))
     }
 }
 
-fn act(name: String, action: Action, events: &Events, selecting: &Arc<AtomicBool>) -> Done {
+fn act(
+    name: String,
+    action: Action,
+    events: &Events,
+    selecting: &Arc<AtomicBool>,
+    launcher_open: &Arc<AtomicBool>,
+) -> Done {
     check_session(&action, why_not_usable)?;
     match action {
         Action::PlayPause => media(&["play-pause"])?,
@@ -113,7 +126,13 @@ fn act(name: String, action: Action, events: &Events, selecting: &Arc<AtomicBool
             });
             return Ok(None);
         }
-        Action::Launcher => open_launcher(&name, events)?,
+        Action::Launcher => {
+            // A launcher that is open already refuses a second copy at once.
+            if launcher_open.swap(true, Ordering::SeqCst) {
+                return Ok(None);
+            }
+            open_launcher(&name, events, launcher_open)?
+        }
         Action::Command { command } => {
             let mut shell = Command::new("sh");
             shell.args(["-c", &command]);
@@ -418,22 +437,30 @@ fn report_early_failure(
     }
 }
 
-fn open_launcher(name: &str, events: &Events) -> Result<(), String> {
+fn open_launcher(name: &str, events: &Events, open: &Arc<AtomicBool>) -> Result<(), String> {
+    let closed = || open.store(false, Ordering::SeqCst);
     for launcher in LAUNCHERS {
         let mut command = Command::new(launcher[0]);
         command.args(&launcher[1..]);
         // wofi exits with 1 on Esc as well as on errors; rofi -show drun and fuzzel (since 1.7.0)
         // exit with 0.
         let ignore = (launcher[0] == "wofi").then_some(1);
-        match launch(
-            command,
-            report_early_failure(name.to_owned(), events.clone(), ignore),
-        ) {
+        let ended = report_early_failure(name.to_owned(), events.clone(), ignore);
+        let flag = open.clone();
+        let ended = move |status: ExitStatus, ran_for: Duration| {
+            flag.store(false, Ordering::SeqCst);
+            ended(status, ran_for)
+        };
+        match launch(command, ended) {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(cannot_start(launcher[0], &error)),
+            Err(error) => {
+                closed();
+                return Err(cannot_start(launcher[0], &error));
+            }
         }
     }
+    closed();
     Err("rofi, fuzzel or wofi is not installed".into())
 }
 
@@ -1355,6 +1382,33 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         std::fs::remove_dir_all(folder).unwrap();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_second_launcher_tap_while_one_is_open_is_ignored() {
+        let programs = [(
+            "rofi",
+            "[ -e open ] && { echo already open >&2; exit 1; }; : > open
+             while [ ! -e release ]; do /bin/sleep 0.05; done",
+        )];
+        let programs = [&programs[..], &UNLOCKED].concat();
+        let test = "a_second_launcher_tap_while_one_is_open_is_ignored";
+        let Some(folder) = with_programs(test, &programs) else {
+            return;
+        };
+        let mut rig = Rig::new();
+        rig.run("Open", Action::Launcher);
+        assert_eq!(rig.status(), Status::Ran("Open".into()));
+        for _ in 0..200 {
+            if folder.join("open").exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        rig.run("Again", Action::Launcher);
+        thread::sleep(Duration::from_millis(300));
+        std::fs::write(folder.join("release"), "").unwrap();
+        assert_eq!(rig.rest(), []);
     }
 
     #[test]
