@@ -925,6 +925,59 @@ mod tests {
         assert_eq!(phases, [Phase::Down, Phase::Up]);
     }
 
+    #[test]
+    fn a_btn_touch_stuck_down_during_a_grab_is_released_safely() {
+        let Some((mut pad, path)) = plug_pad() else {
+            return;
+        };
+        let mut compositor = touchpad(&path);
+        let mut rimkey = touchpad(&path);
+        assert!(rimkey.set_grab(true).unwrap());
+
+        // A touch lands with BTN_TOUCH and BTN_TOOL_FINGER, and Rimkey drops before reading it.
+        pad.emit(&[
+            InputEvent::new(EventType::ABSOLUTE.0, Abs::ABS_MT_SLOT.0, 1),
+            InputEvent::new(EventType::ABSOLUTE.0, Abs::ABS_MT_TRACKING_ID.0, 5),
+            InputEvent::new(EventType::ABSOLUTE.0, Abs::ABS_MT_POSITION_X.0, 400),
+            InputEvent::new(EventType::ABSOLUTE.0, Abs::ABS_MT_POSITION_Y.0, 200),
+            InputEvent::new(EventType::KEY.0, KeyCode::BTN_TOUCH.0, 1),
+            InputEvent::new(EventType::KEY.0, KeyCode::BTN_TOOL_FINGER.0, 1),
+        ])
+        .unwrap();
+        drop(rimkey);
+
+        compositor.read().unwrap();
+        assert_eq!(compositor.now(), touchpad(&path).now());
+
+        // Also when BTN_TOUCH stays stuck down after the tracking id lifts before set_grab(false).
+        let mut rimkey = touchpad(&path);
+        pad.emit(&[
+            InputEvent::new(EventType::ABSOLUTE.0, Abs::ABS_MT_TRACKING_ID.0, -1),
+            InputEvent::new(EventType::KEY.0, KeyCode::BTN_TOUCH.0, 0),
+            InputEvent::new(EventType::KEY.0, KeyCode::BTN_TOOL_FINGER.0, 0),
+        ])
+        .unwrap();
+        rimkey.read().unwrap();
+        compositor.read().unwrap();
+        assert!(rimkey.set_grab(true).unwrap());
+        pad.emit(&[
+            InputEvent::new(EventType::ABSOLUTE.0, Abs::ABS_MT_TRACKING_ID.0, 6),
+            InputEvent::new(EventType::KEY.0, KeyCode::BTN_TOUCH.0, 1),
+            InputEvent::new(EventType::KEY.0, KeyCode::BTN_TOOL_FINGER.0, 1),
+        ])
+        .unwrap();
+        pad.emit(&[InputEvent::new(
+            EventType::ABSOLUTE.0,
+            Abs::ABS_MT_TRACKING_ID.0,
+            -1,
+        )])
+        .unwrap();
+        rimkey.read().unwrap();
+        assert!(rimkey.set_grab(false).unwrap());
+        compositor.read().unwrap();
+        assert_eq!(compositor.now(), touchpad(&path).now());
+    }
+
     /// Two ids in a row without a lift between them would be one too many for the compositor.
     #[test]
     fn a_palm_that_takes_the_place_of_another_during_a_grab_is_a_lift_and_a_landing() {

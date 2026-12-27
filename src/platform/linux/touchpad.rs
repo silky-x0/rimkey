@@ -224,6 +224,8 @@ impl Touchpad {
     /// write access this fails, but the touchpad must be released in any case.
     fn release(&mut self) -> io::Result<()> {
         if let Some(seen) = self.at_grab.take() {
+            // Read any unread touches or stuck keys (such as BTN_TOUCH) before restoring `seen`.
+            let _ = self.resync();
             let _ = self.write(self.back_to(&seen));
         }
         retry(|| self.device.ungrab())?;

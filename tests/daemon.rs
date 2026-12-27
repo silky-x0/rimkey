@@ -688,6 +688,45 @@ fn a_signal_in_zone_mode_leaves_the_touchpad_as_it_was() {
 }
 
 #[test]
+fn a_btn_touch_down_during_zone_mode_is_released_safely_on_signal() {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        let Some(mut rig) = Rig::start() else { return };
+        let mut compositor = Reader::open(&rig);
+        rig.enter();
+        rig.frame(&[(Abs::ABS_MT_SLOT, 2)]);
+        rig.stall();
+        let finger = [
+            InputEvent::new(EventType::ABSOLUTE.0, Abs::ABS_MT_TRACKING_ID.0, 9),
+            InputEvent::new(
+                EventType::ABSOLUTE.0,
+                Abs::ABS_MT_POSITION_X.0,
+                (PLAY_PAUSE[0] * UNITS_PER_MM) as i32,
+            ),
+            InputEvent::new(
+                EventType::ABSOLUTE.0,
+                Abs::ABS_MT_POSITION_Y.0,
+                (PLAY_PAUSE[1] * UNITS_PER_MM) as i32,
+            ),
+            InputEvent::new(EventType::KEY.0, KeyCode::BTN_TOUCH.0, 1),
+            InputEvent::new(EventType::KEY.0, KeyCode::BTN_TOOL_FINGER.0, 1),
+        ];
+        rig.pad.as_mut().unwrap().emit(&finger).unwrap();
+        rig.signal(signal);
+        rig.signal(libc::SIGCONT);
+        assert!(rig.daemon.wait().unwrap().success());
+        assert!(rig.is_free());
+        compositor.expect_the_truth();
+        rig.up();
+        rig.button(KeyCode::BTN_TOUCH, false);
+        rig.button(KeyCode::BTN_TOOL_FINGER, false);
+        rig.down(CANVAS);
+        rig.button(KeyCode::BTN_TOUCH, true);
+        rig.button(KeyCode::BTN_TOOL_FINGER, true);
+        compositor.expect_the_truth();
+    }
+}
+
+#[test]
 fn only_the_touchpad_is_opened_for_writing() {
     let Some(rig) = Rig::start() else { return };
     let process = PathBuf::from(format!("/proc/{}", rig.daemon.id()));
