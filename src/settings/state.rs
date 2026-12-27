@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::ops::RangeInclusive;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::config::{
     self, Action, BUTTON_COUNT, Behavior, Button, Color, Config, Edge, Edges, MAX_SAMPLE_POINTS,
@@ -52,10 +52,20 @@ pub struct Settings {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum DiskFile {
+pub(super) enum DiskFile {
     Missing,
     Bytes(Vec<u8>),
     Unreadable,
+}
+
+impl DiskFile {
+    pub(super) fn read(path: &Path) -> Self {
+        match fs::read(path) {
+            Ok(bytes) => DiskFile::Bytes(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => DiskFile::Missing,
+            Err(_) => DiskFile::Unreadable,
+        }
+    }
 }
 
 /// Text being typed. It reaches the draft only while it is valid.
@@ -349,11 +359,7 @@ impl Settings {
     }
 
     fn disk_file(&self) -> DiskFile {
-        match fs::read(&self.path) {
-            Ok(bytes) => DiskFile::Bytes(bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => DiskFile::Missing,
-            Err(_) => DiskFile::Unreadable,
-        }
+        DiskFile::read(&self.path)
     }
 
     fn load(&mut self) {

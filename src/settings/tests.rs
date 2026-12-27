@@ -2300,3 +2300,39 @@ fn hunt_checking_for_the_touchpad_again_keeps_the_samples_until_it_records_on() 
     assert_eq!((kept(&rig), rig.app.settings.pad), (Some(1), other));
     assert!(rig.app.recorder.is_some() && rig.app.settings.is_capturing());
 }
+
+fn changed_within(
+    events: &mut iced::futures::channel::mpsc::UnboundedReceiver<Message>,
+    time: Duration,
+) -> bool {
+    let end = std::time::Instant::now() + time;
+    while std::time::Instant::now() < end {
+        while let Ok(message) = events.try_recv() {
+            if matches!(message, Message::FileChanged) {
+                return true;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+#[test]
+fn a_config_that_turns_unreadable_counts_as_changed() {
+    let folder =
+        std::env::temp_dir().join(format!("rimkey-watch-{}-unreadable", std::process::id()));
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("config.toml");
+    let running: fn() -> bool = || false;
+    let mut events = watch(&(path.clone(), running));
+    assert!(
+        changed_within(&mut events, Duration::from_secs(2)),
+        "missing at first"
+    );
+    fs::create_dir(&path).unwrap();
+    let changed = changed_within(&mut events, Duration::from_secs(4));
+    drop(events);
+    fs::remove_dir_all(&folder).unwrap();
+    assert!(changed, "missing turned unreadable without a change");
+}

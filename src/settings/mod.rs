@@ -6,7 +6,6 @@ mod view;
 mod windows;
 
 use std::any::Any;
-use std::fs;
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
@@ -20,7 +19,7 @@ use iced::{Element, Event, Size, Subscription, Task, clipboard, event, task, win
 use crate::config::Config;
 use crate::pad_view;
 use crate::platform::{self, RecordEvent, Recorder};
-use state::{Message, Selection, Settings};
+use state::{DiskFile, Message, Selection, Settings};
 
 /// Holds the touchpad until dropped.
 type Hold = Box<dyn Any>;
@@ -274,9 +273,9 @@ fn watch((path, running): &(PathBuf, fn() -> bool)) -> UnboundedReceiver<Message
             if was_running.replace(is_running) != Some(is_running) {
                 let _ = tx.unbounded_send(Message::Running(is_running));
             }
-            let read = Some(fs::read(&path).ok());
-            if read != text {
-                text = read;
+            let read = DiskFile::read(&path);
+            if text.as_ref() != Some(&read) {
+                text = Some(read);
                 let _ = tx.unbounded_send(Message::FileChanged);
             }
             thread::sleep(Duration::from_secs(1));
