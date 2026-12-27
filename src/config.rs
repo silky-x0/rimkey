@@ -1,7 +1,7 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, RandomState};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::ops::RangeInclusive;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -811,8 +811,12 @@ impl Config {
     /// A missing file gives the defaults. The result is valid for `pad`.
     pub fn load(path: &Path, pad: Pad) -> Result<Self, ConfigError> {
         let read = || {
-            let (partial, text): (PartialConfig, Option<String>) = match fs::read(path) {
-                Ok(bytes) => {
+            let (partial, text): (PartialConfig, Option<String>) = match File::open(path) {
+                Ok(mut file) => {
+                    #[cfg(unix)]
+                    only_yours(path, &file)?;
+                    let mut bytes = Vec::new();
+                    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
                     let text = String::from_utf8(bytes).map_err(|e| {
                         let valid = &e.as_bytes()[..e.utf8_error().valid_up_to()];
                         let prefix = std::str::from_utf8(valid).unwrap_or("");
@@ -1085,6 +1089,35 @@ fn in_range<T: PartialOrd + fmt::Display>(
     }
     let (min, max) = range.into_inner();
     Err(format!("{name} is {value}, must be from {min} to {max}"))
+}
+
+/// Like ssh with its config: whoever may change the file may put commands in it.
+#[cfg(unix)]
+fn only_yours(path: &Path, file: &File) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: the call has no requirements.
+    let me = unsafe { libc::geteuid() };
+    let target = follow_symlinks(path).map_err(|e| e.to_string())?;
+    let link = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    let opened = file.metadata().map_err(|e| e.to_string())?;
+    for (named, metadata) in [(path, &link), (&target, &opened)] {
+        if metadata.uid() != me {
+            return Err(format!(
+                "{} belongs to another user, who could put commands in it. Make it yours with: \
+                 sudo chown $USER {}",
+                named.display(),
+                named.display()
+            ));
+        }
+    }
+    if opened.mode() & 0o022 != 0 {
+        return Err(format!(
+            "Other users may change {}, and so put commands in it. Fix it with: chmod go-w {}",
+            target.display(),
+            target.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Unlike `fs::canonicalize`, this also works when the final target does not exist yet.
@@ -1641,6 +1674,44 @@ mod tests {
             .map(|e| e.file_name())
             .collect();
         assert_eq!(left.len(), 3, "{left:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_others_may_change_is_refused() {
+        let dir = TempDir::new("others");
+        fs::write(dir.file(), "overlay_delay_ms = 7").unwrap();
+        for mode in [0o620, 0o602, 0o666] {
+            fs::set_permissions(dir.file(), fs::Permissions::from_mode(mode)).unwrap();
+            let problem = Config::load(&dir.file(), PAD).unwrap_err().problem;
+            let fix = format!("chmod go-w {}", dir.file().display());
+            assert!(problem.contains(&fix), "{mode:o}: {problem}");
+        }
+        for mode in [0o600, 0o644, 0o400] {
+            fs::set_permissions(dir.file(), fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(Config::load(&dir.file(), PAD).unwrap().overlay_delay_ms, 7);
+        }
+
+        let real = dir.0.join("real.toml");
+        fs::rename(dir.file(), &real).unwrap();
+        std::os::unix::fs::symlink(&real, dir.file()).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o664)).unwrap();
+        let problem = Config::load(&dir.file(), PAD).unwrap_err().problem;
+        assert!(
+            problem.contains(&format!("chmod go-w {}", real.display())),
+            "{problem}"
+        );
+
+        // SAFETY: the call has no requirements.
+        if unsafe { libc::geteuid() } != 0 {
+            fs::remove_file(dir.file()).unwrap();
+            std::os::unix::fs::symlink("/etc/passwd", dir.file()).unwrap();
+            let problem = Config::load(&dir.file(), PAD).unwrap_err().problem;
+            assert!(
+                problem.contains("/etc/passwd belongs to another user"),
+                "{problem}"
+            );
+        }
     }
 
     #[cfg(unix)]
