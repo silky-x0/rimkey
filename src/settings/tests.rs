@@ -1545,6 +1545,29 @@ fn an_off_edge_never_blocks_saving_or_opens_on_show() {
 }
 
 #[test]
+fn too_little_room_for_the_canvas_names_only_the_edges_that_are_on() {
+    let mut rig = Rig::new("off-room");
+    rig.select(Selection::Edge(Side::Left));
+    rig.send(Message::Enabled(false));
+    rig.select(Selection::Edge(Side::Right));
+    rig.send(Message::SizeText("90".into()));
+    assert_eq!(rig.app.settings.problems(), []);
+    let small = Pad {
+        width_mm: 60.0,
+        ..PAD
+    };
+    rig.send(Message::Pad(Ok(small)));
+    rig.select(Selection::Shapes);
+    let look = rig.look();
+    let said = "Cannot save: Right edge size, the right edge leaves 0.0 mm for the canvas";
+    assert!(look.has(said));
+    assert!(!look.has("left and right"));
+    rig.press("Show");
+    assert_eq!(rig.app.settings.selection, Selection::Edge(Side::Right));
+    assert_eq!(rig.focused(), Some(Id::new("Width")));
+}
+
+#[test]
 fn a_reverted_edge_that_is_off_shows_no_button() {
     let mut rig = Rig::with_file(
         "revert-off",

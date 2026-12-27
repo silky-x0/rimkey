@@ -930,16 +930,31 @@ impl Settings {
             }
         }
         let canvas = Layout::new(&self.draft.edges, self.pad).canvas();
-        for (sides, names, room) in [
-            ([Side::Left, Side::Right], "Left and right", canvas.width()),
-            ([Side::Top, Side::Bottom], "Top and bottom", canvas.height()),
+        for (sides, both, room) in [
+            (
+                [Side::Left, Side::Right],
+                "Left and right together leave",
+                canvas.width(),
+            ),
+            (
+                [Side::Top, Side::Bottom],
+                "Top and bottom together leave",
+                canvas.height(),
+            ),
         ] {
-            if room < MIN_CANVAS_MM {
+            let on: Vec<Side> = sides
+                .into_iter()
+                .filter(|&side| self.draft.edges.get(side).enabled)
+                .collect();
+            if room < MIN_CANVAS_MM && !on.is_empty() {
                 let room = room.max(0.0);
-                let text = format!(
-                    "{names} together leave {room:.1} mm for the canvas, which needs {MIN_CANVAS_MM} mm"
-                );
-                for side in sides {
+                let names = match on[..] {
+                    [side] => format!("The {} edge leaves", format!("{side:?}").to_lowercase()),
+                    _ => both.into(),
+                };
+                let text =
+                    format!("{names} {room:.1} mm for the canvas, which needs {MIN_CANVAS_MM} mm");
+                for side in on {
                     add(Field::Size(side), text.clone());
                 }
             }
