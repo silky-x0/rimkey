@@ -216,7 +216,7 @@ systemctl --user restart rimkey.service
 
 If your compositor starts Rimkey, run `pkill -f 'rimkey daemon'` and start it again, or log out and back in, instead of the last two commands.
 
-`make uninstall` stops Rimkey and removes what `make install` added. It leaves your settings in `~/.config/rimkey`. The permission from step 1 also stays until you [undo it](#undo-the-permission).
+`make uninstall` disables and stops the `rimkey.service` systemd user service, then removes what `make install` added. It leaves your settings in `~/.config/rimkey`. The permission from step 1 also stays until you [undo it](#undo-the-permission). If your compositor started Rimkey, `make uninstall` does not stop that copy: run `pkill -f 'rimkey daemon'`. The line you added to your compositor config stays too.
 
 ## Install on Windows
 
