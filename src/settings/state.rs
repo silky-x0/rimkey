@@ -2,13 +2,13 @@
 
 use std::fs;
 use std::ops::RangeInclusive;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::config::{
     self, Action, BUTTON_COUNT, Behavior, Button, Color, Config, Edge, Edges, MAX_SAMPLE_POINTS,
     MIN_CANVAS_MM, Shape, TriggerKey,
 };
-use crate::geometry::{Layout, Pad, Point, Side};
+use crate::geometry::{Layout, Pad, Point, Side, Zone};
 use crate::overlay::Status;
 use crate::platform::RecordEvent;
 use crate::shapes;
@@ -36,8 +36,8 @@ pub struct Settings {
     pub running: bool,
     /// Why the config file could not be read. Nothing is saved while this is set.
     pub broken: Option<String>,
-    /// The text of the file when it was last read or written.
-    file: Option<String>,
+    /// What was in the file when it was last read or written.
+    file: DiskFile,
     pub saved: Config,
     pub draft: Config,
     pub delay_text: String,
@@ -49,6 +49,23 @@ pub struct Settings {
     pub question: Option<Question>,
     pub notice: Option<Notice>,
     pub closing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DiskFile {
+    Missing,
+    Bytes(Vec<u8>),
+    Unreadable,
+}
+
+impl DiskFile {
+    pub(super) fn read(path: &Path) -> Self {
+        match fs::read(path) {
+            Ok(bytes) => DiskFile::Bytes(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => DiskFile::Missing,
+            Err(_) => DiskFile::Unreadable,
+        }
+    }
 }
 
 /// Text being typed. It reaches the draft only while it is valid.
@@ -115,6 +132,7 @@ pub struct Recording {
     pub stroke: Vec<Point>,
     pub idle_seconds: u8,
     pub too_short: bool,
+    pub needs_touchpad: bool,
     /// What the Overlay would say to each stroke of a test.
     pub results: Vec<Status>,
     /// What speaks against the finished Samples.
@@ -129,6 +147,7 @@ impl Recording {
             stroke: Vec::new(),
             idle_seconds: 0,
             too_short: false,
+            needs_touchpad: false,
             results: Vec::new(),
             warnings: Vec::new(),
         }
@@ -137,6 +156,10 @@ impl Recording {
     /// All Samples are drawn and wait for an answer. The touchpad is free again.
     pub fn is_complete(&self) -> bool {
         self.take != Take::Try && self.strokes.len() == SAMPLES
+    }
+
+    fn holds_touchpad(&self) -> bool {
+        !self.is_complete() && !self.needs_touchpad
     }
 }
 
@@ -196,8 +219,9 @@ pub enum Message {
     Redo,
     Accept,
     Unfocused,
-    Focused,
     Running(bool),
+    /// The config file may have changed outside this window.
+    FileChanged,
     CopyCommand,
     CheckTouchpad,
     Pad(Result<Pad, String>),
@@ -320,7 +344,7 @@ impl Settings {
             pad,
             pad_problem,
             broken: None,
-            file: None,
+            file: DiskFile::Missing,
             delay_text: String::new(),
             edge_texts: Side::ALL.map(|side| config.edges.get(side).text()),
             shape_commands: Vec::new(),
@@ -335,12 +359,12 @@ impl Settings {
         settings
     }
 
-    fn text_on_disk(&self) -> Option<String> {
-        fs::read_to_string(&self.path).ok()
+    fn disk_file(&self) -> DiskFile {
+        DiskFile::read(&self.path)
     }
 
     fn load(&mut self) {
-        self.file = self.text_on_disk();
+        self.file = self.disk_file();
         let mut loaded = Config::load(&self.path, self.pad);
         // The size of the touchpad is only a guess then, and so is a problem with it.
         if self.pad_problem.is_some()
@@ -357,6 +381,17 @@ impl Settings {
                 self.set_draft(config);
             }
             Err(error) => self.broken = Some(without_code(&error.problem).into()),
+        }
+    }
+
+    /// Reads the file again, unless that would lose what was done in this window.
+    fn file_changed(&mut self) {
+        if self.disk_file() != self.file
+            && self.question.is_none()
+            && self.recording.is_none()
+            && !self.is_unsaved()
+        {
+            self.load();
         }
     }
 
@@ -392,11 +427,14 @@ impl Settings {
                 let reload = pad != self.pad && (self.broken.is_some() || !self.changed());
                 self.pad = pad;
                 self.pad_problem = None;
+                if let Some(recording) = &mut self.recording {
+                    recording.needs_touchpad = false;
+                }
                 self.keep_selection();
                 self.notice = Some(Notice::Done("Touchpad found".into()));
                 if reload {
                     self.load();
-                } else if self.text_on_disk() == self.file
+                } else if self.disk_file() == self.file
                     && let Ok(config) = Config::load(&self.path, pad)
                 {
                     // The defaults of missing settings depend on the size.
@@ -414,15 +452,14 @@ impl Settings {
 
     /// The shell commands in the touchpad problem, which are its indented lines.
     pub fn commands(&self) -> Option<String> {
-        let lines = self.pad_problem.as_deref()?.lines();
-        let commands: Vec<_> = lines.filter_map(|line| line.strip_prefix("  ")).collect();
-        (!commands.is_empty()).then(|| commands.join("\n"))
+        self.pad_problem.as_deref().and_then(crate::words::commands)
     }
 
     pub fn update(&mut self, message: Message) {
         match message {
             Message::Running(running) => return self.running = running,
             Message::Pad(pad) => return self.pad_checked(pad),
+            Message::FileChanged => return self.file_changed(),
             _ => {}
         }
         // While the file is broken there is no draft to change, only the choice to replace it.
@@ -482,6 +519,7 @@ impl Settings {
                     }
                     recording.too_short = false;
                     recording.idle_seconds = 0;
+                    recording.needs_touchpad = false;
                 }
                 return;
             }
@@ -517,7 +555,6 @@ impl Settings {
             Message::FocusNext
             | Message::FocusPrevious
             | Message::ScrollToFocus(_)
-            | Message::Focused
             | Message::From(..)
             | Message::CheckTouchpad
             | Message::Signal => return,
@@ -707,7 +744,9 @@ impl Settings {
 
     /// Whether the touchpad belongs to a recording.
     pub fn is_capturing(&self) -> bool {
-        self.recording.as_ref().is_some_and(|r| !r.is_complete())
+        self.recording
+            .as_ref()
+            .is_some_and(Recording::holds_touchpad)
     }
 
     fn recorded(&mut self, event: RecordEvent) {
@@ -722,15 +761,33 @@ impl Settings {
                 recording.stroke.push(point);
             }
             RecordEvent::Failed(problem) => {
-                self.recording = None;
-                self.notice = Some(Notice::Problem(format!(
-                    "Recording failed: {}",
-                    without_code(&problem)
-                )));
+                if recording.strokes.is_empty() {
+                    self.recording = None;
+                    self.notice = Some(Notice::Problem(format!(
+                        "Recording failed: {}",
+                        without_code(&problem)
+                    )));
+                } else {
+                    recording.stroke.clear();
+                    recording.too_short = false;
+                    recording.needs_touchpad = true;
+                    self.notice = Some(Notice::Problem(without_code(&problem).into()));
+                }
+            }
+            RecordEvent::Cancel => {
+                recording.stroke.clear();
+                recording.too_short = false;
             }
             RecordEvent::Lift => {
                 // Thinning shortens a stroke a little, and the file gets the thinned one.
                 let stroke = thinned(std::mem::take(&mut recording.stroke));
+                let on_canvas = stroke.first().is_some_and(|&first| {
+                    Layout::new(&self.draft.edges, self.pad).zone_at(first) == Zone::Canvas
+                });
+                if recording.take == Take::Try && !on_canvas {
+                    recording.too_short = false;
+                    return;
+                }
                 recording.too_short = shapes::length(&stroke) < shapes::MIN_LENGTH_MM;
                 if recording.too_short {
                     return;
@@ -778,7 +835,7 @@ impl Settings {
     }
 
     fn second_passed(&mut self) {
-        let Some(recording) = self.recording.as_mut().filter(|r| !r.is_complete()) else {
+        let Some(recording) = self.recording.as_mut().filter(|r| r.holds_touchpad()) else {
             return;
         };
         if recording.stroke.is_empty() {
@@ -804,10 +861,9 @@ impl Settings {
         if !self.changed() || !self.problems().is_empty() {
             return;
         }
-        if self.text_on_disk() == self.file {
-            self.write();
-        } else {
-            self.question = Some(Question::Overwrite);
+        match self.disk_file() {
+            disk if disk != DiskFile::Unreadable && disk == self.file => self.write(),
+            _ => self.question = Some(Question::Overwrite),
         }
     }
 
@@ -815,7 +871,7 @@ impl Settings {
         match self.draft.save(&self.path, self.pad) {
             Ok(()) => {
                 self.broken = None;
-                self.file = self.text_on_disk();
+                self.file = self.disk_file();
                 self.saved = self.draft.clone();
                 let text = match self.pad_problem {
                     Some(_) => "Saved, but the sizes are not checked against your touchpad",
@@ -841,12 +897,25 @@ impl Settings {
         }
         for side in Side::ALL {
             let edge = self.draft.edges.get(side);
+            if !edge.enabled {
+                continue;
+            }
             let text = &self.edge_texts[side as usize];
             let largest = largest_size(&self.draft.edges, side, self.pad);
-            if let Err(text) = decimal(&text.size, *config::EDGE_SIZE_MM.start()..=largest) {
+            let size = if text.size == one_decimal(edge.size_mm) {
+                in_range(Some(edge.size_mm), *config::EDGE_SIZE_MM.start()..=largest)
+            } else {
+                decimal(&text.size, *config::EDGE_SIZE_MM.start()..=largest)
+            };
+            if let Err(text) = size {
                 add(Field::Size(side), text);
             }
-            if let Err(text) = decimal(&text.sensitivity, config::SENSITIVITY) {
+            let sensitivity = if text.sensitivity == one_decimal(edge.sensitivity) {
+                in_range(Some(edge.sensitivity), config::SENSITIVITY)
+            } else {
+                decimal(&text.sensitivity, config::SENSITIVITY)
+            };
+            if let Err(text) = sensitivity {
                 add(Field::Sensitivity(side), text);
             }
             if Color::try_from(text.color.clone()).is_err() {
@@ -869,16 +938,31 @@ impl Settings {
             }
         }
         let canvas = Layout::new(&self.draft.edges, self.pad).canvas();
-        for (sides, names, room) in [
-            ([Side::Left, Side::Right], "Left and right", canvas.width()),
-            ([Side::Top, Side::Bottom], "Top and bottom", canvas.height()),
+        for (sides, both, room) in [
+            (
+                [Side::Left, Side::Right],
+                "Left and right together leave",
+                canvas.width(),
+            ),
+            (
+                [Side::Top, Side::Bottom],
+                "Top and bottom together leave",
+                canvas.height(),
+            ),
         ] {
-            if room < MIN_CANVAS_MM {
+            let on: Vec<Side> = sides
+                .into_iter()
+                .filter(|&side| self.draft.edges.get(side).enabled)
+                .collect();
+            if room < MIN_CANVAS_MM && !on.is_empty() {
                 let room = room.max(0.0);
-                let text = format!(
-                    "{names} together leave {room:.1} mm for the canvas, which needs {MIN_CANVAS_MM} mm"
-                );
-                for side in sides {
+                let names = match on[..] {
+                    [side] => format!("The {} edge leaves", format!("{side:?}").to_lowercase()),
+                    _ => both.into(),
+                };
+                let text =
+                    format!("{names} {room:.1} mm for the canvas, which needs {MIN_CANVAS_MM} mm");
+                for side in on {
                     add(Field::Size(side), text.clone());
                 }
             }
@@ -901,7 +985,7 @@ impl Settings {
     }
 
     fn show(&mut self, field: Field) {
-        self.selection = match field {
+        let selection = match field {
             Field::Delay | Field::Other => return,
             Field::Size(side)
             | Field::Sensitivity(side)
@@ -909,7 +993,14 @@ impl Settings {
             | Field::Seek(side) => Selection::Edge(side),
             Field::Command(side, i) => Selection::Button(side, i),
             Field::ShapeName(i) | Field::ShapeCommand(i) => Selection::Shape(i),
+        };
+        if selection
+            .side()
+            .is_some_and(|side| !self.draft.edges.get(side).enabled)
+        {
+            return;
         }
+        self.selection = selection;
     }
 }
 
@@ -984,12 +1075,15 @@ fn one_decimal(value: f32) -> String {
     format!("{value:.1}")
 }
 
-fn decimal(text: &str, range: RangeInclusive<f32>) -> Result<f32, String> {
-    let value = text.trim().replace(',', ".").parse().ok();
+fn in_range(value: Option<f32>, range: RangeInclusive<f32>) -> Result<f32, String> {
     value.filter(|value| range.contains(value)).ok_or_else(|| {
         let (min, max) = range.into_inner();
         format!("Write a number from {min} to {max}")
     })
+}
+
+fn decimal(text: &str, range: RangeInclusive<f32>) -> Result<f32, String> {
+    in_range(text.trim().replace(',', ".").parse().ok(), range)
 }
 
 /// Sliders give values such as 1.1000001.
@@ -1298,10 +1392,13 @@ mod tests {
         assert_eq!(settings.selection, Selection::Shape(3));
         settings.update(Message::ShapeName("Cup".into()));
 
+        let on_canvas = |stroke: &[Point]| -> Vec<Point> {
+            stroke.iter().map(|p| [p[0] + 20.0, p[1] + 15.0]).collect()
+        };
         rig.send([Message::Record(Take::Try)]);
-        rig.draw(&cup());
-        rig.draw(&[[0.0, 0.0], [30.0, 0.0]]);
-        let settings = rig.draw(&tick());
+        rig.draw(&on_canvas(&cup()));
+        rig.draw(&[[20.0, 15.0], [50.0, 15.0]]);
+        let settings = rig.draw(&on_canvas(&tick()));
         assert!(settings.is_capturing());
         let expected = [
             Status::Ran("Cup".into()),
@@ -1699,5 +1796,78 @@ mod tests {
         let settings = rig.send([Message::Resize(Side::Right, 5.0)]);
         assert_eq!(settings.problems(), []);
         assert_eq!(settings.draft.edges.left.size_mm, 80.0);
+    }
+
+    #[test]
+    fn a_cancelled_stroke_is_discarded_in_recording_and_test() {
+        let mut rig = Rig::new("cancel-stroke");
+        let cancel = |rig: &mut Rig, stroke: &[Point]| {
+            let points = stroke.iter().map(|&point| RecordEvent::Point(point));
+            let events: Vec<_> = points.chain([RecordEvent::Cancel]).collect();
+            rig.send(events.into_iter().map(Message::Recorder));
+        };
+
+        rig.send([Message::Record(Take::NewShape)]);
+        cancel(&mut rig, &cup());
+        let recording = rig.settings.recording.as_ref().unwrap();
+        assert_eq!(recording.strokes, Vec::<Vec<Point>>::new());
+        assert!(recording.stroke.is_empty());
+        // A real stroke afterwards does not carry any points from the cancelled one.
+        rig.draw(&cup());
+        assert_eq!(
+            rig.settings.recording.as_ref().unwrap().strokes,
+            vec![cup()]
+        );
+
+        rig.send([Message::Escape, Message::Record(Take::Try)]);
+        let on_canvas: Vec<Point> = tick().iter().map(|p| [35.0 + p[0], 15.0 + p[1]]).collect();
+        cancel(&mut rig, &on_canvas);
+        let recording = rig.settings.recording.as_ref().unwrap();
+        assert_eq!(recording.strokes, Vec::<Vec<Point>>::new());
+        assert_eq!(recording.results, []);
+        assert!(recording.stroke.is_empty());
+    }
+
+    /// A tick small enough to fit into the right Edge Zone (x >= 89 on PAD).
+    #[test]
+    fn a_test_stroke_on_an_edge_matches_no_shape() {
+        let mut rig = Rig::new("edge-stroke");
+        let stroke: Vec<Point> = tick()
+            .iter()
+            .map(|p| [90.0 + p[0] * 0.4, 20.0 + p[1] * 0.4])
+            .collect();
+        let layout = Layout::new(&rig.settings.draft.edges, PAD);
+        let zone = layout.zone_at(stroke[0]);
+        assert_eq!(zone, crate::geometry::Zone::Edge(Side::Right));
+        rig.send([Message::Record(Take::Try)]);
+        rig.draw(&stroke);
+        let results = &rig.settings.recording.as_ref().unwrap().results;
+        assert_eq!(results, &[], "the daemon adjusts the volume here");
+    }
+
+    #[test]
+    fn a_size_that_loads_has_no_problem_in_the_window() {
+        let rig = Rig::with_file(
+            "loads",
+            Some("[edges.left]\nsize_mm = 78.46\n[edges.right]\nsize_mm = 12.5\n"),
+        );
+        Config::load(&rig.settings.path, PAD).unwrap();
+        let problems: Vec<_> = rig
+            .settings
+            .problems()
+            .into_iter()
+            .map(|p| p.text)
+            .collect();
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
+    fn save_asks_before_replacing_a_file_it_cannot_read() {
+        let mut rig = Rig::new("unread");
+        let theirs = b"# caf\xe9\noverlay_delay_ms = 3\n";
+        fs::write(&rig.settings.path, theirs).unwrap();
+        rig.send([Message::Delay("300".into()), Message::Save]);
+        let after = fs::read(&rig.settings.path).unwrap();
+        assert_eq!(after, theirs, "replaced without a question");
     }
 }

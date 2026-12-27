@@ -24,12 +24,29 @@ use crate::config::Action;
 use crate::engine::Level;
 use crate::geometry::Point;
 
+pub const NO_INPUT_PERMISSION: &str = "Rimkey may not read the touchpad and keyboard. Run\n  \
+     sudo usermod -aG input $USER\nthen log out and back in.";
+pub const NO_UINPUT_PERMISSION: &str = "Rimkey may not use /dev/uinput. Run\n  \
+     echo 'KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\", OPTIONS+=\"static_node=uinput\"' | sudo tee /etc/udev/rules.d/60-rimkey.rules\n  \
+     sudo usermod -aG input $USER\nthen restart the computer.";
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecordEvent {
     Point(Point),
     /// The finger lifted, so the stroke is complete.
     Lift,
+    /// The touchpad cancelled the touch, e.g. for a palm.
+    Cancel,
     Failed(String),
+}
+
+impl RecordEvent {
+    pub(crate) fn end(phase: crate::engine::Phase) -> Self {
+        match phase {
+            crate::engine::Phase::Cancel => Self::Cancel,
+            _ => Self::Lift,
+        }
+    }
 }
 
 /// Work for `Actions`.
@@ -47,4 +64,16 @@ pub enum Job {
         name: String,
         action: Action,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RecordEvent;
+    use crate::engine::Phase;
+
+    #[test]
+    fn a_cancelled_touch_ends_as_cancel_and_any_other_as_lift() {
+        assert_eq!(RecordEvent::end(Phase::Cancel), RecordEvent::Cancel);
+        assert_eq!(RecordEvent::end(Phase::Up), RecordEvent::Lift);
+    }
 }

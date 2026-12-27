@@ -211,7 +211,8 @@ impl<Message> Widget<Message, Theme, Renderer> for Focus<'_, Message> {
                 Some((frame, radius)) => {
                     let frame = frame + Vector::new(bounds.x, bounds.y);
                     // Leaves the text of a low Button free.
-                    (frame, (frame.height / 4.0).min(FRAME), radius)
+                    let thick = ((frame.height.min(frame.width) - 12.0) / 2.0).clamp(1.0, FRAME);
+                    (frame, thick, radius)
                 }
                 None => (bounds.expand(RING_GAP), 2.0, border::radius(6.0 + RING_GAP)),
             };

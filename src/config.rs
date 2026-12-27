@@ -481,10 +481,12 @@ impl Config {
                         buttons.len(),
                         BUTTON_COUNT,
                     )?;
-                    for button in buttons {
-                        button
-                            .action
-                            .validate(&format!("{name} button {:?}", button.label))?;
+                    if edge.enabled {
+                        for button in buttons {
+                            button
+                                .action
+                                .validate(&format!("{name} button {:?}", button.label))?;
+                        }
                     }
                 }
             }

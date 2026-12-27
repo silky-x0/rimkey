@@ -14,7 +14,8 @@ use crate::headless::{Picture, RIGHT_TO_LEFT, Screen, is_ink};
 use crate::pad_view::{
     ERROR, FLAT, INK, KEY, MONO, RAISED, REST, SANS, SECONDARY, TRACK, WHITE, shorten, text_width,
 };
-use state::{BehaviorKind, Question, SAMPLES, Take};
+use crate::platform::{NO_INPUT_PERMISSION, NO_UINPUT_PERMISSION};
+use state::{BehaviorKind, Notice, Question, SAMPLES, Take};
 
 const PAD: Pad = Pad {
     width_mm: 101.0,
@@ -291,6 +292,68 @@ fn losing_the_focus_ends_a_recording_and_frees_the_touchpad() {
         end(&mut rig);
         assert!(!is_held() && !rig.app.settings.is_capturing(), "{name}");
     }
+}
+
+#[test]
+fn the_window_follows_the_daemon_and_the_file_while_it_keeps_the_focus() {
+    use iced::futures::FutureExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static RUNNING: AtomicBool = AtomicBool::new(true);
+    let mut rig = Rig::new("watch");
+    let path = rig.app.settings.path.clone();
+    let mut watch = watch(&(path.clone(), || RUNNING.load(Ordering::Relaxed)));
+    let mut next = |rig: &mut Rig| {
+        let message = iced::futures::executor::block_on(watch.next()).unwrap();
+        let name = format!("{message:?}");
+        rig.send(message);
+        name
+    };
+    let write = |text: &str| {
+        let whole = path.with_extension("new");
+        fs::write(&whole, text).unwrap();
+        fs::rename(whole, &path).unwrap();
+    };
+    assert_eq!(next(&mut rig), "Running(true)");
+    assert_eq!(next(&mut rig), "FileChanged");
+    assert!(rig.look().has("Running"));
+
+    RUNNING.store(false, Ordering::Relaxed);
+    assert_eq!(next(&mut rig), "Running(false)");
+    assert!(rig.look().has("Not running"));
+
+    write("trigger_key = 7");
+    assert_eq!(next(&mut rig), "FileChanged");
+    let look = rig.look();
+    assert!(rig.app.settings.broken.is_some());
+    assert!(look.has("cannot read its config file") && !look.has("To start it"));
+
+    write("overlay_delay_ms = 300");
+    assert_eq!(next(&mut rig), "FileChanged");
+    assert!(rig.app.settings.broken.is_none());
+    assert_eq!(rig.app.settings.draft.overlay_delay_ms, 300);
+
+    // What was typed here stays, and Save asks before it replaces the file.
+    rig.send(Message::Delay("400".into()));
+    write("overlay_delay_ms = 500");
+    assert_eq!(next(&mut rig), "FileChanged");
+    assert_eq!(rig.app.settings.draft.overlay_delay_ms, 400);
+
+    // Nothing to say, so nothing to draw.
+    thread::sleep(Duration::from_millis(2500));
+    let mut watch = watch;
+    assert!(watch.next().now_or_never().is_none());
+}
+
+#[test]
+fn not_running_says_how_to_start_rimkey_however_it_is_started() {
+    let mut rig = Rig::new("how-to-start");
+    rig.app.settings.running = false;
+    let how = if cfg!(windows) {
+        "open Rimkey from the Start menu"
+    } else {
+        "run rimkey daemon, or see Start at login in the README"
+    };
+    assert!(rig.look().has(&format!("Not running. To start it, {how}")));
 }
 
 #[test]
@@ -780,6 +843,16 @@ fn states() -> Vec<(&'static str, Rig)> {
     add("record-failed", &|rig| {
         rig.send(Message::Record(Take::NewShape));
     });
+    add("record-needs-touchpad", &|rig| {
+        record(rig, Take::NewShape);
+        stroke(rig, &circle);
+        lift(rig);
+        rig.app
+            .settings
+            .update(Message::Recorder(RecordEvent::Failed(
+                "The touchpad was disconnected".into(),
+            )));
+    });
     add("ask-reset", &|rig| {
         _ = rig.send(Message::Ask(Question::Reset))
     });
@@ -805,9 +878,7 @@ fn states() -> Vec<(&'static str, Rig)> {
         rig.app.settings.running = false;
     });
 
-    let missing = || {
-        Err("Rimkey may not read the touchpad and keyboard. Run\n  sudo usermod -aG input $USER\nthen log out and back in.".into())
-    };
+    let missing = || Err(NO_INPUT_PERMISSION.into());
     states.push((
         "no-touchpad",
         Rig::with_file("no-touchpad", None, missing()),
@@ -943,7 +1014,6 @@ fn tab_reaches_every_control_in_reading_order() {
     for size in [SMALLEST, USUAL] {
         for (name, mut rig) in states() {
             rig.resize(size);
-            rig.send(Message::Focused);
             let all: Vec<_> = rig.look().controls.into_iter().map(|c| c.id).collect();
             let mut reached = Vec::new();
             rig.event(&Event::Mouse(mouse::Event::CursorLeft));
@@ -1002,9 +1072,14 @@ fn the_focus_returns_to_where_it_was_before_a_question() {
                 rig.send(answer.clone());
                 assert_eq!(rig.app.settings.question, None);
                 let controls = rig.look().controls;
-                let is_there = controls.iter().any(|c| Some(&c.id) == before.as_ref());
                 let case = format!("{question:?} {answer:?} {before:?}");
-                let expected = before.filter(|_| is_there);
+                let expected = before.map(|id| {
+                    if controls.iter().any(|c| c.id == id) {
+                        id
+                    } else {
+                        Id::new("Reset to defaults")
+                    }
+                });
                 assert_eq!(rig.focused(), expected, "{case}");
             }
         }
@@ -1024,6 +1099,19 @@ fn the_focus_returns_to_where_it_was_before_a_question() {
         assert_eq!(rig.app.settings.question, None);
         assert_eq!(rig.focused(), Some(id));
     }
+    // Answering Overwrite with Yes removes Save, so focus moves to Reset to defaults.
+    let mut rig = Rig::new("focus-overwrite-yes");
+    fs::write(&rig.app.settings.path, "overlay_delay_ms = 7").unwrap();
+    rig.send(Message::Delay("300".into()));
+    let save = Id::new("Save");
+    while rig.focused().as_ref() != Some(&save) {
+        rig.key(Named::Tab);
+    }
+    rig.key(Named::Enter);
+    assert_eq!(rig.app.settings.question, Some(Question::Overwrite));
+    rig.send(Message::Yes);
+    assert_eq!(rig.app.settings.question, None);
+    assert_eq!(rig.focused(), Some(Id::new("Reset to defaults")));
     for answer in [Message::No, Message::Escape] {
         let mut rig = Rig::with_file("focus-broken", Some("trigger_key = 7"), Ok(PAD));
         let id = Id::new("Replace with defaults");
@@ -1191,6 +1279,29 @@ fn arrows_resize_only_the_edge_whose_place_has_the_focus() {
 }
 
 #[test]
+fn arrows_leave_a_selected_button_and_its_edge_alone() {
+    let mut rig = Rig::new("arrow-button");
+    let button = Selection::Button(Side::Top, 1);
+    let place = Id::from(format!("{button:?}"));
+    let before = rig.app.settings.draft.clone();
+    let sizes_before = sizes(&rig);
+    let at = cell(&mut rig, button).center();
+    rig.click(at);
+    rig.focus(place.clone());
+    for key in ARROWS {
+        rig.key(key);
+        assert_eq!(sizes(&rig), sizes_before, "{key:?}");
+        assert!(rig.app.settings.draft == before, "{key:?}");
+    }
+    assert_eq!(rig.app.settings.selection, button);
+    // While all of the edge is selected, the same place moves its border.
+    rig.select(Selection::Edge(Side::Top));
+    rig.focus(place);
+    rig.key(Named::ArrowDown);
+    assert_ne!(rig.app.settings.draft, before);
+}
+
+#[test]
 fn arrows_leave_a_question_and_every_other_control_alone() {
     for question in [Question::Reset, Question::Close, Question::Overwrite] {
         for place in ["Edge(Right)", view::CANCEL] {
@@ -1242,15 +1353,23 @@ fn a_button_moves_on_with_each_press_of_enter() {
         assert_eq!(labels(&rig)[i], first);
         assert_eq!(rig.focused(), Some(Id::new("Right")));
     }
-    // At the end only the way back is left.
+    // At the end, holding Enter must not bounce the Button back.
     rig.key(Named::Enter);
     assert_eq!(labels(&rig)[last], first);
-    assert_eq!(rig.focused(), Some(Id::new("Left")));
+    assert_ne!(rig.focused(), Some(Id::new("Left")));
+    rig.key(Named::Enter);
+    assert_eq!(labels(&rig)[last], first);
+
+    rig.focus(Id::new("Left"));
     for _ in 0..last {
+        assert_eq!(rig.focused(), Some(Id::new("Left")));
         rig.key(Named::Enter);
     }
     assert_eq!(labels(&rig)[0], first);
-    assert_eq!(rig.focused(), Some(Id::new("Right")));
+    assert_ne!(rig.focused(), Some(Id::new("Right")));
+    rig.key(Named::Enter);
+    assert_eq!(labels(&rig)[0], first);
+
     rig.select(Selection::Button(Side::Top, last));
     rig.focus(Id::new("Remove"));
     for _ in 0..last {
@@ -1258,7 +1377,9 @@ fn a_button_moves_on_with_each_press_of_enter() {
         rig.key(Named::Enter);
     }
     assert_eq!(labels(&rig).len(), 1);
-    assert_eq!(rig.focused(), Some(Id::new("Add")));
+    assert_ne!(rig.focused(), Some(Id::new("Add")));
+    rig.key(Named::Enter);
+    assert_eq!(labels(&rig).len(), 1);
 }
 
 #[test]
@@ -1270,6 +1391,47 @@ fn a_click_on_the_selected_button_keeps_its_name_ready_to_type() {
         rig.click(at);
         assert_eq!(rig.focused(), Some(Id::new("name of Button(Top, 1)")));
     }
+}
+
+#[test]
+fn typing_replaces_the_made_up_name_of_a_new_shape_or_button() {
+    let mut rig = Rig::new("new-name");
+    rig.app.record = || {
+        let (events, receiver) = mpsc::unbounded();
+        Ok((Box::new(events), receiver))
+    };
+    let write = |rig: &mut Rig, text: &str| {
+        for c in text.chars() {
+            let mut event = pressed(Key::Character(c.to_string().into()));
+            if let Event::Keyboard(keyboard::Event::KeyPressed { text: typed, .. }) = &mut event {
+                *typed = Some(c.to_string().into());
+            }
+            rig.event(&event);
+        }
+    };
+    rig.send(Message::Record(Take::NewShape));
+    for x in [0.0, 20.0, 0.0, 20.0, 0.0, 20.0] {
+        rig.send(Message::Recorder(RecordEvent::Point([x, 0.0])));
+        if x > 0.0 {
+            rig.send(Message::Recorder(RecordEvent::Lift));
+        }
+    }
+    rig.send(Message::Accept);
+    write(&mut rig, "Slash");
+    assert_eq!(rig.app.settings.draft.shapes.last().unwrap().name, "Slash");
+
+    rig.select(Selection::Button(Side::Top, 0));
+    rig.send(Message::AddButton);
+    write(&mut rig, "Mute");
+    let Behavior::Buttons(buttons) = &rig.app.settings.draft.edges.top.behavior else {
+        panic!("no buttons");
+    };
+    assert_eq!(buttons.last().unwrap().label, "Mute");
+
+    // A name that was chosen is kept.
+    rig.select(Selection::Shape(0));
+    write(&mut rig, "!");
+    assert!(rig.app.settings.draft.shapes[0].name.ends_with('!'));
 }
 
 #[test]
@@ -1350,6 +1512,61 @@ fn show_goes_to_the_field_that_is_wrong() {
 }
 
 #[test]
+fn an_off_edge_never_blocks_saving_or_opens_on_show() {
+    let mut rig = Rig::new("off-empty-command");
+    rig.select(Selection::Button(Side::Top, 1));
+    rig.send(Message::ButtonAction(1, command("")));
+    rig.select(Selection::Edge(Side::Top));
+    rig.send(Message::Enabled(false));
+    assert_eq!(rig.app.settings.problems(), []);
+    assert!(!rig.look().has_control("Show"));
+
+    // Another problem exists: Show goes to it, never to the Off edge.
+    rig.send(Message::Delay("x".into()));
+    rig.select(Selection::Shapes);
+    rig.press("Show");
+    assert_eq!(rig.app.settings.selection, Selection::Shapes);
+    assert_eq!(rig.focused(), Some(Id::new(view::DELAY)));
+
+    // Without other problems, Save succeeds even with the empty command on the Off edge.
+    rig.send(Message::Delay("200".into()));
+    rig.press("Save");
+    assert!(!rig.app.settings.changed());
+    assert!(rig.app.settings.path.exists());
+
+    // Turning the edge back on brings the problem back.
+    rig.select(Selection::Edge(Side::Top));
+    rig.send(Message::Behavior(BehaviorKind::Buttons));
+    assert!(!rig.app.settings.problems().is_empty());
+    rig.select(Selection::Shapes);
+    rig.press("Show");
+    assert_eq!(rig.app.settings.selection, Selection::Button(Side::Top, 1));
+}
+
+#[test]
+fn too_little_room_for_the_canvas_names_only_the_edges_that_are_on() {
+    let mut rig = Rig::new("off-room");
+    rig.select(Selection::Edge(Side::Left));
+    rig.send(Message::Enabled(false));
+    rig.select(Selection::Edge(Side::Right));
+    rig.send(Message::SizeText("90".into()));
+    assert_eq!(rig.app.settings.problems(), []);
+    let small = Pad {
+        width_mm: 60.0,
+        ..PAD
+    };
+    rig.send(Message::Pad(Ok(small)));
+    rig.select(Selection::Shapes);
+    let look = rig.look();
+    let said = "Cannot save: Right edge size, the right edge leaves 0.0 mm for the canvas";
+    assert!(look.has(said));
+    assert!(!look.has("left and right"));
+    rig.press("Show");
+    assert_eq!(rig.app.settings.selection, Selection::Edge(Side::Right));
+    assert_eq!(rig.focused(), Some(Id::new("Width")));
+}
+
+#[test]
 fn a_reverted_edge_that_is_off_shows_no_button() {
     let mut rig = Rig::with_file(
         "revert-off",
@@ -1376,6 +1593,46 @@ fn a_finger_on_a_touchscreen_selects_and_drags() {
         finger(&mut rig, touch::Event::FingerLifted { id, position });
         assert_eq!(rig.app.settings.selection, selection);
     }
+    // A tap near a border with no movement still selects what it lands on.
+    let area = cell(&mut rig, button);
+    let near_bottom = Point::new(area.center_x(), area.y + area.height - 2.0);
+    rig.select(Selection::Shapes);
+    finger(
+        &mut rig,
+        touch::Event::FingerPressed {
+            id,
+            position: near_bottom,
+        },
+    );
+    finger(
+        &mut rig,
+        touch::Event::FingerLifted {
+            id,
+            position: near_bottom,
+        },
+    );
+    assert_eq!(rig.app.settings.selection, button);
+    rig.select(Selection::Shapes);
+    rig.click(near_bottom);
+    assert_eq!(rig.app.settings.selection, button);
+    // Tapping on the Canvas near a border does not select the Edge.
+    let on_canvas = Point::new(area.center_x(), area.y + area.height + 2.0);
+    rig.select(Selection::Edge(Side::Left));
+    finger(
+        &mut rig,
+        touch::Event::FingerPressed {
+            id,
+            position: on_canvas,
+        },
+    );
+    finger(
+        &mut rig,
+        touch::Event::FingerLifted {
+            id,
+            position: on_canvas,
+        },
+    );
+    assert_eq!(rig.app.settings.selection, Selection::Shapes);
     let left = |rig: &Rig| rig.app.settings.draft.edges.left.size_mm;
     let before = left(&rig);
     let area = cell(&mut rig, Selection::Edge(Side::Left));
@@ -1404,6 +1661,48 @@ fn a_finger_on_a_touchscreen_selects_and_drags() {
     finger(&mut rig, touch::Event::FingerLost { id, position });
     finger(&mut rig, touch::Event::FingerMoved { id, position });
     assert_eq!(left(&rig) - before, larger);
+}
+
+#[test]
+fn a_tap_or_click_that_slips_a_little_resizes_nothing() {
+    use mouse::Event::{ButtonPressed, ButtonReleased, CursorMoved};
+    use touch::Event::{FingerLifted, FingerMoved, FingerPressed};
+    let mut rig = Rig::new("slip");
+    let area = cell(&mut rig, Selection::Button(Side::Top, 2));
+    let start = Point::new(area.center_x(), area.y + area.height + 2.0);
+    let before = sizes(&rig);
+    let id = touch::Finger(4);
+    let press = |rig: &mut Rig, by_finger: bool, slip: f32| {
+        let position = start + Vector::new(slip, slip);
+        if by_finger {
+            let finger = |rig: &mut Rig, event| rig.event(&Event::Touch(event));
+            finger(
+                rig,
+                FingerPressed {
+                    id,
+                    position: start,
+                },
+            );
+            finger(rig, FingerMoved { id, position });
+            finger(rig, FingerLifted { id, position });
+        } else {
+            rig.mouse(ButtonPressed(mouse::Button::Left), start);
+            rig.mouse(CursorMoved { position }, position);
+            rig.mouse(ButtonReleased(mouse::Button::Left), position);
+        }
+    };
+    for (by_finger, slip) in [(false, 0.5), (false, 2.5), (true, 0.5), (true, 6.0)] {
+        press(&mut rig, by_finger, slip);
+        assert_eq!(rig.app.settings.selection, Selection::Shapes, "{slip}");
+        assert_eq!(sizes(&rig), before, "{slip}");
+    }
+    for (by_finger, slip) in [(false, 4.0), (true, 9.0)] {
+        press(&mut rig, by_finger, slip);
+        assert_eq!(rig.app.settings.selection, Selection::Edge(Side::Top));
+        assert!(sizes(&rig)[Side::Top as usize] > before[Side::Top as usize]);
+        rig.send(Message::Revert);
+        rig.select(Selection::Shapes);
+    }
 }
 
 #[test]
@@ -1462,28 +1761,56 @@ fn ten_buttons_on_a_side_can_be_clicked_from_top_to_bottom_in_the_smallest_windo
 fn the_input_group_comes_with_a_warning_and_the_way_back() {
     let warning = "can read all your keys";
     // The longest message there is.
-    let problem = "Rimkey may not press keys, which gives the touchpad back. Run\n  \
-        echo 'KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\", OPTIONS+=\"static_node=uinput\"' \
-        | sudo tee /etc/udev/rules.d/60-rimkey.rules\n  \
-        sudo usermod -aG input $USER\nthen restart the computer.";
-    let mut rig = Rig::with_file("warning", None, Err(problem.into()));
+    let uinput_problem = NO_UINPUT_PERMISSION;
+    let mut rig = Rig::with_file("warning", None, Err(uinput_problem.into()));
     rig.resize(SMALLEST);
     rig.select(Selection::Touchpad);
     let look = rig.look();
     for text in [
         "sudo gpasswd -d $USER input",
         "rules.d/60-rimkey.rules",
+        "restart the computer",
         warning,
     ] {
         let mut seen = look.texts.iter().filter(|(found, ..)| found.contains(text));
         let (_, bounds, visible) = seen.next_back().unwrap_or_else(|| panic!("{text}"));
-        assert_eq!(bounds, visible, "{text}");
+        assert!(bounds.is_within(&visible.expand(0.01)), "{text}");
     }
+    assert!(
+        look.texts
+            .iter()
+            .any(|(found, ..)| found.contains("sudo gpasswd")
+                && found.contains("restart the computer")),
+        "{:?}",
+        look.texts
+    );
+    assert!(
+        !look
+            .texts
+            .iter()
+            .any(|(found, ..)| found.contains("log out")),
+        "uinput setup asks to restart, not log out"
+    );
     let footer = bounds_of(&mut rig, "Reset to defaults").y;
     for id in ["Copy command", "Check again"] {
         let button = bounds_of(&mut rig, id);
         assert!(button.y + button.height < footer, "{id}");
     }
+
+    let input_problem = NO_INPUT_PERMISSION;
+    let mut rig = Rig::with_file("warning-input", None, Err(input_problem.into()));
+    rig.resize(SMALLEST);
+    rig.select(Selection::Touchpad);
+    let look = rig.look();
+    for text in [
+        "sudo gpasswd -d $USER input",
+        "restart the computer",
+        warning,
+    ] {
+        assert!(look.has(text), "{text}");
+    }
+    assert!(!look.has("60-rimkey.rules"));
+
     let mut rig = Rig::with_file("no-warning", None, Err("No touchpad found".into()));
     rig.select(Selection::Touchpad);
     assert!(!rig.look().has(warning));
@@ -1792,6 +2119,70 @@ fn a_zone_never_has_two_frames() {
 }
 
 #[test]
+fn a_tap_hides_the_focus_frame_until_the_next_key() {
+    let mut rig = Rig::new("tap-frame");
+    let selection = Selection::Edge(Side::Right);
+    let area = cell(&mut rig, selection);
+    let id = Id::from(format!("{selection:?}"));
+    let frame = beside(area, Side::Top, -4.0);
+    rig.focus(id.clone());
+    assert!(rig.draw().find(frame, is_white).is_some());
+    let finger = touch::Finger(3);
+    let position = area.center();
+    rig.event(&Event::Touch(touch::Event::FingerPressed {
+        id: finger,
+        position,
+    }));
+    rig.event(&Event::Touch(touch::Event::FingerLifted {
+        id: finger,
+        position,
+    }));
+    assert_eq!(rig.focused().as_ref(), Some(&id));
+    assert_eq!(
+        rig.draw().find(frame, is_white),
+        None,
+        "the tap left the frame"
+    );
+    rig.key(Named::ArrowUp);
+    assert!(rig.draw().find(frame, is_white).is_some());
+}
+
+#[test]
+fn a_small_buttons_focus_frame_leaves_its_label_readable() {
+    let mut rig = Rig::new("small-button-frame");
+    rig.app.settings.draft.edges.left.behavior = Behavior::Buttons(ten_buttons());
+    rig.app.settings.edge_texts[Side::Left as usize].commands = vec![String::new(); 10];
+    rig.resize(SMALLEST);
+    let button = Selection::Button(Side::Left, 1);
+    let area = cell(&mut rig, button);
+    rig.focus(Id::unique());
+    let unfocused = rig.draw();
+    let center = Rectangle::new(
+        Point::new(area.x + 12.0, area.y + 1.0),
+        Size::new(area.width - 24.0, area.height - 2.0),
+    );
+    let label = unfocused.find(center, is_ink).unwrap();
+
+    let frame_top = Rectangle::new(Point::new(area.x + 6.0, area.y + 1.5), Size::ZERO).expand(1.0);
+    assert_eq!(unfocused.find(frame_top, is_ink), None);
+
+    rig.focus(Id::from(format!("{button:?}")));
+    let focused = rig.draw();
+    assert!(
+        focused.find(frame_top, is_ink).is_some(),
+        "focus frame missing"
+    );
+    let is_dark = |[r, g, b]: [u8; 3]| r.max(g).max(b) < 0x60;
+    for y in [label.y, label.y + label.height - 1.0] {
+        let strip = Rectangle::new(Point::new(label.x, y), Size::new(label.width, 1.0));
+        assert!(
+            focused.find(strip, is_dark).is_some(),
+            "focus frame covered label row {y} in {area:?} (label {label:?})"
+        );
+    }
+}
+
+#[test]
 fn the_values_of_an_edge_end_where_the_keys_end() {
     for size in [SMALLEST, USUAL, LARGE] {
         let mut rig = Rig::new("value-margin");
@@ -1809,4 +2200,154 @@ fn the_values_of_an_edge_end_where_the_keys_end() {
             "{size:?} {unit:?}"
         );
     }
+}
+
+fn recorder() -> Started {
+    let (_, events) = mpsc::unbounded();
+    Ok((Box::new(()), events))
+}
+
+#[test]
+fn backspace_on_the_review_without_a_touchpad_keeps_the_good_samples() {
+    let mut rig = Rig::new("unplugged");
+    rig.app.record = recorder;
+    rig.send(Message::Record(Take::NewShape));
+    for _ in 0..3 {
+        for point in [[20.0, 10.0], [27.0, 30.0], [45.0, 8.0]] {
+            rig.send(Message::Recorder(RecordEvent::Point(point)));
+        }
+        rig.send(Message::Recorder(RecordEvent::Lift));
+    }
+    // Unplugged while the question about the Samples is on screen.
+    rig.app.record = || Err("The touchpad was disconnected".into());
+    rig.key(Named::Backspace);
+    let recording = rig.app.settings.recording.as_ref();
+    assert_eq!(
+        recording.map(|r| r.strokes.len()),
+        Some(2),
+        "{:?}",
+        rig.app.settings.notice
+    );
+    assert_eq!(
+        rig.app.settings.notice,
+        Some(Notice::Problem("The touchpad was disconnected".into()))
+    );
+    assert!(rig.look().has("The touchpad is needed to record another"));
+    for _ in 0..25 {
+        rig.send(Message::Second);
+    }
+    assert_eq!(
+        rig.app.settings.recording.as_ref().map(|r| r.strokes.len()),
+        Some(2)
+    );
+}
+
+#[test]
+fn losing_the_touchpad_while_testing_asks_for_it_in_test_words() {
+    let mut rig = Rig::new("test-unplugged");
+    rig.app.record = recorder;
+    rig.send(Message::Record(Take::Try));
+    for point in [[20.0, 20.0], [40.0, 35.0], [60.0, 20.0]] {
+        rig.send(Message::Recorder(RecordEvent::Point(point)));
+    }
+    rig.send(Message::Recorder(RecordEvent::Lift));
+    rig.send(Message::Recorder(RecordEvent::Failed(
+        "The touchpad was disconnected".into(),
+    )));
+    let look = rig.look();
+    assert!(look.has("The touchpad is needed to test another drawing"));
+    assert!(!look.has("record another"));
+}
+
+#[test]
+fn a_touchpad_lost_mid_stroke_keeps_the_strokes_before_it() {
+    let mut rig = Rig::new("lost-mid-stroke");
+    rig.app.record = recorder;
+    rig.send(Message::Record(Take::NewShape));
+    for point in [[20.0, 10.0], [27.0, 30.0], [45.0, 8.0]] {
+        rig.send(Message::Recorder(RecordEvent::Point(point)));
+    }
+    rig.send(Message::Recorder(RecordEvent::Lift));
+    rig.send(Message::Recorder(RecordEvent::Point([20.0, 10.0])));
+    let lost = "Another program is using the touchpad (os error 16)";
+    rig.send(Message::Recorder(RecordEvent::Failed(lost.into())));
+    assert!(rig.app.recorder.is_none() && !rig.app.settings.is_capturing());
+    assert_eq!(
+        rig.app.settings.notice,
+        Some(Notice::Problem(
+            "Another program is using the touchpad".into()
+        ))
+    );
+    for _ in 0..25 {
+        rig.send(Message::Second);
+    }
+    let recording = rig.app.settings.recording.as_ref();
+    assert_eq!(
+        recording.map(|r| (r.strokes.len(), r.stroke.len())),
+        Some((1, 0))
+    );
+}
+
+#[test]
+fn checking_for_the_touchpad_again_keeps_the_samples_until_it_records_on() {
+    let mut rig = Rig::new("check-again");
+    rig.app.record = recorder;
+    rig.send(Message::Record(Take::NewShape));
+    for point in [[20.0, 10.0], [27.0, 30.0], [45.0, 8.0]] {
+        rig.send(Message::Recorder(RecordEvent::Point(point)));
+    }
+    rig.send(Message::Recorder(RecordEvent::Lift));
+    rig.send(Message::Recorder(RecordEvent::Failed("gone".into())));
+    let kept = |rig: &Rig| rig.app.settings.recording.as_ref().map(|r| r.strokes.len());
+
+    rig.app.record = || Err("gone".into());
+    rig.send(Message::Pad(Err("gone".into())));
+    rig.send(Message::Unfocused);
+    assert_eq!(kept(&rig), Some(1));
+    assert!(rig.app.recorder.is_none());
+
+    rig.app.record = recorder;
+    let other = Pad {
+        width_mm: 90.0,
+        ..PAD
+    };
+    rig.send(Message::Pad(Ok(other)));
+    assert_eq!((kept(&rig), rig.app.settings.pad), (Some(1), other));
+    assert!(rig.app.recorder.is_some() && rig.app.settings.is_capturing());
+}
+
+fn changed_within(
+    events: &mut iced::futures::channel::mpsc::UnboundedReceiver<Message>,
+    time: Duration,
+) -> bool {
+    let end = std::time::Instant::now() + time;
+    while std::time::Instant::now() < end {
+        while let Ok(message) = events.try_recv() {
+            if matches!(message, Message::FileChanged) {
+                return true;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+#[test]
+fn a_config_that_turns_unreadable_counts_as_changed() {
+    let folder =
+        std::env::temp_dir().join(format!("rimkey-watch-{}-unreadable", std::process::id()));
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("config.toml");
+    let running: fn() -> bool = || false;
+    let mut events = watch(&(path.clone(), running));
+    assert!(
+        changed_within(&mut events, Duration::from_secs(2)),
+        "missing at first"
+    );
+    fs::create_dir(&path).unwrap();
+    let changed = changed_within(&mut events, Duration::from_secs(4));
+    drop(events);
+    fs::remove_dir_all(&folder).unwrap();
+    assert!(changed, "missing turned unreadable without a change");
 }

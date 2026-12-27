@@ -764,7 +764,7 @@ fn recording_pad<'a>(
         status: recording.results.last(),
         failure: recording.too_short.then_some("Too short, draw it larger"),
         shape: None,
-        hint: if recording.is_complete() {
+        hint: if recording.is_complete() || recording.needs_touchpad {
             "The touchpad moves the pointer again"
         } else {
             "Draw on the touchpad"
@@ -813,16 +813,35 @@ fn capture(recording: &Recording) -> (Element<'_, Message>, Element<'_, Message>
             sample_slots(recording),
         )
     };
+    let status = if recording.needs_touchpad {
+        let needed = if is_try {
+            "The touchpad is needed to test another drawing."
+        } else {
+            "The touchpad is needed to record another."
+        };
+        (needed, keys.to_string())
+    } else {
+        (
+            "The touchpad does not move the pointer now.",
+            format!("{keys} Stops in {left_seconds} {seconds} without a touch."),
+        )
+    };
+    let check = recording
+        .needs_touchpad
+        .then(|| action_button("Check again", Tone::Quiet, Some(Message::CheckTouchpad)));
     let left = column![
         title(heading, TITLE_SIZES[0]),
-        note("The touchpad does not move the pointer now.", INK),
+        note(status.0, INK),
         note(how, SECONDARY),
-        note(
-            format!("{keys} Stops in {left_seconds} {seconds} without a touch."),
-            SECONDARY
-        ),
+        note(status.1, SECONDARY),
         space().height(4),
-        action_button(stop, Tone::Quiet, Some(Message::StopRecording)),
+        row![action_button(
+            stop,
+            Tone::Quiet,
+            Some(Message::StopRecording)
+        )]
+        .push(check)
+        .spacing(8),
     ]
     .spacing(6);
     (left.into(), column![space().height(4), drawn].into())
@@ -911,14 +930,11 @@ fn touchpad_problem(settings: &Settings) -> Element<'_, Message> {
     let copy = settings
         .commands()
         .map(|_| action_button("Copy command", Tone::Quiet, Some(Message::CopyCommand)));
-    // Whoever is in this group reads every key, so the way back belongs next to the way in.
-    let is_group = |commands: &String| commands.contains(" input ");
-    let warning = settings.commands().filter(is_group).map(|_| {
-        note(
-            "In this group, every program you run can read all your keys.\nTo undo it, run sudo gpasswd -d $USER input, delete /etc/udev/rules.d/60-rimkey.rules and log out.",
-            INK,
-        )
-    });
+    let warning = settings
+        .pad_problem
+        .as_deref()
+        .and_then(words::input_group_warning)
+        .map(|warning| note(warning, INK));
     let check = action_button("Check again", Tone::Quiet, Some(Message::CheckTouchpad));
     let head = row![title("No touchpad", TITLE_SIZES[0]), space::horizontal()]
         .push(copy)

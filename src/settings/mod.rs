@@ -6,6 +6,7 @@ mod view;
 mod windows;
 
 use std::any::Any;
+use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ use iced::{Element, Event, Size, Subscription, Task, clipboard, event, task, win
 use crate::config::Config;
 use crate::pad_view;
 use crate::platform::{self, RecordEvent, Recorder};
-use state::{Message, Selection, Settings};
+use state::{DiskFile, Message, Selection, Settings};
 
 /// Holds the touchpad until dropped.
 type Hold = Box<dyn Any>;
@@ -104,15 +105,16 @@ impl App {
                 return ask_focus(message);
             }
             Message::From(id, message) => {
-                let others: &[&'static str] = match *message {
-                    Message::SwapButton(_) => &["Left", "Right", "Up", "Down"],
-                    Message::RemoveButton(_) => &["Add"],
-                    _ => &["Reset to defaults"],
-                };
+                let is_button_edit =
+                    matches!(*message, Message::SwapButton(_) | Message::RemoveButton(_));
                 self.settings.update(*message);
                 if id.is_some() {
-                    let others = others.iter().map(|&other| Id::new(other));
-                    next = focus::focus_if_lost(others.collect());
+                    let others = if is_button_edit {
+                        view::first_controls(&self.settings)
+                    } else {
+                        vec![Id::new("Reset to defaults")]
+                    };
+                    next = focus::focus_if_lost(others);
                 }
                 self.asked_from = id;
             }
@@ -121,16 +123,13 @@ impl App {
                 self.recorder = None;
                 return iced::exit();
             }
-            Message::Focused => {
-                let running = platform::daemon_running();
-                self.settings.update(Message::Running(running));
-            }
             message => {
                 let is_answer = matches!(
                     message,
                     Message::Yes | Message::No | Message::Escape | Message::Reload
                 );
                 let was_recording = self.settings.recording.is_some();
+                let shapes = self.settings.draft.shapes.len();
                 self.settings.update(message.clone());
                 if self.settings.selection != selection {
                     let top = operation::AbsoluteOffset {
@@ -140,11 +139,22 @@ impl App {
                     next = operation::scroll_to(view::SCROLL, top);
                 }
                 if is_answer && question.is_some() && self.settings.question.is_none() {
-                    next = focus(self.asked_from.take());
+                    next = match self.asked_from.take() {
+                        Some(id) => focus(Some(id))
+                            .chain(focus::focus_if_lost(vec![Id::new("Reset to defaults")])),
+                        None => focus(None),
+                    };
                 } else {
                     let ids = self.focus_after(&message, selection, was_recording);
-                    if !ids.is_empty() {
-                        next = next.chain(focus::focus_first(ids)).chain(find());
+                    if let Some(first) = ids.first().cloned() {
+                        next = next.chain(focus::focus_first(ids));
+                        // The name of a new Button or Shape is made up, so typing replaces it.
+                        if matches!(message, Message::AddButton)
+                            || self.settings.draft.shapes.len() > shapes
+                        {
+                            next = next.chain(operation::select_all(first));
+                        }
+                        next = next.chain(find());
                     }
                 }
             }
@@ -211,10 +221,12 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
+        let running: fn() -> bool = platform::daemon_running;
         Subscription::batch([
             event::listen_with(|event, status, _| shortcut(&event, status)),
             window::close_requests().map(|_| Message::CloseRequested),
             Subscription::run(platform::stopped).map(|()| Message::Signal),
+            Subscription::run_with((self.settings.path.clone(), running), watch),
             if self.settings.is_capturing() {
                 Subscription::run(seconds)
             } else {
@@ -232,7 +244,6 @@ fn ask_focus(message: Message) -> Task<Message> {
 fn shortcut(event: &Event, status: event::Status) -> Option<Message> {
     match event {
         Event::Window(window::Event::Unfocused) => Some(Message::Unfocused),
-        Event::Window(window::Event::Focused) => Some(Message::Focused),
         Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => match key.as_ref() {
             Key::Named(Named::Tab) if modifiers.shift() => Some(Message::FocusPrevious),
             Key::Named(Named::Tab) => Some(Message::FocusNext),
@@ -257,6 +268,28 @@ fn seconds() -> impl Stream<Item = Message> {
     });
     // The first one comes at once, before any second has passed.
     rx.skip(1).map(|()| Message::Second)
+}
+
+/// Says when the daemon starts or stops and when the config file changes, and nothing else.
+fn watch((path, running): &(PathBuf, fn() -> bool)) -> UnboundedReceiver<Message> {
+    let (path, running) = (path.clone(), *running);
+    let (tx, rx) = mpsc::unbounded();
+    thread::spawn(move || {
+        let (mut was_running, mut text) = (None, None);
+        while !tx.is_closed() {
+            let is_running = running();
+            if was_running.replace(is_running) != Some(is_running) {
+                let _ = tx.unbounded_send(Message::Running(is_running));
+            }
+            let read = DiskFile::read(&path);
+            if text.as_ref() != Some(&read) {
+                text = Some(read);
+                let _ = tx.unbounded_send(Message::FileChanged);
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+    });
+    rx
 }
 
 #[cfg(test)]
