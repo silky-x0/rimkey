@@ -357,30 +357,35 @@ fn step(amount: i32, unit: &str) -> String {
 fn lock_screen() -> Result<(), String> {
     let hinted = || session().map(|session| session.contains(&"LockedHint=yes".to_owned()));
     let hyprland = hyprland_locked();
-    if hyprland == Ok(Some(true)) || hyprland == Ok(None) && is_running(&LOCKERS) == Ok(true) {
+    if hyprland == Ok(Some(true)) {
         return Ok(());
     }
     // One that is there already is out of date.
     let trust_hint = hyprland == Ok(None) && hinted() == Ok(false);
     let is_locked = || match hyprland_locked()? {
         Some(locked) => Ok(locked),
-        None => Ok(is_running(&LOCKERS)? || trust_hint && hinted()?),
+        None => Ok(trust_hint && hinted()?),
     };
+    let lingers = || hyprland == Ok(None) && is_running(&["hyprlock"]) == Ok(true);
 
     let problem = |_: &str| "Cannot lock the screen".to_owned();
     if is_running(&["hypridle", "swayidle"]) == Ok(true)
         && run("loginctl", &["lock-session"], problem).is_ok()
-        && wait_for_lock(is_locked).is_ok()
+        && wait_for_lock(is_locked, lingers).is_ok()
     {
         return Ok(());
     }
     launch(Command::new("hyprlock"), |_, _| {})
         .map_err(|error| cannot_start("hyprlock", &error))?;
-    wait_for_lock(is_locked)
+    wait_for_lock(is_locked, lingers)
 }
 
-/// It must be seen locked twice, because a locker that gives up also runs for a moment.
-fn wait_for_lock(is_locked: impl Fn() -> Result<bool, String>) -> Result<(), String> {
+/// It must be seen locked twice, because a locker that gives up also runs for a moment. Without
+/// Hyprland, a locker that still runs at the end of the time counts too, as it cannot say so itself.
+fn wait_for_lock(
+    is_locked: impl Fn() -> Result<bool, String>,
+    lingers: impl Fn() -> bool,
+) -> Result<(), String> {
     let deadline = Instant::now() + LOCK_TIME;
     let mut was_locked = false;
     loop {
@@ -390,6 +395,9 @@ fn wait_for_lock(is_locked: impl Fn() -> Result<bool, String>) -> Result<(), Str
         }
         was_locked = locked == Ok(true);
         if Instant::now() >= deadline {
+            if lingers() {
+                return Ok(());
+            }
             return Err(locked.err().unwrap_or("The screen did not lock".into()));
         }
         thread::sleep(LOCK_TIME / 6);
@@ -1169,7 +1177,8 @@ mod tests {
             (
                 "hyprlock",
                 "echo hyprlock >> calls; : > runs
-                 [ -e gives_up ] && { /bin/sleep 0.2; /bin/rm runs; exit 1; }; : > locked",
+                 [ -e gives_up ] && { /bin/sleep 0.2; /bin/rm runs; exit 1; }
+                 [ -e quits_later ] && { /bin/sleep 1; /bin/rm runs; exit 1; }; : > locked",
             ),
             ("sh", ""),
         ];
@@ -1187,7 +1196,8 @@ mod tests {
             ("", true, "hyprlock\n"),
             ("idle_daemon hints", true, "asked\n"),
             ("gives_up hint", false, "hyprlock\n"),
-            ("runs", true, ""),
+            ("quits_later", false, "hyprlock\n"),
+            ("runs", true, "hyprlock\n"),
         ] {
             for file in files.split_whitespace().chain(["calls"]) {
                 std::fs::write(folder.join(file), "").unwrap();
