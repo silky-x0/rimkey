@@ -68,7 +68,7 @@ No version has been released yet, so you build Rimkey yourself.
 ### What you need
 
 - A laptop touchpad that reports each finger separately. Mice do not work.
-- systemd. Rimkey uses it to start at login and to check whether the screen is locked.
+- systemd. Rimkey uses it to start at login. The lock check also uses `loginctl` from systemd, `ps` from procps, and `hyprctl` on Hyprland.
 - The tools for the actions you want to use:
 
 | Action | Tools |
