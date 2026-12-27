@@ -1026,7 +1026,12 @@ fn plain_words(problem: &str) -> String {
     plain
 }
 
+fn without_bom(text: &str) -> &str {
+    text.strip_prefix('\u{FEFF}').unwrap_or(text)
+}
+
 fn line_and_column(prefix: &str) -> (usize, usize) {
+    let prefix = without_bom(prefix);
     let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
     let tail = prefix.rsplit_once('\n').map_or(prefix, |(_, after)| after);
     let column = tail.chars().count() + 1;
@@ -1034,6 +1039,10 @@ fn line_and_column(prefix: &str) -> (usize, usize) {
 }
 
 fn format_span(text: &str, span: Span, message: &str) -> String {
+    let stripped = without_bom(text);
+    let bom = text.len() - stripped.len();
+    let text = stripped;
+    let span = span.start.saturating_sub(bom)..span.end.saturating_sub(bom);
     let start = span.start.min(text.len());
     let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
     let (line_num, col_num) = line_and_column(&text[..start]);
@@ -1619,6 +1628,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_byte_order_mark_shifts_no_column_in_an_error() {
+        let plain = format_span("abc = 1", 6..7, "bad");
+        assert_eq!(format_span("\u{FEFF}abc = 1", 9..10, "bad"), plain);
+        assert_eq!(line_and_column("\u{FEFF}ab"), line_and_column("ab"));
     }
 
     #[cfg(unix)]
