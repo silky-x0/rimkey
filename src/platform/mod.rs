@@ -21,6 +21,12 @@ use crate::config::Action;
 use crate::engine::Level;
 use crate::geometry::Point;
 
+pub const NO_INPUT_PERMISSION: &str = "Rimkey may not read the touchpad and keyboard. Run\n  \
+     sudo usermod -aG input $USER\nthen log out and back in.";
+pub const NO_UINPUT_PERMISSION: &str = "Rimkey may not use /dev/uinput. Run\n  \
+     echo 'KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\", OPTIONS+=\"static_node=uinput\"' | sudo tee /etc/udev/rules.d/60-rimkey.rules\n  \
+     sudo usermod -aG input $USER\nthen restart the computer.";
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecordEvent {
     Point(Point),

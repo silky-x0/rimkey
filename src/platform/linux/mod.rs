@@ -20,7 +20,7 @@ use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded
 pub use actions::Worker;
 pub use instance::{daemon_running, lock_instance};
 
-use super::RecordEvent;
+use super::{NO_INPUT_PERMISSION, NO_UINPUT_PERMISSION, RecordEvent};
 use crate::config::TriggerKey;
 use crate::engine::{Input, Phase};
 use crate::geometry::Pad;
@@ -35,11 +35,6 @@ const BUTTONS_START: u16 = 0x100;
 /// either: kitty types an escape sequence for them.
 const MASK_KEY: KeyCode = KeyCode::KEY_MUHENKAN;
 
-const NO_INPUT_PERMISSION: &str = "Rimkey may not read the touchpad and keyboard. Run\n  \
-     sudo usermod -aG input $USER\nthen log out and back in.";
-const NO_UINPUT_PERMISSION: &str = "Rimkey may not use /dev/uinput. Run\n  \
-     echo 'KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\", OPTIONS+=\"static_node=uinput\"' | sudo tee /etc/udev/rules.d/60-rimkey.rules\n  \
-     sudo usermod -aG input $USER\nthen restart the computer.";
 const NO_UINPUT: &str = "The kernel module uinput is not loaded. Run\n  \
      echo uinput | sudo tee /etc/modules-load.d/uinput.conf\n  \
      sudo modprobe uinput";

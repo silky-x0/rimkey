@@ -14,6 +14,7 @@ use crate::headless::{Picture, RIGHT_TO_LEFT, Screen, is_ink};
 use crate::pad_view::{
     ERROR, FLAT, INK, KEY, MONO, RAISED, REST, SANS, SECONDARY, TRACK, WHITE, shorten, text_width,
 };
+use crate::platform::{NO_INPUT_PERMISSION, NO_UINPUT_PERMISSION};
 use state::{BehaviorKind, Notice, Question, SAMPLES, Take};
 
 const PAD: Pad = Pad {
@@ -877,9 +878,7 @@ fn states() -> Vec<(&'static str, Rig)> {
         rig.app.settings.running = false;
     });
 
-    let missing = || {
-        Err("Rimkey may not read the touchpad and keyboard. Run\n  sudo usermod -aG input $USER\nthen log out and back in.".into())
-    };
+    let missing = || Err(NO_INPUT_PERMISSION.into());
     states.push((
         "no-touchpad",
         Rig::with_file("no-touchpad", None, missing()),
@@ -1762,10 +1761,7 @@ fn ten_buttons_on_a_side_can_be_clicked_from_top_to_bottom_in_the_smallest_windo
 fn the_input_group_comes_with_a_warning_and_the_way_back() {
     let warning = "can read all your keys";
     // The longest message there is.
-    let uinput_problem = "Rimkey may not press keys, which gives the touchpad back. Run\n  \
-        echo 'KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\", OPTIONS+=\"static_node=uinput\"' \
-        | sudo tee /etc/udev/rules.d/60-rimkey.rules\n  \
-        sudo usermod -aG input $USER\nthen restart the computer.";
+    let uinput_problem = NO_UINPUT_PERMISSION;
     let mut rig = Rig::with_file("warning", None, Err(uinput_problem.into()));
     rig.resize(SMALLEST);
     rig.select(Selection::Touchpad);
@@ -1801,8 +1797,7 @@ fn the_input_group_comes_with_a_warning_and_the_way_back() {
         assert!(button.y + button.height < footer, "{id}");
     }
 
-    let input_problem = "Rimkey may not read the touchpad and keyboard. Run\n  \
-        sudo usermod -aG input $USER\nthen log out and back in.";
+    let input_problem = NO_INPUT_PERMISSION;
     let mut rig = Rig::with_file("warning-input", None, Err(input_problem.into()));
     rig.resize(SMALLEST);
     rig.select(Selection::Touchpad);
