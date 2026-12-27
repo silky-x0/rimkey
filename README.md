@@ -411,7 +411,7 @@ Each `[[shapes]]` is one shape. If you write any, they replace the circle, the t
 
 | Setting | Values | Default |
 | --- | --- | --- |
-| `name` | Any text that is not empty | Required |
+| `name` | Any text that is not empty or only spaces | Required |
 | `action` | See below | Required |
 | `enabled` | `true`, `false` | `true` |
 | `samples` | Exactly three drawings. Each is a list of up to 1000 `[x, y]` points in millimetres, from -1000 to 1000. y grows downwards. Each drawing is at least 5 mm long | Required |
@@ -431,7 +431,7 @@ It is easier to record the samples in the settings window than to write them.
 | `"empty_workspace"` | Empty workspace, or New desktop on Windows |
 | `"launcher"` | Launcher, or Start menu on Windows |
 | `"lock_screen"` | Lock screen |
-| `{ command = "..." }` | Command, a shell command of your own. The text must not be empty |
+| `{ command = "..." }` | Command, a shell command of your own. The text must not be empty or only spaces |
 
 On Linux a custom command runs with `sh -c`. On Windows it runs as `cmd.exe /D /S /C "<command>"`, without a console window. Put a command with backslashes in single quotes, as in `{ command = 'start C:\Windows' }`. If a command fails within its first five seconds, the overlay says so.
 
