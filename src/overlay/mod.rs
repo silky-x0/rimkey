@@ -630,10 +630,10 @@ mod tests {
         let japanese = "コマンド「wpctl」を実行できませんでした。そのようなファイルやディレクトリはありません。設定ファイルを確認してください。";
         let is_background = |pixel| pixel == [0x40, 0x00, 0x80];
         for text in [
-            japanese.repeat(3),
-            "漢".repeat(150),
-            "😀".repeat(150),
-            "W".repeat(200),
+            japanese.repeat(12),
+            "漢".repeat(600),
+            "😀".repeat(600),
+            "W".repeat(600),
         ] {
             let state = state([Event::Status(Status::Failed(text.clone()))]);
             assert!(state.note().0.ends_with('…'), "{text}");
