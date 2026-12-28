@@ -445,16 +445,7 @@ impl Contacts {
                 Some(_) => {}
             }
         }
-        // The engine follows a landing finger only if no other is down.
-        touches.sort_by_key(|input| {
-            matches!(
-                input,
-                Input::Touch {
-                    phase: Phase::Down,
-                    ..
-                }
-            )
-        });
+        crate::platform::landings_last(&mut touches);
         touches
     }
 

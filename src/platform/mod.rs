@@ -23,7 +23,7 @@ pub use windows::{
 use crate::config::Action;
 use std::path::PathBuf;
 
-use crate::engine::{Input, Level};
+use crate::engine::{Input, Level, Phase};
 use crate::geometry::Point;
 
 pub const NO_INPUT_PERMISSION: &str = "Rimkey may not read the touchpad and keyboard. Run\n  \
@@ -43,12 +43,25 @@ pub enum RecordEvent {
 }
 
 impl RecordEvent {
-    pub(crate) fn end(phase: crate::engine::Phase) -> Self {
+    pub(crate) fn end(phase: Phase) -> Self {
         match phase {
-            crate::engine::Phase::Cancel => Self::Cancel,
+            Phase::Cancel => Self::Cancel,
             _ => Self::Lift,
         }
     }
+}
+
+fn landings_last(touches: &mut [Input]) {
+    // The engine follows a landing finger only if no other is down.
+    touches.sort_by_key(|input| {
+        matches!(
+            input,
+            Input::Touch {
+                phase: Phase::Down,
+                ..
+            }
+        )
+    });
 }
 
 /// Device files to use instead of searching for them.
