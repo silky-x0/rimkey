@@ -22,8 +22,7 @@ const PAD_SIZE: Size = Size::new(480.0, 300.0);
 const COMPACT_SIZE: Size = Size::new(260.0, 72.0);
 const NOTE_SIZE: Size = Size::new(460.0, 96.0);
 const NOTE_TEXT: f32 = 14.0;
-const NOTE_PADDING: f32 = 20.0;
-const FAILURE_CHARS: usize = 150;
+const NOTE_PADDING: [f32; 2] = [12.0, 20.0];
 const FAILURE_TIME: Duration = Duration::from_secs(3);
 /// How long "No match" outlives the pad.
 const MISS_TIME: Duration = Duration::from_millis(700);
@@ -139,6 +138,7 @@ impl State {
                 self.touched = View::default();
                 self.changes += 1;
                 self.status = None;
+                self.failure = None;
                 self.missed = false;
             }
             Event::Hide => {
@@ -206,10 +206,9 @@ impl State {
         let Some(failure) = &self.failure else {
             return (pad_view::NO_MATCH.into(), pad_view::INK);
         };
-        let mut shown: String = failure.chars().take(FAILURE_CHARS).collect();
-        if shown.len() < failure.len() {
-            shown.push('…');
-        }
+        let [y, x] = NOTE_PADDING;
+        let room = Size::new(NOTE_SIZE.width - 2.0 * x, NOTE_SIZE.height - 2.0 * y);
+        let shown = pad_view::shorten_lines(failure, NOTE_TEXT, pad_view::SANS, room);
         (shown, pad_view::ERROR)
     }
 
@@ -251,7 +250,7 @@ impl State {
         let (shown, color) = self.note();
         let width = pad_view::text_width(&shown, NOTE_TEXT, pad_view::SANS);
         // See `pad_view::draw_text` for right-to-left text in one line.
-        let align = if width <= NOTE_SIZE.width - 2.0 * NOTE_PADDING {
+        let align = if width <= NOTE_SIZE.width - 2.0 * NOTE_PADDING[1] {
             text::Alignment::Default
         } else {
             text::Alignment::Center
@@ -263,7 +262,7 @@ impl State {
                 .align_x(align)
                 .wrapping(text::Wrapping::WordOrGlyph),
         )
-        .padding([12.0, NOTE_PADDING])
+        .padding(NOTE_PADDING)
         .style(|_| {
             container::background(pad_view::PLATE)
                 .border(border::rounded(12).width(1).color(pad_view::BORDER))
@@ -339,6 +338,59 @@ mod tests {
 
     fn failed() -> Event {
         Event::Status(Status::Failed("no player".into()))
+    }
+
+    fn is_error([r, g, _]: [u8; 3]) -> bool {
+        r > 0xb0 && g < 0xa0
+    }
+
+    #[test]
+    fn a_new_hold_clears_the_last_failure() {
+        let state = state([show(), failed(), Event::Hide, show_compact()]);
+        assert_eq!(state.failure, None);
+    }
+
+    #[test]
+    fn a_late_failure_during_a_hold_is_still_shown() {
+        let mut state = state([show_compact(), failed()]);
+        let picture = Screen::new(COMPACT_SIZE).draw(state.view::<()>());
+        assert!(
+            picture
+                .find(iced::Rectangle::with_size(COMPACT_SIZE), is_error)
+                .is_some()
+        );
+        state.handle(Event::Hide);
+        assert_eq!(state.surface(), Some(Surface::Note));
+    }
+
+    #[test]
+    fn a_failure_never_replaces_the_touched_readout() {
+        let touch = View {
+            zone: Some(Zone::Edge(Side::Right)),
+            touch: Some([99.0, 20.0]),
+            ..View::default()
+        };
+        let level = Status::Level {
+            level: crate::engine::Level::Brightness,
+            percent: 50,
+            muted: false,
+        };
+        let state = state([
+            show_compact(),
+            Event::View(touch),
+            Event::Status(level),
+            failed(),
+        ]);
+        let picture = Screen::new(COMPACT_SIZE).draw(state.view::<()>());
+        let all = iced::Rectangle::with_size(COMPACT_SIZE);
+        assert!(
+            picture.find(all, crate::headless::is_ink).is_some(),
+            "no readout drawn"
+        );
+        assert!(
+            picture.find(all, is_error).is_none(),
+            "failure over the readout"
+        );
     }
 
     #[test]
@@ -561,14 +613,36 @@ mod tests {
 
     #[test]
     fn a_long_failure_ends_in_an_ellipsis() {
-        let shown = |text: String| {
-            let state = state([Event::Status(Status::Failed(text))]);
+        let shown = |text: &str| {
+            let state = state([Event::Status(Status::Failed(text.into()))]);
             state.note().0
         };
-        assert_eq!(shown("ä".repeat(FAILURE_CHARS)), "ä".repeat(FAILURE_CHARS));
-        let cut = shown("ä".repeat(FAILURE_CHARS + 1));
-        assert_eq!(cut, "ä".repeat(FAILURE_CHARS) + "…");
+        assert_eq!(shown("no player"), "no player");
+        let long = "The command could not be started. ".repeat(20);
+        let cut = shown(&long);
+        let kept = cut.strip_suffix('…').unwrap_or_else(|| panic!("{cut}"));
+        assert!(kept.len() > 100 && long.starts_with(kept), "{cut}");
         assert_eq!(state([]).note().0, pad_view::NO_MATCH);
+    }
+
+    #[test]
+    fn a_failure_of_wide_letters_stays_on_its_note() {
+        let japanese = "コマンド「wpctl」を実行できませんでした。そのようなファイルやディレクトリはありません。設定ファイルを確認してください。";
+        let is_background = |pixel| pixel == [0x40, 0x00, 0x80];
+        for text in [
+            japanese.repeat(3),
+            "漢".repeat(150),
+            "😀".repeat(150),
+            "W".repeat(200),
+        ] {
+            let state = state([Event::Status(Status::Failed(text.clone()))]);
+            assert!(state.note().0.ends_with('…'), "{text}");
+            let picture = Screen::new(NOTE_SIZE).draw(state.view::<()>());
+            picture.save(&format!("note-wide-{}", text.chars().next().unwrap()));
+            let top = Rectangle::new(iced::Point::ORIGIN, Size::new(NOTE_SIZE.width, 4.0));
+            let plate = picture.find(top, |pixel| !is_background(pixel));
+            assert_eq!(plate, None, "{text}: the plate is taller than the Note");
+        }
     }
 
     #[test]

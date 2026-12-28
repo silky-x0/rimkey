@@ -224,8 +224,14 @@ mod tests {
     use iced::advanced::Renderer as _;
     use iced::advanced::text::{self, Renderer as _};
     use iced::alignment::Vertical;
+    use iced::widget::canvas;
 
     use super::*;
+    use crate::config::Config;
+    use crate::engine::{Level, View};
+    use crate::geometry::{Layout, Pad};
+    use crate::overlay::Status;
+    use crate::pad_view::{PadView, Projection};
 
     /// The menus and text fields of iced clip to a viewport, which a scrolled area cuts.
     #[test]
@@ -252,5 +258,119 @@ mod tests {
         assert!(picture.find(layer, is_ink).is_some());
         let below = Rectangle::new(Point::new(0.0, 30.0), Size::new(200.0, 30.0));
         assert_eq!(picture.find(below, is_ink), None);
+    }
+
+    const PAD: Pad = Pad {
+        width_mm: 101.0,
+        height_mm: 52.0,
+    };
+    const FULL: Size = Size::new(480.0, 247.0);
+
+    fn pad(config: &Config, status: Option<&Status>, failure: Option<&str>) -> Picture {
+        let view = PadView {
+            config,
+            layout: Layout::new(&config.edges, PAD),
+            view: View::default(),
+            status,
+            failure,
+            shape: None,
+            hint: "No shapes yet",
+            selected: None,
+            ghost: false,
+        };
+        let c = canvas::Canvas::new(view)
+            .width(FULL.width)
+            .height(FULL.height);
+        Screen::new(FULL).draw(Element::<()>::from(c))
+    }
+
+    /// Pixels that differ between `a` and `b` outside `inside`.
+    fn changed_outside(a: &Picture, b: &Picture, inside: Rectangle) -> Option<Rectangle> {
+        let mut found: Option<Rectangle> = None;
+        for (i, (x, y)) in a.pixels.iter().zip(&b.pixels).enumerate() {
+            let at = Point::new((i % a.width) as f32, (i / a.width) as f32);
+            if x != y && !inside.contains(at) {
+                let pixel = Rectangle::new(at, Size::new(1.0, 1.0));
+                found = Some(found.map_or(pixel, |all| all.union(&pixel)));
+            }
+        }
+        found
+    }
+
+    /// The smallest Canvas the config accepts: 11 mm by 10 mm.
+    fn smallest_canvas() -> Config {
+        let mut config = Config::default();
+        config.edges.left.size_mm = 45.0;
+        config.edges.right.size_mm = 45.0;
+        config.edges.top.size_mm = 21.0;
+        config.edges.bottom.size_mm = 21.0;
+        config.validate(PAD).expect("a valid config");
+        config
+    }
+
+    #[test]
+    fn a_readout_stays_on_the_smallest_valid_canvas() {
+        let config = smallest_canvas();
+        let canvas = Projection::new(PAD, FULL).rect(&Layout::new(&config.edges, PAD).canvas());
+        let empty = pad(&config, None, None);
+        let level = Status::Level {
+            level: Level::Brightness,
+            percent: 100,
+            muted: false,
+        };
+        let with = pad(&config, Some(&level), None);
+        with.save("smallest-canvas-readout");
+        assert_eq!(
+            changed_outside(&empty, &with, canvas),
+            None,
+            "canvas {canvas:?}"
+        );
+        assert!(with.find(canvas, is_ink).is_some(), "no readout drawn");
+    }
+
+    #[test]
+    fn a_failure_stays_on_the_smallest_valid_canvas() {
+        let config = smallest_canvas();
+        let canvas = Projection::new(PAD, FULL).rect(&Layout::new(&config.edges, PAD).canvas());
+        let empty = pad(&config, None, None);
+        let with = pad(&config, None, Some("Mute failed: wpctl was not found"));
+        with.save("smallest-canvas-failure");
+        assert_eq!(
+            changed_outside(&empty, &with, canvas),
+            None,
+            "canvas {canvas:?}"
+        );
+    }
+
+    #[test]
+    fn a_failure_with_a_readout_stays_on_the_smallest_valid_canvas() {
+        let config = smallest_canvas();
+        let canvas = Projection::new(PAD, FULL).rect(&Layout::new(&config.edges, PAD).canvas());
+        let empty = pad(&config, None, None);
+        let level = Status::Level {
+            level: Level::Brightness,
+            percent: 100,
+            muted: false,
+        };
+        let with = pad(
+            &config,
+            Some(&level),
+            Some("Mute failed: wpctl was not found"),
+        );
+        with.save("smallest-canvas-readout-failure");
+        assert_eq!(
+            changed_outside(&empty, &with, canvas),
+            None,
+            "canvas {canvas:?}"
+        );
+        let is_failure = |[r, g, _]: [u8; 3]| r > 0xb0 && g < 0xa0;
+        if let (Some(figure), Some(failure)) =
+            (with.find(canvas, is_ink), with.find(canvas, is_failure))
+        {
+            assert!(
+                !failure.intersects(&figure),
+                "failure {failure:?} over figure {figure:?}"
+            );
+        }
     }
 }

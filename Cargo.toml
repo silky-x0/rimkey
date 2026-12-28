@@ -9,6 +9,7 @@ iced = { version = "0.14", default-features = false, features = ["advanced", "ca
 dirs = "7.0.0"
 serde = { version = "1.0.230", features = ["derive"] }
 toml = { version = "1.2.3", features = ["preserve_order"] }
+unicode-segmentation = "1.14.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev = "0.13"
