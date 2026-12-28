@@ -23,6 +23,7 @@ pub const OVERLAY_DELAY_MS: RangeInclusive<u32> = 0..=5000;
 pub const EDGE_SIZE_MM: RangeInclusive<f32> = 1.0..=100.0;
 pub const SENSITIVITY: RangeInclusive<f32> = 0.1..=10.0;
 pub const SEEK_SECONDS: RangeInclusive<u16> = 1..=600;
+pub const DEFAULT_SEEK_SECONDS: u16 = 5;
 pub const BUTTON_COUNT: RangeInclusive<usize> = 1..=10;
 pub const MIN_CANVAS_MM: f32 = 10.0;
 pub const MAX_SAMPLE_POINTS: usize = 1000;
@@ -477,10 +478,6 @@ fn command_text<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Error> 
     from.deserialize_str(Text)
 }
 
-fn default_seek_seconds() -> u16 {
-    5
-}
-
 fn enabled() -> bool {
     true
 }
@@ -537,7 +534,7 @@ impl Default for Edges {
                 10.0,
                 [0x4f, 0xd1, 0x9c],
                 Behavior::Seek {
-                    seconds: default_seek_seconds(),
+                    seconds: DEFAULT_SEEK_SECONDS,
                 },
             ),
         }
@@ -610,7 +607,7 @@ impl PartialBehavior {
                 let (seconds, span) = take_spanned(seconds);
                 (
                     Behavior::Seek {
-                        seconds: seconds.unwrap_or_else(default_seek_seconds),
+                        seconds: seconds.unwrap_or(DEFAULT_SEEK_SECONDS),
                     },
                     span,
                     None,

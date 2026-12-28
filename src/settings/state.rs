@@ -254,7 +254,7 @@ impl Edge {
             color: String::from(self.color),
             seek: match self.behavior {
                 Behavior::Seek { seconds } => seconds.to_string(),
-                _ => "5".into(),
+                _ => config::DEFAULT_SEEK_SECONDS.to_string(),
             },
             commands: buttons.iter().map(|b| command_of(&b.action)).collect(),
             buttons,
@@ -717,7 +717,8 @@ impl Settings {
                     BehaviorKind::Volume => Behavior::Volume,
                     BehaviorKind::Brightness => Behavior::Brightness,
                     BehaviorKind::Seek => {
-                        let seconds = number(&text.seek, config::SEEK_SECONDS).unwrap_or(5);
+                        let seconds = number(&text.seek, config::SEEK_SECONDS)
+                            .unwrap_or(config::DEFAULT_SEEK_SECONDS);
                         text.seek = seconds.to_string();
                         Behavior::Seek { seconds }
                     }
