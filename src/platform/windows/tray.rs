@@ -13,7 +13,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
-use super::daemon_running;
+use super::{claim, daemon_running};
 
 const CLASS: PCWSTR = w!("RimkeyTray");
 const SETTINGS_TITLE: PCWSTR = w!("Rimkey settings");
@@ -25,9 +25,17 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const SETTINGS: usize = 1;
 const START_AT_LOGIN: usize = 2;
 const QUIT: usize = 3;
+const SHOW_ICON: usize = 1;
+const SHOW_ICON_AGAIN_MS: u32 = 1000;
 const START_TIME: Duration = Duration::from_secs(2);
+const SETTINGS_START_TIME: Duration = Duration::from_secs(5);
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("Rimkey");
+/// Where Startup Apps in Windows' settings keeps its switches, under the name in the Run key.
+const STARTUP_APPS_KEY: PCWSTR =
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+/// Exists while a settings window is open.
+const SETTINGS_OPEN: PCWSTR = w!("Local\\RimkeySettings");
 
 /// The icon beside the clock. Needs a message loop on its thread.
 pub struct Tray(HWND);
@@ -91,6 +99,7 @@ unsafe extern "system" fn on_message(
             _ => {}
         },
         WM_CLOSE => quit(window),
+        WM_TIMER if value.0 == SHOW_ICON => show_icon(window),
         WM_ENDSESSION if value.0 != 0 => quit(window),
         _ if message == taskbar_created() => show_icon(window),
         // SAFETY: passes on what Windows gave.
@@ -130,9 +139,14 @@ fn show_icon(window: HWND) {
     // SAFETY: `data` is filled in and outlives the calls.
     unsafe {
         data.hIcon = app_icon(GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()));
-        // After a login the taskbar may not be there yet. `TaskbarCreated` comes then.
-        if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
+        // A taskbar that is not there yet or busy refuses, or adds the icon after the answer is due.
+        let shown = Shell_NotifyIconW(NIM_ADD, &data).as_bool()
+            || Shell_NotifyIconW(NIM_MODIFY, &data).as_bool();
+        if shown {
             let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
+            let _ = KillTimer(Some(window), SHOW_ICON);
+        } else {
+            SetTimer(Some(window), SHOW_ICON, SHOW_ICON_AGAIN_MS, None);
         }
         let _ = DestroyIcon(data.hIcon);
     }
@@ -173,19 +187,47 @@ fn menu(window: HWND) {
 }
 
 fn open_settings() {
-    // SAFETY: the title is static.
-    unsafe {
-        if let Ok(window) = FindWindowW(None, SETTINGS_TITLE) {
-            if IsIconic(window).as_bool() {
-                let _ = ShowWindow(window, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(window);
-            return;
-        }
-    }
-    if let Err(problem) = start("settings") {
+    if !raise_settings()
+        && let Err(problem) = start("settings")
+    {
         eprintln!("{problem}");
     }
+}
+
+/// `false` if no settings window is open.
+fn raise_settings() -> bool {
+    // SAFETY: the title is static.
+    unsafe {
+        let Ok(window) = FindWindowW(None, SETTINGS_TITLE) else {
+            return false;
+        };
+        if IsIconic(window).as_bool() {
+            let _ = ShowWindow(window, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(window);
+    }
+    true
+}
+
+/// `false` if this process is the one that opens the settings window.
+pub fn show_open_settings() -> bool {
+    let deadline = Instant::now() + SETTINGS_START_TIME;
+    while Instant::now() < deadline {
+        match claim(SETTINGS_OPEN) {
+            Ok(None) => {}
+            // Kept until the process ends.
+            Ok(Some(mark)) => {
+                std::mem::forget(mark);
+                return false;
+            }
+            Err(_) => return false,
+        }
+        if raise_settings() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    false
 }
 
 fn start(subcommand: &str) -> Result<(), String> {
@@ -215,9 +257,11 @@ pub fn open_from_shell() -> Result<(), String> {
 }
 
 fn starts_at_login() -> bool {
-    // SAFETY: only asks whether the value exists.
+    let mut switch = [0u8; 12];
+    let mut size = switch.len() as u32;
+    // SAFETY: the first call only asks whether the value exists, and `size` is that of `switch`.
     unsafe {
-        RegGetValueW(
+        let has_command = RegGetValueW(
             HKEY_CURRENT_USER,
             RUN_KEY,
             RUN_VALUE,
@@ -225,9 +269,23 @@ fn starts_at_login() -> bool {
             None,
             None,
             None,
-        )
-        .is_ok()
+        );
+        let has_switch = RegGetValueW(
+            HKEY_CURRENT_USER,
+            STARTUP_APPS_KEY,
+            RUN_VALUE,
+            RRF_RT_REG_BINARY,
+            None,
+            Some(switch.as_mut_ptr().cast()),
+            Some(&mut size),
+        );
+        has_command.is_ok() && (has_switch.is_err() || is_switched_on(&switch))
     }
+}
+
+/// Startup Apps writes an even number first for on and an odd one for off.
+fn is_switched_on(switch: &[u8]) -> bool {
+    switch.first().is_none_or(|state| state % 2 == 0)
 }
 
 fn set_start_at_login(wanted: bool) {
@@ -237,7 +295,9 @@ fn set_start_at_login(wanted: bool) {
     let command = HSTRING::from(format!("\"{}\" daemon", rimkey.display()));
     // SAFETY: the length covers the text and its closing zero.
     let result = unsafe {
-        if wanted {
+        // Without its switch the program counts as switched on.
+        let switch = RegDeleteKeyValueW(HKEY_CURRENT_USER, STARTUP_APPS_KEY, RUN_VALUE);
+        let changed = if wanted {
             let size = (command.len() + 1) * 2;
             let command = Some(command.as_ptr().cast());
             RegSetKeyValueW(
@@ -250,10 +310,13 @@ fn set_start_at_login(wanted: bool) {
             )
         } else {
             RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE)
-        }
+        };
+        [switch, changed]
     };
-    if result.is_err() {
-        eprintln!("cannot change start at login: {result:?}");
+    for result in result {
+        if !matches!(result, ERROR_SUCCESS | ERROR_FILE_NOT_FOUND) {
+            eprintln!("cannot change start at login: {result:?}");
+        }
     }
 }
 
@@ -273,5 +336,19 @@ pub fn app_icon(size: i32) -> HICON {
                 )
             })
             .map_or_else(|_| HICON::default(), |icon| HICON(icon.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_apps_can_switch_rimkey_off() {
+        assert!(is_switched_on(&[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(is_switched_on(&[6, 0, 0, 0]));
+        assert!(!is_switched_on(&[3, 0, 0, 0, 0x5b, 0x1c, 0x92, 0x6e]));
+        assert!(!is_switched_on(&[7, 0, 0, 0]));
+        assert!(is_switched_on(&[]));
     }
 }

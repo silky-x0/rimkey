@@ -1,4 +1,7 @@
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::channel;
 use std::thread;
@@ -9,12 +12,14 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager as SessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
 };
+use windows::Win32::Foundation::MAX_PATH;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::RemoteDesktop::*;
 use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -23,8 +28,8 @@ use windows::core::{PWSTR, w};
 use windows_future::IAsyncOperation;
 
 use super::brightness::Brightness;
-use super::input::{MASK_KEY, key, send_input};
-use super::keys::is_down;
+use super::input::{LIFTED, MASK_KEY, OWN_INPUT, RESTORED, marked, send_input};
+use super::keys::{MODIFIERS, is_down};
 use crate::config::Action;
 use crate::engine::Level;
 use crate::overlay::{self, Status};
@@ -38,23 +43,22 @@ const NO_SOUND_ANSWER: &str = "The sound system does not answer";
 const NO_PLAYER_ANSWER: &str = "The media player does not answer";
 const PLAYER_REFUSED: &str = "The media player cannot do this now";
 const TICKS_PER_SECOND: i64 = 10_000_000;
+/// How long a player may take to tell its position after a seek.
+const SEEK_TOLD: i64 = 2 * TICKS_PER_SECOND;
 /// Seconds from 1601, where Windows starts to count, to 1970.
 const UNIX_EPOCH_SECONDS: i64 = 11_644_473_600;
-const MODIFIERS: [VIRTUAL_KEY; 8] = [
-    VK_LMENU,
-    VK_RMENU,
-    VK_LCONTROL,
-    VK_RCONTROL,
-    VK_LSHIFT,
-    VK_RSHIFT,
-    VK_LWIN,
-    VK_RWIN,
-];
-
 /// What one thread keeps between its jobs.
 #[derive(Default)]
 pub struct Worker {
     brightness: Brightness,
+    last_seek: Option<Position>,
+}
+
+/// Where a player was at a time, both in Windows' ticks of 100 ns.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Position {
+    position: i64,
+    at: i64,
 }
 
 impl Worker {
@@ -73,7 +77,9 @@ impl Worker {
                 muted: false,
             },
             Job::Seek { seconds } => {
-                limited(NO_PLAYER_ANSWER, move || seek(seconds))?;
+                let last = self.last_seek.take();
+                let sought = limited(NO_PLAYER_ANSWER, move || seek(seconds, last))?;
+                self.last_seek = Some(sought);
                 Status::Seek { seconds }
             }
             Job::Run { name, action } => return act(name, action, events),
@@ -236,7 +242,8 @@ fn answered(asked: windows::core::Result<IAsyncOperation<bool>>) -> Result<(), S
     }
 }
 
-fn seek(seconds: i32) -> Result<(), String> {
+/// Returns where the player is now.
+fn seek(seconds: i32, last_seek: Option<Position>) -> Result<Position, String> {
     let player = player()?;
     let target = || {
         let timeline = player.GetTimelineProperties()?;
@@ -246,29 +253,44 @@ fn seek(seconds: i32) -> Result<(), String> {
         let now = UNIX_EPOCH_SECONDS * TICKS_PER_SECOND + (now.as_nanos() / 100) as i64;
         let info = player.GetPlaybackInfo()?;
         let playing = info.PlaybackStatus()? == PlaybackStatus::Playing;
-        // Players report where they were at a time in the past.
-        let since = if playing {
-            now - timeline.LastUpdatedTime()?.UniversalTime
-        } else {
-            0
+        // A player that does not tell its rate gives no object.
+        let rate = info.PlaybackRate().and_then(|rate| rate.Value());
+        let told = Position {
+            position: timeline.Position()?.Duration,
+            at: timeline.LastUpdatedTime()?.UniversalTime,
         };
-        Ok::<_, windows::core::Error>(seek_target(
-            timeline.Position()?.Duration,
-            since,
-            seconds,
-            (
-                timeline.MinSeekTime()?.Duration,
-                timeline.MaxSeekTime()?.Duration,
-            ),
-        ))
+        let range = (
+            timeline.MinSeekTime()?.Duration,
+            timeline.MaxSeekTime()?.Duration,
+        );
+        let rate = if playing { rate.unwrap_or(1.0) } else { 0.0 };
+        Ok::<_, windows::core::Error>(Position {
+            position: seek_target(newest(told, last_seek, now), now, rate, seconds, range),
+            at: now,
+        })
     };
     let target = target().map_err(|_| PLAYER_REFUSED)?;
-    answered(player.TryChangePlaybackPositionAsync(target))
+    answered(player.TryChangePlaybackPositionAsync(target.position))?;
+    Ok(target)
 }
 
-/// Everything but `seconds` is in Windows' ticks of 100 ns.
-fn seek_target(position: i64, since: i64, seconds: i32, (first, last): (i64, i64)) -> i64 {
-    let target = position + since.max(0) + i64::from(seconds) * TICKS_PER_SECOND;
+/// A player tells its new position some time after a seek, and until then the old one.
+fn newest(told: Position, last_seek: Option<Position>, now: i64) -> Position {
+    last_seek
+        .filter(|seek| seek.at > told.at && now - seek.at < SEEK_TOLD)
+        .unwrap_or(told)
+}
+
+/// The time is in Windows' ticks of 100 ns.
+fn seek_target(
+    from: Position,
+    now: i64,
+    rate: f64,
+    seconds: i32,
+    (first, last): (i64, i64),
+) -> i64 {
+    let since = ((now - from.at).max(0) as f64 * rate) as i64;
+    let target = from.position + since + i64::from(seconds) * TICKS_PER_SECOND;
     // A player that does not know its range reports an empty one.
     if last > first {
         target.clamp(first, last)
@@ -278,29 +300,37 @@ fn seek_target(position: i64, since: i64, seconds: i32, (first, last): (i64, i64
 }
 
 /// Presses keys together. The held Trigger Key would turn them into another shortcut, so it goes up
-/// for that moment. `State::key_event` repairs a release that falls in between.
+/// for that moment.
 fn press(keys: &[VIRTUAL_KEY]) -> Result<(), String> {
-    let held: Vec<_> = MODIFIERS
+    let mut held = MODIFIERS.to_vec();
+    held.retain(|modifier| is_down(modifier.0));
+    let inputs: Vec<_> = chord(&held, keys)
         .into_iter()
-        .filter(|modifier| is_down(modifier.0))
+        .map(|(pressed, down, mark)| marked(pressed, down, mark))
         .collect();
-    let mask = [key(MASK_KEY, true), key(MASK_KEY, false)];
-    let mut inputs = Vec::new();
-    if !held.is_empty() {
-        inputs.extend(mask);
-    }
-    inputs.extend(held.iter().map(|&held| key(held, false)));
-    inputs.extend(keys.iter().map(|&pressed| key(pressed, true)));
-    inputs.extend(keys.iter().rev().map(|&pressed| key(pressed, false)));
-    inputs.extend(held.iter().map(|&held| key(held, true)));
-    if !held.is_empty() {
-        inputs.extend(mask);
-    }
     if send_input(&inputs) {
         Ok(())
     } else {
         Err("The window in front does not let Rimkey press keys".into())
     }
+}
+
+/// Puts `held` up and down again after the keys. The input thread repairs a mismatch once
+/// Windows has taken every key event before it. The mask keeps Alt and Win from opening a menu.
+fn chord(held: &[VIRTUAL_KEY], keys: &[VIRTUAL_KEY]) -> Vec<(VIRTUAL_KEY, bool, usize)> {
+    let mask = [(MASK_KEY, true, OWN_INPUT), (MASK_KEY, false, OWN_INPUT)];
+    let mask = if held.is_empty() { &[][..] } else { &mask };
+    let mut inputs = mask.to_vec();
+    inputs.extend(held.iter().map(|&held| (held, false, LIFTED)));
+    inputs.extend(keys.iter().map(|&pressed| (pressed, true, OWN_INPUT)));
+    inputs.extend(
+        keys.iter()
+            .rev()
+            .map(|&pressed| (pressed, false, OWN_INPUT)),
+    );
+    inputs.extend(held.iter().map(|&held| (held, true, RESTORED)));
+    inputs.extend(mask);
+    inputs
 }
 
 /// Snipping Tool copies the screen as it opens, so the Overlay must be off it.
@@ -337,8 +367,19 @@ fn open_snipping_overlay() -> Result<(), String> {
     }
 }
 
+/// By its full path, because Windows looks for a bare name in Rimkey's own folder first.
+fn cmd() -> Result<PathBuf, String> {
+    let mut folder = [0; MAX_PATH as usize];
+    // SAFETY: takes only the buffer.
+    let length = unsafe { GetSystemDirectoryW(Some(&mut folder)) } as usize;
+    match folder.get(..length) {
+        Some(folder) if length > 0 => Ok(Path::new(&OsString::from_wide(folder)).join("cmd.exe")),
+        _ => Err("Cannot find the folder of cmd".into()),
+    }
+}
+
 fn run_command(name: String, command: &str, events: Events) -> Result<(), String> {
-    let mut child = Command::new("cmd")
+    let mut child = Command::new(cmd()?)
         // With /S only the outer quotes go, so the command keeps its own.
         .raw_arg(format!("/D /S /C \"{command}\""))
         .stdin(Stdio::null())
@@ -370,6 +411,7 @@ mod tests {
 
     use super::*;
     use crate::overlay::Event;
+    use crate::platform::windows::keys::{Keys, up_with};
 
     /// Every message after the start, once the command has ended.
     fn run(command: &str) -> Vec<Event> {
@@ -385,6 +427,12 @@ mod tests {
             panic!("{events:?}");
         };
         assert_eq!(*status, Status::Failed("Mine failed with code 7".into()));
+    }
+
+    #[test]
+    fn commands_run_in_the_cmd_of_windows() {
+        let cmd = cmd().unwrap();
+        assert!(cmd.is_absolute() && cmd.exists(), "{cmd:?}");
     }
 
     #[test]
@@ -409,9 +457,240 @@ mod tests {
     #[test]
     fn seeking_counts_from_where_the_player_is_now() {
         const S: i64 = TICKS_PER_SECOND;
-        assert_eq!(seek_target(10 * S, 3 * S, 5, (0, 100 * S)), 18 * S);
-        assert_eq!(seek_target(10 * S, 0, -15, (0, 100 * S)), 0);
-        assert_eq!(seek_target(98 * S, 0, 5, (0, 100 * S)), 100 * S);
-        assert_eq!(seek_target(98 * S, -S, 5, (0, 0)), 103 * S);
+        let target = |position, since, rate, seconds, last| {
+            let from = Position {
+                position,
+                at: 7 * S,
+            };
+            seek_target(from, 7 * S + since, rate, seconds, (0, last))
+        };
+        assert_eq!(target(10 * S, 3 * S, 1.0, 5, 100 * S), 18 * S);
+        assert_eq!(target(10 * S, 60 * S, 2.0, 5, 200 * S), 135 * S);
+        assert_eq!(target(10 * S, 60 * S, 0.0, 5, 200 * S), 15 * S, "paused");
+        assert_eq!(target(10 * S, 0, 1.0, -15, 100 * S), 0);
+        assert_eq!(target(98 * S, 0, 1.0, 5, 100 * S), 100 * S);
+        assert_eq!(target(98 * S, -S, 1.0, 5, 0), 103 * S);
+    }
+
+    #[test]
+    fn a_seek_counts_from_the_one_before_until_the_player_tells() {
+        const S: i64 = TICKS_PER_SECOND;
+        let seek = Position {
+            position: 50 * S,
+            at: 20 * S,
+        };
+        let told = |at| Position {
+            position: 10 * S,
+            at,
+        };
+        let newest = |told, now| newest(told, Some(seek), now);
+        assert_eq!(newest(told(3 * S), 20 * S + 1), seek);
+        assert_eq!(newest(told(20 * S + 1), 21 * S), told(20 * S + 1));
+        let never_told = told(3 * S);
+        assert_eq!(newest(never_told, 20 * S + SEEK_TOLD), never_told);
+    }
+
+    #[test]
+    fn a_chord_puts_held_modifiers_up_and_down_again() {
+        let alone = [(VK_LWIN, true, OWN_INPUT), (VK_LWIN, false, OWN_INPUT)];
+        assert_eq!(chord(&[], &[VK_LWIN]), alone);
+        let mask = [(MASK_KEY, true, OWN_INPUT), (MASK_KEY, false, OWN_INPUT)];
+        let pressed = [
+            (VK_LMENU, false, LIFTED),
+            (VK_LWIN, true, OWN_INPUT),
+            (VK_D, true, OWN_INPUT),
+            (VK_D, false, OWN_INPUT),
+            (VK_LWIN, false, OWN_INPUT),
+            (VK_LMENU, true, RESTORED),
+        ];
+        let expected = [&mask[..], &pressed, &mask].concat();
+        assert_eq!(chord(&[VK_LMENU], &[VK_LWIN, VK_D]), expected);
+    }
+
+    /// Windows takes key events in the order they come, each once every program's hook has let it
+    /// through, and the input thread reads them later in that order. A keyboard event comes at any
+    /// point around one or two chords, and every order of the threads ends with the modifiers that
+    /// the keyboard holds down and no others.
+    #[test]
+    fn no_order_of_a_key_event_and_a_chord_leaves_a_modifier_wrong() {
+        const KEYBOARD: usize = 1;
+
+        #[derive(Clone)]
+        struct Run {
+            queue: Vec<(VIRTUAL_KEY, bool, usize)>,
+            taken: usize,
+            read: usize,
+            // What Windows takes for held, and what the keyboard holds.
+            down: Vec<VIRTUAL_KEY>,
+            holds: Vec<VIRTUAL_KEY>,
+            keys: Keys,
+            event: Option<(VIRTUAL_KEY, bool)>,
+            chords_left: usize,
+        }
+
+        #[derive(PartialEq, Eq, Hash)]
+        struct RunKey {
+            queue: Vec<(u16, bool, usize)>,
+            taken: usize,
+            read: usize,
+            down: Vec<u16>,
+            holds: Vec<u16>,
+            keys: Keys,
+            event: Option<(u16, bool)>,
+            chords_left: usize,
+        }
+
+        impl Run {
+            fn set(keys: &mut Vec<VIRTUAL_KEY>, key: VIRTUAL_KEY, down: bool) {
+                keys.retain(|&other| other != key);
+                if down {
+                    keys.push(key);
+                }
+            }
+
+            /// The keyboard's AltGr comes with a Ctrl that the input thread does not read.
+            fn with_alt_gr(key: VIRTUAL_KEY) -> Vec<VIRTUAL_KEY> {
+                up_with(key).collect()
+            }
+
+            fn state_key(&self) -> RunKey {
+                RunKey {
+                    queue: self
+                        .queue
+                        .iter()
+                        .map(|&(k, down, mark)| (k.0, down, mark))
+                        .collect(),
+                    taken: self.taken,
+                    read: self.read,
+                    down: self.down.iter().map(|k| k.0).collect(),
+                    holds: self.holds.iter().map(|k| k.0).collect(),
+                    keys: self.keys.clone(),
+                    event: self.event.map(|(k, down)| (k.0, down)),
+                    chords_left: self.chords_left,
+                }
+            }
+
+            fn steps(&self) -> Vec<Run> {
+                let mut next = Vec::new();
+                if let Some((key, down)) = self.event {
+                    let mut run = self.clone();
+                    run.queue.push((key, down, KEYBOARD));
+                    for key in Self::with_alt_gr(key) {
+                        Self::set(&mut run.holds, key, down);
+                    }
+                    run.event = None;
+                    next.push(run);
+                }
+                if self.chords_left > 0 {
+                    let mut run = self.clone();
+                    let mut held = MODIFIERS.to_vec();
+                    held.retain(|modifier| run.down.contains(modifier));
+                    run.queue.extend(chord(&held, &[VK_LWIN]));
+                    run.chords_left -= 1;
+                    next.push(run);
+                }
+                if self.taken < self.queue.len() {
+                    let mut run = self.clone();
+                    let (key, down, mark) = run.queue[run.taken];
+                    let keys = if mark == KEYBOARD {
+                        Self::with_alt_gr(key)
+                    } else {
+                        vec![key]
+                    };
+                    for key in keys {
+                        Self::set(&mut run.down, key, down);
+                    }
+                    run.taken += 1;
+                    next.push(run);
+                }
+                if self.read < self.taken {
+                    let mut run = self.clone();
+                    let (key, down, mark) = run.queue[run.read];
+                    match mark {
+                        RESTORED if down && run.keys.let_go(key.0) => {
+                            run.queue.extend([
+                                (key, false, OWN_INPUT),
+                                (MASK_KEY, true, OWN_INPUT),
+                                (MASK_KEY, false, OWN_INPUT),
+                            ]);
+                        }
+                        OWN_INPUT if !down => {
+                            if run.keys.holds(key.0) {
+                                run.queue.extend([
+                                    (key, true, RESTORED),
+                                    (MASK_KEY, true, OWN_INPUT),
+                                    (MASK_KEY, false, OWN_INPUT),
+                                ]);
+                            } else {
+                                run.keys.record_released(key.0);
+                            }
+                        }
+                        LIFTED | RESTORED | OWN_INPUT => {}
+                        _ => {
+                            let windows = &run.down;
+                            let is_down = |key| windows.contains(&VIRTUAL_KEY(key));
+                            run.keys.change(1, key.0, down, is_down);
+                        }
+                    }
+                    run.read += 1;
+                    assert!(run.queue.len() < 40, "{:?} repeats", run.queue);
+                    next.push(run);
+                }
+                next
+            }
+        }
+
+        let cases = [
+            // (seen_by_keys, down_at_start, keyboard_event, chords)
+            (&[VK_LMENU][..], &[VK_LMENU][..], Some((VK_LMENU, false)), 1),
+            (&[], &[], Some((VK_LMENU, true)), 1),
+            (&[VK_LWIN], &[VK_LWIN], Some((VK_LWIN, false)), 1),
+            (&[], &[], Some((VK_LWIN, true)), 1),
+            (&[VK_RMENU], &[VK_RMENU], Some((VK_RMENU, false)), 1),
+            (&[], &[], Some((VK_RMENU, true)), 1),
+            // Pressed while an elevated window had focus: Keys never saw the press.
+            (&[], &[VK_LMENU], None, 1),
+            (&[], &[VK_LMENU], Some((VK_LMENU, false)), 1),
+            // Two back-to-back chords around a release never loop or leave Alt down.
+            (&[VK_LMENU], &[VK_LMENU], Some((VK_LMENU, false)), 2),
+        ];
+        for (seen_keys, start, event, chords) in cases {
+            let mut keys = Keys::default();
+            for &key in seen_keys {
+                keys.change(1, key.0, true, |_| true);
+            }
+            let holds: Vec<_> = start.iter().copied().flat_map(Run::with_alt_gr).collect();
+            let mut seen = std::collections::HashSet::new();
+            let mut runs = vec![Run {
+                queue: Vec::new(),
+                taken: 0,
+                read: 0,
+                down: holds.clone(),
+                holds,
+                keys,
+                event,
+                chords_left: chords,
+            }];
+            let mut ended = 0;
+            while let Some(run) = runs.pop() {
+                if !seen.insert(run.state_key()) {
+                    continue;
+                }
+                let next = run.steps();
+                if next.is_empty() {
+                    let (mut down, mut holds) = (run.down.clone(), run.holds.clone());
+                    down.sort_by_key(|key| key.0);
+                    holds.sort_by_key(|key| key.0);
+                    assert_eq!(
+                        down, holds,
+                        "{event:?} seen={seen_keys:?} start={start:?}: {:?}",
+                        run.queue
+                    );
+                    ended += 1;
+                }
+                runs.extend(next);
+            }
+            assert!(ended > 0, "{ended}");
+        }
     }
 }

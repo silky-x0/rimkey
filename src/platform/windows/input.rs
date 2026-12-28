@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::io;
+use std::mem::offset_of;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -10,21 +11,27 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 use super::keys::{self, Keys};
+use super::pointer::Pointer;
 use super::touchpad::Touchpad;
 use crate::engine::Input;
 use crate::geometry::Pad;
 
 /// Marks input that Rimkey made itself.
 pub const OWN_INPUT: usize = 0x52_69_6d_6b;
+/// Marks a modifier that Rimkey lifted for one chord and already queued to put down again.
+pub const LIFTED: usize = OWN_INPUT + 1;
+/// Marks a modifier that Rimkey put down again for whoever held it.
+pub const RESTORED: usize = OWN_INPUT + 2;
 /// No keyboard has this key and Windows gives it no meaning.
 pub const MASK_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xe8);
 
 const SET_GRAB: u32 = WM_APP;
-const SET_TRIGGER: u32 = WM_APP + 1;
-const PRESS_MASK_KEY: u32 = WM_APP + 2;
+const GRAB_WHEN_IDLE: u32 = WM_APP + 1;
+const SET_TRIGGER: u32 = WM_APP + 2;
+const PRESS_MASK_KEY: u32 = WM_APP + 3;
 
 /// An answer to `SET_GRAB`. The others are 0 and Windows' error codes.
 const IN_USE: isize = -1;
@@ -34,8 +41,10 @@ const CHECK_TRIGGER_MS: u32 = 250;
 const END_GRAB: usize = 2;
 /// Tap clicks and the wheel's run-out come after the finger has lifted.
 const END_GRAB_MS: u32 = 2000;
-/// The pointer runs a few frames behind the finger.
-const LAST_MOVES: Duration = Duration::from_millis(100);
+const CHECK_TOUCHES: usize = 3;
+/// Precision touchpads report a finger all the time, even one that does not move.
+const SILENT: Duration = Duration::from_millis(100);
+const CLASS: PCWSTR = w!("RimkeyInput");
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Message {
@@ -57,20 +66,30 @@ struct State {
     touchpad: Option<Touchpad>,
     /// `None` if the keyboards are not read.
     keys: Option<Keys>,
-    /// Set while the mask key was pressed for a held Menu key.
-    menu_masked: bool,
-    menu_hook: Option<HHOOK>,
-    grabbed: bool,
+    /// Present while the mask key was pressed for a held Menu key.
+    menu_hook: Option<Hook>,
+    pointer: Pointer,
     /// Present only from a grab until what its touches caused is over.
-    mouse_hook: Option<HHOOK>,
-    /// Buttons whose press was kept from other programs, as bits.
-    hidden_buttons: u32,
-    /// Windows names the device just before it calls the hook for a button or the wheel.
-    button_from_pad: bool,
-    /// When the last finger lifted.
-    lifted: Option<Instant>,
-    /// It names the device of a movement only after the hook.
-    last_move_hidden: bool,
+    mouse_hook: Option<Hook>,
+    grab_when_idle: bool,
+    last_report: Instant,
+}
+
+/// Windows drops a hook that answered too slowly and does not tell, so each use gets a new one.
+struct Hook(HHOOK);
+
+impl Hook {
+    fn new(event: WINDOWS_HOOK_ID, procedure: HOOKPROC) -> windows::core::Result<Self> {
+        // SAFETY: the hook procedures are functions of this program.
+        unsafe { SetWindowsHookExW(event, procedure, None, 0) }.map(Self)
+    }
+}
+
+impl Drop for Hook {
+    fn drop(&mut self) {
+        // SAFETY: the hook is removed once.
+        let _ = unsafe { UnhookWindowsHookEx(self.0) };
+    }
 }
 
 thread_local! {
@@ -121,6 +140,11 @@ impl Reader {
         }
     }
 
+    /// Takes the touchpad as soon as nothing touches it.
+    pub fn grab_when_idle(&self) {
+        self.send(GRAB_WHEN_IDLE, 0);
+    }
+
     pub fn set_trigger(&self, key: u16) {
         self.send(SET_TRIGGER, key.into());
     }
@@ -148,7 +172,6 @@ impl Drop for Reader {
 
 /// The first message is the touchpad, before any input.
 fn open(read_keys: bool, sink: Box<dyn FnMut(Message)>) -> windows::core::Result<HWND> {
-    let class = w!("RimkeyInput");
     // SAFETY: the class name is static, and all pointers outlive the calls.
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
@@ -156,13 +179,13 @@ fn open(read_keys: bool, sink: Box<dyn FnMut(Message)>) -> windows::core::Result
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(on_message),
             hInstance: instance.into(),
-            lpszClassName: class,
+            lpszClassName: CLASS,
             ..Default::default()
         });
         let window = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
-            class,
-            class,
+            CLASS,
+            CLASS,
             WINDOW_STYLE::default(),
             0,
             0,
@@ -178,33 +201,54 @@ fn open(read_keys: bool, sink: Box<dyn FnMut(Message)>) -> windows::core::Result
             sink,
             touchpad: Touchpad::find(),
             keys: read_keys.then(Keys::default),
-            menu_masked: false,
             menu_hook: None,
-            grabbed: false,
+            pointer: Pointer::default(),
             mouse_hook: None,
-            hidden_buttons: 0,
-            button_from_pad: false,
-            lifted: None,
-            last_move_hidden: false,
+            grab_when_idle: false,
+            last_report: Instant::now(),
         };
         state.report_pad();
         STATE.set(Some(state));
 
-        let device = |page, usage, flags| RAWINPUTDEVICE {
-            usUsagePage: page,
-            usUsage: usage,
-            dwFlags: RIDEV_INPUTSINK | flags,
-            hwndTarget: window,
-        };
-        let mut devices = vec![
-            device(0x0d, 0x05, RIDEV_DEVNOTIFY),
-            device(0x01, 0x02, RAWINPUTDEVICE_FLAGS::default()),
-        ];
+        ask_for((0x0d, 0x05), RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, window)?;
         if read_keys {
-            devices.push(device(0x01, 0x06, RAWINPUTDEVICE_FLAGS::default()));
+            ask_for((0x01, 0x06), RIDEV_INPUTSINK, window)?;
         }
-        RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32)?;
         Ok(window)
+    }
+}
+
+const MOUSE: (u16, u16) = (0x01, 0x02);
+
+fn ask_for(
+    (page, usage): (u16, u16),
+    flags: RAWINPUTDEVICE_FLAGS,
+    window: HWND,
+) -> windows::core::Result<()> {
+    let device = RAWINPUTDEVICE {
+        usUsagePage: page,
+        usUsage: usage,
+        dwFlags: flags,
+        hwndTarget: window,
+    };
+    // SAFETY: the size is that of the structure.
+    unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) }
+}
+
+/// Ends every `Reader` of this process, so the touchpad belongs to the pointer again.
+pub fn stop_readers() {
+    let mut last = None;
+    // SAFETY: the class name is static, and `owner` outlives the call.
+    unsafe {
+        while let Ok(window) = FindWindowExW(Some(HWND_MESSAGE), last, CLASS, None) {
+            let mut owner = 0;
+            GetWindowThreadProcessId(window, Some(&mut owner));
+            if owner == GetCurrentProcessId() {
+                SendMessageW(window, WM_CLOSE, None, None);
+            } else {
+                last = Some(window);
+            }
+        }
     }
 }
 
@@ -248,12 +292,19 @@ unsafe extern "system" fn on_message(
             };
             return LRESULT(answer);
         }
+        GRAB_WHEN_IDLE => {
+            with_state(|state| {
+                state.grab_when_idle = true;
+                state.became_idle();
+            });
+            return LRESULT(0);
+        }
         SET_TRIGGER => {
             with_state(|state| state.set_trigger(value.0 as u16));
             return LRESULT(0);
         }
         PRESS_MASK_KEY => {
-            with_state(|state| state.menu_masked = state.menu_hook.is_some());
+            with_state(State::hook_menu_key);
             send_input(&[key(MASK_KEY, true), key(MASK_KEY, false)]);
             return LRESULT(0);
         }
@@ -269,7 +320,8 @@ unsafe extern "system" fn on_message(
     unsafe { DefWindowProcW(window, message, value, pointer) }
 }
 
-fn read_raw<T>(handle: HRAWINPUT, use_it: impl FnOnce(&mut RAWINPUT) -> T) -> Option<T> {
+/// `use_it` gets a `RAWINPUT` and all that follows it.
+fn read_raw<T>(handle: HRAWINPUT, use_it: impl FnOnce(&mut [u64]) -> T) -> Option<T> {
     BUFFER.with(|buffer| {
         let mut buffer = buffer.try_borrow_mut().ok()?;
         let header = size_of::<RAWINPUTHEADER>() as u32;
@@ -281,8 +333,7 @@ fn read_raw<T>(handle: HRAWINPUT, use_it: impl FnOnce(&mut RAWINPUT) -> T) -> Op
             buffer.resize((size as usize).max(size_of::<RAWINPUT>()).div_ceil(8), 0);
             let data = Some(buffer.as_mut_ptr().cast());
             let read = GetRawInputData(handle, RID_INPUT, data, &mut size, header);
-            (read != u32::MAX && read > 0)
-                .then(|| use_it(&mut *buffer.as_mut_ptr().cast::<RAWINPUT>()))
+            (read != u32::MAX && read > 0).then(|| use_it(&mut buffer))
         }
     })
 }
@@ -293,7 +344,11 @@ unsafe extern "system" fn on_mouse(code: i32, message: WPARAM, pointer: LPARAM) 
         let event = unsafe { &*(pointer.0 as *const MSLLHOOKSTRUCT) };
         if event.flags & LLMHF_INJECTED == 0 {
             drain_raw_input();
-            let hide = with_state(|state| state.hides(message.0 as u32, event.mouseData >> 16));
+            let hide = with_state(|state| {
+                let finger = state.touchpad.as_ref().is_some_and(Touchpad::any_finger);
+                let (message, data) = (message.0 as u32, event.mouseData >> 16);
+                state.pointer.hides(message, data, finger, Instant::now())
+            });
             if hide == Some(true) {
                 return LRESULT(1);
             }
@@ -323,7 +378,9 @@ unsafe extern "system" fn on_menu_key(code: i32, message: WPARAM, pointer: LPARA
         // SAFETY: Windows passes this structure for `HC_ACTION`.
         let event = unsafe { &*(pointer.0 as *const KBDLLHOOKSTRUCT) };
         if event.vkCode == VK_APPS.0.into()
-            && with_state(|state| std::mem::take(&mut state.menu_masked)) == Some(true)
+            && with_state(|state| state.menu_hook.take())
+                .flatten()
+                .is_some()
         {
             // Raw Input does not report a key-up that is kept back here.
             with_state(|state| state.check_trigger(|_| false));
@@ -336,18 +393,20 @@ unsafe extern "system" fn on_menu_key(code: i32, message: WPARAM, pointer: LPARA
 
 impl State {
     /// Returns a mouse movement to repeat.
-    fn raw_input(&mut self, raw: &mut RAWINPUT) -> Option<INPUT> {
-        let device = raw.header.hDevice;
-        // SAFETY: `dwType` says which part of `data` is filled in, and `dwSizeHid * dwCount` how
-        // long the reports are.
+    fn raw_input(&mut self, buffer: &mut [u64]) -> Option<INPUT> {
+        // SAFETY: the buffer starts with a `RAWINPUT`, and `dwType` says which part of `data` is
+        // filled in. Any bit pattern is a valid `u8`.
         unsafe {
+            let raw = &*buffer.as_ptr().cast::<RAWINPUT>();
+            let device = raw.header.hDevice;
             match RID_DEVICE_INFO_TYPE(raw.header.dwType) {
                 RIM_TYPEHID => {
-                    let hid = &mut raw.data.hid;
+                    let hid = &raw.data.hid;
                     let (size, count) = (hid.dwSizeHid as usize, hid.dwCount as usize);
+                    let start = offset_of!(RAWINPUT, data) + offset_of!(RAWHID, bRawData);
+                    let bytes = buffer.align_to_mut::<u8>().1;
+                    let reports = bytes.get_mut(start..start + size * count)?;
                     if size > 0 {
-                        let data = hid.bRawData.as_mut_ptr();
-                        let reports = std::slice::from_raw_parts_mut(data, size * count);
                         reports
                             .chunks_exact_mut(size)
                             .for_each(|report| self.touch_report(device, report));
@@ -367,40 +426,92 @@ impl State {
         };
         let had_finger = touchpad.any_finger();
         let touches = touchpad.read(report);
-        let landed = !had_finger && touchpad.any_finger();
-        if had_finger && !touchpad.any_finger() {
-            self.lifted = Some(Instant::now());
-        }
-        if landed && !self.grabbed {
-            self.remove_mouse_hook();
-        }
-        if landed {
+        let has_finger = touchpad.any_finger();
+        self.last_report = Instant::now();
+        if has_finger && !had_finger {
+            self.set_timer(CHECK_TOUCHES, SILENT.as_millis() as u32);
+            if self.pointer.is_ending() {
+                self.leave_mouse();
+            }
             self.check_trigger(keys::is_down);
         }
+        self.touched(had_finger, touches);
+    }
+
+    fn touched(&mut self, had_finger: bool, touches: Vec<Input>) {
+        if had_finger && !self.touchpad.as_ref().is_some_and(Touchpad::any_finger) {
+            self.kill_timer(CHECK_TOUCHES);
+            self.pointer.fingers_lifted(Instant::now());
+        }
+        self.became_idle();
         for touch in touches {
             (self.sink)(Message::Input(touch));
         }
     }
 
-    fn key_event(&mut self, device: HANDLE, keyboard: &RAWKEYBOARD) {
-        if keyboard.ExtraInformation as usize == OWN_INPUT {
+    /// Without this, fingers whose lift got lost would keep the touchpad in use.
+    fn check_touches(&mut self) {
+        if self.last_report.elapsed() < SILENT {
             return;
         }
+        if let Some(touchpad) = &mut self.touchpad {
+            let had_finger = touchpad.any_finger();
+            let touches = touchpad.lose_touches();
+            self.touched(had_finger, touches);
+        }
+    }
+
+    fn became_idle(&mut self) {
+        if !self.grab_when_idle {
+            return;
+        }
+        match self.set_grab(true) {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(error) => eprintln!("cannot take the touchpad: {error}"),
+        }
+        self.grab_when_idle = false;
+    }
+
+    fn key_event(&mut self, device: HANDLE, keyboard: &RAWKEYBOARD) {
         let Some(keys) = &mut self.keys else {
             return;
         };
+        let Some((changed, down)) = keys::decode(keyboard) else {
+            return;
+        };
+        match keyboard.ExtraInformation as usize {
+            // Windows took every key event before this one, so its holders are known by now.
+            RESTORED if down && keys.let_go(changed) => {
+                send_input(&[
+                    key(VIRTUAL_KEY(changed), false),
+                    key(MASK_KEY, true),
+                    key(MASK_KEY, false),
+                ]);
+                return;
+            }
+            OWN_INPUT if !down => {
+                if keys.holds(changed) {
+                    send_input(&[
+                        marked(VIRTUAL_KEY(changed), true, RESTORED),
+                        key(MASK_KEY, true),
+                        key(MASK_KEY, false),
+                    ]);
+                } else {
+                    keys.record_released(changed);
+                }
+                return;
+            }
+            LIFTED | RESTORED | OWN_INPUT => return,
+            _ => {}
+        }
         let was_held = keys.trigger_held();
-        let input = keys::decode(keyboard)
-            .and_then(|(key, down)| keys.change(device.0 as isize, key, down, keys::is_down));
+        let input = keys.change(device.0 as isize, changed, down, keys::is_down);
         let held = keys.trigger_held();
         if held && !was_held {
-            self.menu_masked = false;
+            self.menu_hook = None;
             self.set_timer(CHECK_TRIGGER, CHECK_TRIGGER_MS);
         } else if was_held && !held {
-            // An Action may have pressed the Trigger Key again just after its real release.
-            if let Some(trigger) = keys.trigger_stuck() {
-                send_input(&[key(trigger, false)]);
-            }
             self.kill_timer(CHECK_TRIGGER);
         }
         if let Some(input) = input {
@@ -413,11 +524,8 @@ impl State {
         let from_pad = device.is_invalid();
         // SAFETY: both fields of the union are plain numbers.
         let buttons = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
-        if buttons != 0 {
-            self.button_from_pad = from_pad;
-        }
         let still = mouse.lLastX == 0 && mouse.lLastY == 0;
-        if from_pad || still || !std::mem::take(&mut self.last_move_hidden) {
+        if !self.pointer.moved_by(from_pad, buttons != 0, still) {
             return None;
         }
         let mut flags = MOUSEEVENTF_MOVE;
@@ -441,91 +549,54 @@ impl State {
         })
     }
 
-    /// Whether to keep a mouse event from every program.
-    fn hides(&mut self, message: u32, data: u32) -> bool {
-        let button = match message {
-            WM_MOUSEMOVE => {
-                let finger = self.touchpad.as_ref().is_some_and(Touchpad::any_finger);
-                self.last_move_hidden =
-                    finger || self.lifted.is_some_and(|at| at.elapsed() < LAST_MOVES);
-                return self.last_move_hidden;
-            }
-            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => return self.button_from_pad,
-            WM_LBUTTONDOWN | WM_LBUTTONUP => 1,
-            WM_RBUTTONDOWN | WM_RBUTTONUP => 2,
-            WM_MBUTTONDOWN | WM_MBUTTONUP => 4,
-            WM_XBUTTONDOWN | WM_XBUTTONUP => 8 << data,
-            _ => return false,
-        };
-        if !self.button_from_pad {
-            return false;
-        }
-        let down = matches!(
-            message,
-            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
-        );
-        let hidden = self.hidden_buttons & button != 0;
-        if down {
-            self.hidden_buttons |= button;
-        } else {
-            self.hidden_buttons &= !button;
-        }
-        down || hidden
-    }
-
     fn set_grab(&mut self, wanted: bool) -> windows::core::Result<bool> {
-        if !self.touchpad.as_ref().is_none_or(Touchpad::is_idle) {
+        let idle = self.touchpad.as_ref().is_none_or(Touchpad::is_idle);
+        if !self.pointer.set_grab(wanted, idle) {
             return Ok(false);
         }
         if wanted {
-            if self.mouse_hook.is_none() {
-                self.hidden_buttons = 0;
-                self.button_from_pad = false;
-                // SAFETY: the hook procedure is a function of this program.
-                self.mouse_hook =
-                    Some(unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), None, 0)? });
-            }
             self.kill_timer(END_GRAB);
-        } else if self.grabbed {
+            if let Err(error) = self.watch_mouse() {
+                self.leave_mouse();
+                return Err(error);
+            }
+        } else if self.pointer.is_ending() {
             self.set_timer(END_GRAB, END_GRAB_MS);
         }
-        self.grabbed = wanted;
         Ok(true)
     }
 
-    fn remove_mouse_hook(&mut self) {
+    fn watch_mouse(&mut self) -> windows::core::Result<()> {
+        ask_for(MOUSE, RIDEV_INPUTSINK, self.window)?;
+        self.mouse_hook = Some(Hook::new(WH_MOUSE_LL, Some(on_mouse))?);
+        Ok(())
+    }
+
+    fn leave_mouse(&mut self) {
         self.kill_timer(END_GRAB);
-        if let Some(hook) = self.mouse_hook.take() {
-            // SAFETY: the hook is removed once.
-            let _ = unsafe { UnhookWindowsHookEx(hook) };
-        }
+        self.pointer.end();
+        self.mouse_hook = None;
+        let _ = ask_for(MOUSE, RIDEV_REMOVE, HWND::default());
     }
 
     fn set_trigger(&mut self, trigger: u16) {
-        let Some(keys) = &mut self.keys else {
-            return;
-        };
-        keys.set_trigger(trigger);
-        let is_menu = trigger == VK_APPS.0;
-        if is_menu == self.menu_hook.is_some() {
-            return;
+        if let Some(keys) = &mut self.keys {
+            keys.set_trigger(trigger);
+            self.menu_hook = None;
         }
-        // SAFETY: the hook procedure is a function of this program, and a hook is removed once.
-        unsafe {
-            match self.menu_hook.take() {
-                Some(hook) => drop(UnhookWindowsHookEx(hook)),
-                None => {
-                    self.menu_hook =
-                        SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_menu_key), None, 0).ok();
-                }
-            }
+    }
+
+    fn hook_menu_key(&mut self) {
+        if self.keys.as_ref().is_some_and(Keys::menu_held) {
+            self.menu_hook = Hook::new(WH_KEYBOARD_LL, Some(on_menu_key)).ok();
         }
     }
 
     fn timer(&mut self, timer: usize) {
         match timer {
             CHECK_TRIGGER => self.check_trigger(keys::is_down),
-            END_GRAB => self.remove_mouse_hook(),
+            END_GRAB => self.leave_mouse(),
+            CHECK_TOUCHES => self.check_touches(),
             _ => {}
         }
     }
@@ -536,6 +607,7 @@ impl State {
             .as_mut()
             .and_then(|keys| keys.check_trigger(is_down));
         if let Some(released) = released {
+            self.menu_hook = None;
             self.kill_timer(CHECK_TRIGGER);
             (self.sink)(Message::Input(released));
         }
@@ -572,17 +644,11 @@ impl State {
     }
 }
 
-impl Drop for State {
-    fn drop(&mut self) {
-        self.remove_mouse_hook();
-        if let Some(hook) = self.menu_hook.take() {
-            // SAFETY: the hook is removed once.
-            let _ = unsafe { UnhookWindowsHookEx(hook) };
-        }
-    }
+pub fn key(key: VIRTUAL_KEY, down: bool) -> INPUT {
+    marked(key, down, OWN_INPUT)
 }
 
-pub fn key(key: VIRTUAL_KEY, down: bool) -> INPUT {
+pub fn marked(key: VIRTUAL_KEY, down: bool, mark: usize) -> INPUT {
     let mut flags = KEYBD_EVENT_FLAGS::default();
     if !down {
         flags |= KEYEVENTF_KEYUP;
@@ -595,8 +661,11 @@ pub fn key(key: VIRTUAL_KEY, down: bool) -> INPUT {
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: key,
+                // Raw Input tells left Shift from right only by this.
+                // SAFETY: takes no pointers.
+                wScan: unsafe { MapVirtualKeyW(key.0.into(), MAPVK_VK_TO_VSC) } as u16,
                 dwFlags: flags,
-                dwExtraInfo: OWN_INPUT,
+                dwExtraInfo: mark,
                 ..Default::default()
             },
         },
@@ -607,4 +676,22 @@ pub fn key(key: VIRTUAL_KEY, down: bool) -> INPUT {
 pub fn send_input(inputs: &[INPUT]) -> bool {
     // SAFETY: the size is that of the elements.
     unsafe { SendInput(inputs, size_of::<INPUT>() as i32) as usize == inputs.len() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reader_takes_the_touchpad_until_it_is_stopped() {
+        let mut reader = Reader::start(true, |_| {}).unwrap();
+        assert!(reader.set_grab(true).unwrap());
+        assert!(reader.set_grab(false).unwrap());
+        assert!(reader.set_grab(true).unwrap());
+        stop_readers();
+        reader.thread.take().unwrap().join().unwrap();
+        // SAFETY: takes no pointers.
+        let exists = unsafe { IsWindow(Some(HWND(reader.window as _))) };
+        assert!(!exists.as_bool());
+    }
 }

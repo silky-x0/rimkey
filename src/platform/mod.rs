@@ -17,7 +17,7 @@ use windows::Worker;
 #[cfg(windows)]
 pub use windows::{
     Devices, Only, Recorder, Stop, Tray, app_icon, attach_console, daemon_running, exit_on_signals,
-    lock_instance, open_from_shell, pad, show_problem, stopped,
+    lock_instance, open_from_shell, pad, show_open_settings, show_problem, stopped,
 };
 
 use crate::config::Action;

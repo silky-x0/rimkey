@@ -15,6 +15,7 @@ use crate::pad_view::{
     ERROR, FLAT, INK, KEY, MONO, RAISED, REST, SANS, SECONDARY, TRACK, WHITE, shorten, text_width,
 };
 use crate::platform::{NO_INPUT_PERMISSION, NO_UINPUT_PERMISSION};
+use crate::words;
 use state::{BehaviorKind, Notice, Question, SAMPLES, Take};
 
 const PAD: Pad = Pad {
@@ -602,7 +603,8 @@ fn each_selection_shows_its_own_controls() {
         "word Off",
         "Colour",
     ];
-    let actions = ["word Play/Pause", "word Launcher", "word Command"];
+    let launcher = format!("word {}", words::LAUNCHER);
+    let actions = ["word Play/Pause", &launcher, "word Command"];
     let of_buttons = ["Add", "Whole edge", "Left", "Right"];
     let of_shapes = ["Test shapes", "Record a new shape", "tile 0", "tile 2"];
     let of_shape = ["Record again", "All shapes", "Turn off", "name of Shape(1)"];
@@ -914,8 +916,16 @@ fn is_cut(text: &str, bounds: Rectangle) -> bool {
     let line = if size == 13.0 { 16.0 } else { 20.0 };
     let lines = (bounds.height / line).round();
     // Lines that break between words leave some room.
-    let width = text_width(text, size, SANS).min(text_width(text, size, MONO));
-    width > lines * bounds.width + 1.0
+    // Windows may take each weight of a name in another script from another font.
+    let widths = [SANS, MONO, view::medium()].map(|font| text_width(text, size, font));
+    let room = lines * bounds.width + 1.0;
+    if cfg!(target_os = "linux") {
+        // Medium is the widest but for Mono. A box may only be too small for it if it was made for
+        // the text in another font.
+        let is_own = |width: &f32| (width - bounds.width).abs() < 0.1;
+        return widths[2] > room && !widths[..2].iter().any(is_own);
+    }
+    widths.iter().all(|width| *width > room)
 }
 
 #[test]
@@ -1206,7 +1216,7 @@ fn long_and_right_to_left_names_stay_in_their_place() {
                 assert!(!is_cut(&text, bounds), "{text}");
                 assert!(visible.is_within(&Rectangle::with_size(size)), "{text}");
             }
-            let short = shorten(name, 13.0, SANS, 108.0);
+            let short = shorten(name, 13.0, view::medium(), 108.0);
             assert!(rig.look().has(&short), "{name}");
         }
     }

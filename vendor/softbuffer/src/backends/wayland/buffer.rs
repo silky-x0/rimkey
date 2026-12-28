@@ -1,3 +1,4 @@
+// Modified from softbuffer 0.4.8 for Rimkey
 use memmap2::MmapMut;
 use std::{
     ffi::CStr,

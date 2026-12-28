@@ -30,16 +30,25 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - run: rustup toolchain install $RUSTUP_TOOLCHAIN --profile minimal --component clippy,rustfmt
         shell: bash
       - if: runner.os == 'Linux'
         run: |
           cargo fmt --check
-          sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev
-      - uses: Swatinem/rust-cache@v2
+          sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - if: runner.os == 'Linux'
+        name: Check that THIRD-PARTY-NOTICES.txt is up to date
+        run: |
+          rustup component add rust-docs
+          cargo fetch --locked
+          python3 packaging/licences/notices.py > new-notices.txt
+          diff THIRD-PARTY-NOTICES.txt new-notices.txt
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
@@ -51,24 +60,73 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - run: rustup toolchain install $RUSTUP_TOOLCHAIN --profile minimal
         shell: bash
+      - name: Check that the tag is the version in Cargo.toml
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has version $version."
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+        shell: bash
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev
-      - uses: Swatinem/rust-cache@v2
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
       - run: cargo build --locked --release
       - if: runner.os == 'Linux'
-        run: tar czf rimkey-linux-x86_64.tar.gz Makefile packaging target/release/rimkey
+        run: tar czf rimkey-linux-x86_64.tar.gz $(ls README.md) LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.txt Makefile packaging/rimkey.* target/release/rimkey
       - if: runner.os == 'Windows'
         run: |
-          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DVersion=$version" packaging\windows\rimkey.iss
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DVersion=$env:VERSION" packaging\windows\rimkey.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: rimkey-${{ runner.os }}
           path: |
             rimkey-linux-x86_64.tar.gz
             target/release/rimkey-*-setup.exe
           if-no-files-found: error
+
+  publish:
+    needs: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: rimkey-Linux
+          path: dist/rimkey-Linux
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: rimkey-Windows
+          path: dist/rimkey-Windows
+      # A draft, so that a person looks at it before anybody can download it.
+      - run: |
+          dups=$(find dist -type f -printf '%f\n' | sort | uniq -d)
+          if [ -n "$dups" ]; then
+            echo "::error::Duplicate release files: $dups"
+            exit 1
+          fi
+          find dist -type f -exec mv -t . {} +
+          sha256sum rimkey-* > SHA256SUMS
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$GITHUB_REF_NAME" -q .sha)
+          if [ "$commit" != "$GITHUB_SHA" ]; then
+            echo "::error::$GITHUB_REF_NAME is now at $commit, but these files were built from $GITHUB_SHA."
+            exit 1
+          fi
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" -q '.[].tag_name')
+          if grep -qxF "$GITHUB_REF_NAME" <<< "$releases"; then
+            echo "::error::A release for $GITHUB_REF_NAME already exists. Delete it first."
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" rimkey-* SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --title "Rimkey $GITHUB_REF_NAME" \
+            --draft --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
