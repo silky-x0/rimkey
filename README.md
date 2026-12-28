@@ -63,7 +63,7 @@ On Windows, brightness on a real laptop screen and the use of two monitors are n
 
 Rimkey needs a Wayland compositor with the `wlr-layer-shell` protocol, such as Hyprland. GNOME does not have it, and GNOME is the default desktop of Ubuntu. Without Wayland, or without the layer shell, `rimkey daemon` stops at once with a message that says so. See [what has been tested](#what-has-been-tested).
 
-No version has been released yet, so you build Rimkey yourself.
+Download a release from the [Releases page](https://github.com/silky-x0/rimkey/releases), or build Rimkey yourself. The release archive needs glibc 2.39 or newer, which Ubuntu 24.04 has.
 
 ### What you need
 
@@ -118,7 +118,18 @@ Then restart the computer. Rimkey does not work after this.
 
 ### 2. Build and install
 
-You need Rust 1.89 or newer, from [rustup](https://rustup.rs). Do not use the cargo of your distribution: Ubuntu 24.04 has 1.75, which is too old for Rimkey. You also need `make`, a C compiler, `pkg-config`, `git` and the development files of xkbcommon. These commands install them:
+Do step 1 first. Then install from the release archive, or build from source.
+
+**Release archive.** Download `rimkey-linux-x86_64.tar.gz` from the [Releases page](https://github.com/silky-x0/rimkey/releases). The archive has no top folder, so unpack it into a new, empty folder and run `make install` there. You need `make`, but not Rust or a C compiler:
+
+```sh
+mkdir rimkey
+tar xzf rimkey-linux-x86_64.tar.gz -C rimkey
+cd rimkey
+make install
+```
+
+**Build from source.** You need Rust 1.89 or newer, from [rustup](https://rustup.rs). Do not use the cargo of your distribution: Ubuntu 24.04 has 1.75, which is too old for Rimkey. You also need `make`, a C compiler, `pkg-config`, `git` and the development files of xkbcommon. These commands install them:
 
 ```sh
 # Arch
@@ -134,17 +145,17 @@ sudo dnf install make gcc pkgconf-pkg-config libxkbcommon-devel git
 
 On Ubuntu and Fedora, install Rust with the command on [rustup.rs](https://rustup.rs). Then open a new terminal, or run `. "$HOME/.cargo/env"`.
 
-When it runs, Rimkey also needs the libraries of Wayland and xkbcommon: `wayland libxkbcommon` on Arch, `libwayland-client0 libxkbcommon0` on Ubuntu, and `libwayland-client libxkbcommon` on Fedora.
-
 Clone this repository with `git`. Then run this in its folder:
 
 ```sh
 make && make install
 ```
 
-`make` builds Rimkey. `make install` puts everything under `~/.local` and does not need `sudo`. A release archive, once there is one, holds the built program, so there you run only `make install`. To type `rimkey` in a terminal, you need `~/.local/bin` in your `PATH`.
+`make` builds Rimkey, which only the source build needs. `make install` puts everything under `~/.local` and does not need `sudo`, in both cases. To type `rimkey` in a terminal, you need `~/.local/bin` in your `PATH`.
 
 Do not use `cargo install`. `make install` also installs the service, the launcher entry and the icon.
+
+Both ways need the libraries of Wayland and xkbcommon when Rimkey runs: `wayland libxkbcommon` on Arch, `libwayland-client0 libxkbcommon0` on Ubuntu, and `libwayland-client libxkbcommon` on Fedora.
 
 #### Start at login
 
@@ -216,6 +227,8 @@ systemctl --user restart rimkey.service
 
 If your compositor starts Rimkey, run `pkill -f 'rimkey daemon'` and start it again, or log out and back in, instead of the last two commands.
 
+If you installed from the release archive, unpack the newer one into a new, empty folder and run `make install` there, in place of the first two commands. `make uninstall` also works from that folder.
+
 `make uninstall` disables and stops the `rimkey.service` systemd user service, then removes what `make install` added. It leaves your settings in `~/.config/rimkey`. The permission from step 1 also stays until you [undo it](#undo-the-permission). If your compositor started Rimkey, `make uninstall` does not stop that copy: run `pkill -f 'rimkey daemon'`. The line you added to your compositor config stays too.
 
 ## Install on Windows
@@ -227,7 +240,7 @@ You need:
 
 You do not need to install any other tools. Every action uses parts of Windows itself.
 
-1. Get the installer. No version has been released yet, so there is nothing to download. [Build it yourself](#build-on-windows), which gives you `rimkey-0.1.0-setup.exe`.
+1. Download `rimkey-0.1.0-setup.exe` from the [Releases page](https://github.com/silky-x0/rimkey/releases). To build it yourself instead, see [Build on Windows](#build-on-windows).
 2. Run it. It does not need administrator rights and installs Rimkey only for you. On the first install it asks whether to start Rimkey at login. An update keeps your choice. You can change the choice later with **Start at login** in the tray icon menu.
 3. Leave **Start Rimkey** ticked on the last page. Rimkey then starts and its settings window opens.
 
