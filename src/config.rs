@@ -198,7 +198,7 @@ struct PartialShape {
     #[serde(default = "enabled")]
     enabled: bool,
     #[serde(deserialize_with = "samples")]
-    samples: [toml::Spanned<Vec<[toml::Spanned<f32>; 2]>>; 3],
+    samples: SpannedSamples,
 }
 
 type Span = std::ops::Range<usize>;
@@ -321,38 +321,32 @@ impl<'de> DeserializeSeed<'de> for Refuse {
     }
 }
 
-fn exact_array<'de, D, S, const N: usize>(
+fn exact_array<'de, D, T, const N: usize>(
     from: D,
-    make_seed: impl FnMut() -> S,
     expected: &'static str,
     extra: &'static str,
-) -> Result<[S::Value; N], D::Error>
+) -> Result<[T; N], D::Error>
 where
     D: Deserializer<'de>,
-    S: DeserializeSeed<'de>,
+    T: Deserialize<'de>,
 {
-    struct Exact<F, S, const N: usize> {
-        make_seed: F,
+    struct Exact<T, const N: usize> {
         expected: &'static str,
         extra: &'static str,
-        _seed: std::marker::PhantomData<S>,
+        _item: std::marker::PhantomData<T>,
     }
 
-    impl<'de, F, S, const N: usize> Visitor<'de> for Exact<F, S, N>
-    where
-        F: FnMut() -> S,
-        S: DeserializeSeed<'de>,
-    {
-        type Value = [S::Value; N];
+    impl<'de, T: Deserialize<'de>, const N: usize> Visitor<'de> for Exact<T, N> {
+        type Value = [T; N];
 
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
             f.write_str(self.expected)
         }
 
-        fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Self::Value, A::Error> {
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             let mut items = Vec::with_capacity(N);
             while items.len() < N {
-                let Some(item) = seq.next_element_seed((self.make_seed)())? else {
+                let Some(item) = seq.next_element()? else {
                     return Err(A::Error::invalid_length(items.len(), &self.expected));
                 };
                 items.push(item);
@@ -363,79 +357,56 @@ where
     }
 
     from.deserialize_seq(Exact {
-        make_seed,
         expected,
         extra,
-        _seed: std::marker::PhantomData,
+        _item: std::marker::PhantomData,
     })
 }
 
-type SpannedSamples = [toml::Spanned<Vec<[toml::Spanned<f32>; 2]>>; 3];
+struct SpannedPoint([toml::Spanned<f32>; 2]);
+
+impl<'de> Deserialize<'de> for SpannedPoint {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        exact_array(
+            from,
+            "2 numbers [x, y]",
+            "a point has only 2 coordinates [x, y], remove this one",
+        )
+        .map(Self)
+    }
+}
+
+struct SpannedPoints(Vec<SpannedPoint>);
+
+impl<'de> Deserialize<'de> for SpannedPoints {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        struct List;
+
+        impl<'de> Visitor<'de> for List {
+            type Value = SpannedPoints;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a list of points in [ ]")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut points = Vec::new();
+                while let Some(point) = seq.next_element()? {
+                    points.push(point);
+                }
+                Ok(SpannedPoints(points))
+            }
+        }
+
+        from.deserialize_seq(List)
+    }
+}
+
+type SpannedSamples = [toml::Spanned<SpannedPoints>; 3];
 
 fn samples<'de, D: Deserializer<'de>>(from: D) -> Result<SpannedSamples, D::Error> {
-    struct PointSeed;
-    impl<'de> DeserializeSeed<'de> for PointSeed {
-        type Value = [toml::Spanned<f32>; 2];
-
-        fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<Self::Value, D::Error> {
-            exact_array(
-                from,
-                || std::marker::PhantomData::<toml::Spanned<f32>>,
-                "2 numbers [x, y]",
-                "a point has only 2 coordinates [x, y], remove this one",
-            )
-        }
-    }
-
-    struct SampleSeed;
-    impl<'de> DeserializeSeed<'de> for SampleSeed {
-        type Value = toml::Spanned<Vec<[toml::Spanned<f32>; 2]>>;
-
-        fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<Self::Value, D::Error> {
-            struct Points;
-            impl<'de> DeserializeSeed<'de> for Points {
-                type Value = Vec<[toml::Spanned<f32>; 2]>;
-
-                fn deserialize<D: Deserializer<'de>>(
-                    self,
-                    from: D,
-                ) -> Result<Self::Value, D::Error> {
-                    struct List;
-                    impl<'de> Visitor<'de> for List {
-                        type Value = Vec<[toml::Spanned<f32>; 2]>;
-
-                        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                            f.write_str("a list of points in [ ]")
-                        }
-
-                        fn visit_seq<A: SeqAccess<'de>>(
-                            self,
-                            mut seq: A,
-                        ) -> Result<Self::Value, A::Error> {
-                            let mut points = Vec::new();
-                            while let Some(point) = seq.next_element_seed(PointSeed)? {
-                                points.push(point);
-                            }
-                            Ok(points)
-                        }
-                    }
-                    from.deserialize_seq(List)
-                }
-            }
-            struct SpannedPoints(Vec<[toml::Spanned<f32>; 2]>);
-            impl<'de> Deserialize<'de> for SpannedPoints {
-                fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
-                    Points.deserialize(from).map(Self)
-                }
-            }
-            let spanned = toml::Spanned::<SpannedPoints>::deserialize(from)?;
-            Ok(toml::Spanned::new(spanned.span(), spanned.into_inner().0))
-        }
-    }
-
     exact_array(
         from,
-        || SampleSeed,
         "3 samples",
         "a shape has only 3 samples, remove this one",
     )
@@ -703,7 +674,7 @@ impl PartialShape {
             let span = sample.span();
             let mut points = Vec::new();
             let mut point_spans = Vec::new();
-            for [x, y] in sample.into_inner() {
+            for SpannedPoint([x, y]) in sample.into_inner().0 {
                 point_spans.push([x.span(), y.span()]);
                 points.push([x.into_inner(), y.into_inner()]);
             }
