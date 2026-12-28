@@ -30,7 +30,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 pub use actions::Worker;
 pub use tray::{Tray, app_icon, open_from_shell, show_open_settings};
 
-use super::RecordEvent;
+use super::{Only, RecordEvent, Wake};
 use crate::config::TriggerKey;
 use crate::engine::{Input, Phase};
 use crate::geometry::Pad;
@@ -46,13 +46,6 @@ const DAEMON: PCWSTR = w!("Local\\RimkeyDaemon");
 const RECORDING: PCWSTR = w!("Local\\RimkeyRecording");
 /// Frames of a finger that was already down come sooner than this.
 const LANDED_BEFORE: Duration = Duration::from_millis(100);
-
-/// Windows does not tell keyboards and touchpads apart by file, so these must stay empty.
-#[derive(Debug, Clone, Default)]
-pub struct Only {
-    pub touchpad: Option<PathBuf>,
-    pub keyboard: Option<PathBuf>,
-}
 
 const WATCH_AGAIN: Duration = Duration::from_secs(1);
 
@@ -82,12 +75,6 @@ impl Stop {
     pub fn stop(self) {
         let _ = self.0.send(Event::Stop);
     }
-}
-
-pub struct Wake {
-    pub inputs: Vec<Input>,
-    pub config_touched: bool,
-    pub stop: bool,
 }
 
 /// Takes the touchpad from the pointer until dropped.

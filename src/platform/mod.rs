@@ -9,19 +9,21 @@ pub use jobs::Actions;
 use linux::Worker;
 #[cfg(target_os = "linux")]
 pub use linux::{
-    Devices, Only, Recorder, Stop, check_wayland, connect_overlay, daemon_running, exit_on_signals,
+    Devices, Recorder, Stop, check_wayland, connect_overlay, daemon_running, exit_on_signals,
     lock_instance, pad, stopped,
 };
 #[cfg(windows)]
 use windows::Worker;
 #[cfg(windows)]
 pub use windows::{
-    Devices, Only, Recorder, Stop, Tray, app_icon, attach_console, daemon_running, exit_on_signals,
+    Devices, Recorder, Stop, Tray, app_icon, attach_console, daemon_running, exit_on_signals,
     lock_instance, open_from_shell, pad, show_open_settings, show_problem, stopped,
 };
 
 use crate::config::Action;
-use crate::engine::Level;
+use std::path::PathBuf;
+
+use crate::engine::{Input, Level};
 use crate::geometry::Point;
 
 pub const NO_INPUT_PERMISSION: &str = "Rimkey may not read the touchpad and keyboard. Run\n  \
@@ -47,6 +49,20 @@ impl RecordEvent {
             _ => Self::Lift,
         }
     }
+}
+
+/// Device files to use instead of searching for them.
+/// Windows does not tell keyboards and touchpads apart by file, so there these must stay empty.
+#[derive(Debug, Clone, Default)]
+pub struct Only {
+    pub touchpad: Option<PathBuf>,
+    pub keyboard: Option<PathBuf>,
+}
+
+pub struct Wake {
+    pub inputs: Vec<Input>,
+    pub config_touched: bool,
+    pub stop: bool,
 }
 
 /// Work for `Actions`.

@@ -23,7 +23,7 @@ pub use actions::Worker;
 pub use instance::{daemon_running, lock_instance};
 pub use wayland::{check_wayland, connect_overlay};
 
-use super::{NO_INPUT_PERMISSION, NO_UINPUT_PERMISSION, RecordEvent};
+use super::{NO_INPUT_PERMISSION, NO_UINPUT_PERMISSION, Only, RecordEvent, Wake};
 use crate::config::TriggerKey;
 use crate::engine::{Input, Phase};
 use crate::geometry::Pad;
@@ -49,13 +49,6 @@ const MASK_KEY: KeyCode = KeyCode::KEY_MUHENKAN;
 const NO_UINPUT: &str = "The kernel module uinput is not loaded. Run\n  \
      echo uinput | sudo tee /etc/modules-load.d/uinput.conf\n  \
      sudo modprobe uinput";
-
-/// Device files to use instead of searching for them.
-#[derive(Debug, Clone, Default)]
-pub struct Only {
-    pub touchpad: Option<PathBuf>,
-    pub keyboard: Option<PathBuf>,
-}
 
 /// The touchpad and keyboards, followed as they come and go.
 pub struct Devices {
@@ -86,12 +79,6 @@ type Timed = (SystemTime, Input);
 struct Keyboard {
     path: PathBuf,
     device: RawDevice,
-}
-
-pub struct Wake {
-    pub inputs: Vec<Input>,
-    pub config_touched: bool,
-    pub stop: bool,
 }
 
 /// Tells when something in a set of folders changes.
